@@ -1,0 +1,58 @@
+# PCG Mail
+
+PCG Mail 是公司內部使用的郵件程式，以開源的 [Skim](https://github.com/nikserg/skim)（MIT 授權）為基礎修改而成。保留了 Skim 精簡、快速、可離線使用的特點，再加上公司環境需要的功能。
+
+**下載**：到 [Releases](https://github.com/fairy715/pcg_skim/releases/latest) 下載最新版的 `PCG.Mail_x.y.z_x64-setup.exe`（一般安裝）或 `.msi`（IT 大量部署）。安裝不需要系統管理員權限，之後的新版會自動提示更新。
+
+各版本的變更見 [CHANGELOG.md](CHANGELOG.md)。
+
+## 和原版 Skim 的差別
+
+### 收信
+
+- **POP3 收信**：新增帳號時可選 IMAP 或 POP3。POP3 會把郵件下載到這台電腦，**伺服器上的郵件不會刪除**；已讀、封存、刪除只記錄在本機。每 3 分鐘檢查一次新信。
+- **一律加密連線**：POP3 使用 995 埠（TLS），或在其他埠先升級為 STLS；伺服器不支援加密就拒絕連線，密碼不會以明文送出。
+- **winmail.dat 自動拆開**：Outlook 寄出的 `winmail.dat`（TNEF 格式）會自動還原成裡面的原始附件與內文。只拆開確實標明為 winmail.dat 的附件。
+- **公司憑證**：所有連線（郵件伺服器、AI、自動更新）都信任 Windows 憑證存放區，公司自建的 CA 不需另外設定。
+
+### Outlook PST 匯入
+
+- 在「設定 → 帳號 → 匯入 Outlook 檔案（.pst）」選擇 PST 檔，會建立一個本機的封存帳號，保留原本的資料夾結構與附件。
+- 支援 20 GB 以上的大檔；匯入在背景進行，可以隨時停止，下次開啟程式會從中斷處繼續。
+- PST 裡的**聯絡人與通訊群組**會一併匯入通訊錄。
+- 封存帳號只存在本機，不會連線到任何伺服器。
+
+<img src="screenshots/settings-pst-import.png" alt="設定頁的 PST 匯入進度" width="560">
+
+### 通訊錄
+
+- 左側選單的「聯絡人」：新增、編輯、搜尋聯絡人，建立群組。
+- 寫信時，收件人欄位會先建議通訊錄裡的人和群組；選群組會一次帶入全部成員。
+- 在郵件上可以一鍵把寄件人加入通訊錄。
+- 匯入 vCard（.vcf，含 Outlook 匯出的舊格式）或 CSV；匯出為 vCard。
+- 匯入時遇到已有的聯絡人，只會補上缺少的資料，不會改掉原本的姓名或電話。
+
+<img src="screenshots/contacts-list.png" alt="通訊錄清單" width="270"> <img src="screenshots/contacts-edit.png" alt="編輯聯絡人" width="270"> <img src="screenshots/contacts-group.png" alt="編輯群組" width="270">
+
+### 其他
+
+- **名稱與資料位置**：程式名稱是 PCG Mail，名稱、資料與密碼都和原版 Skim 分開存放。資料放在 `%LOCALAPPDATA%\com.pcg.mail`；密碼與 API 金鑰存在 Windows 認證管理員（名稱為「PCG Mail」），不會寫進資料庫或設定檔。
+- **語言**：新增繁體中文與印尼文（原版已有英文、簡體中文等 11 種）。
+- **AI 功能**：保留原版全部選項，包括 Anthropic、OpenRouter，以及任何相容 OpenAI 的端點（例如公司內部架設的模型）。
+- **自動更新**：從本 repo 的 Releases 取得新版，更新檔有簽章驗證。
+
+## 目前不支援
+
+- **Office 365**：程式本身支援 Microsoft 帳號登入，但需要公司在 Microsoft Entra 註冊應用程式，並把它的識別碼設成 GitHub secret `SKIM_MICROSOFT_CLIENT_ID`。設定之前，「用 Microsoft 登入」按鈕不會出現。POP3 只支援帳號密碼登入，所以也不能收 Office 365。
+- **公司目錄（LDAP／AD）查詢**：尚未開始，需要 IT 提供伺服器位址、Base DN 與登入方式。
+
+## 開發與發版
+
+- 開發環境、建置與 CI 檢查見 [CONTRIBUTING.md](../CONTRIBUTING.md)；修改原則見 [CLAUDE.md](../CLAUDE.md)。
+- **發新版**：把 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 裡的版本號改成新版本，合併到 main，就會自動建置、簽章並發佈到 Releases，不需要手動推標籤。
+- 自動更新的簽章私鑰放在 GitHub secret `TAURI_SIGNING_PRIVATE_KEY`。
+- 測試用郵件伺服器：`scripts/pcg-mail-test-server.sh`（只能在可拋棄的測試環境使用）。
+
+## 授權
+
+沿用原專案的 [MIT 授權](../LICENSE)。測試用的 PST 檔來自 java-libpst（Apache License 2.0），見 `src-tauri/tests/fixtures/`。

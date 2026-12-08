@@ -313,15 +313,23 @@ fn unwrap_tnef(mut body: ParsedBody) -> ParsedBody {
             attachments.push(wrapper);
             continue;
         }
-        attachments.extend(tnef.attachments.into_iter().map(|a| ParsedAttachment {
-            size: a.data.len() as i64,
-            // Inline only when the message's HTML can actually refer to it.
-            is_inline: a.content_id.is_some() && body.html.is_some(),
-            filename: a.filename.as_deref().map(shown),
-            mime_type: a.mime_type,
-            content_id: a.content_id,
-            data: a.data,
-        }));
+        // The per-wrapper cap holds for the whole message too: a mail of many
+        // small wrappers must not unfold into tens of thousands of files.
+        let room = crate::mail::tnef::MAX_ATTACHMENTS.saturating_sub(attachments.len());
+        attachments.extend(
+            tnef.attachments
+                .into_iter()
+                .take(room)
+                .map(|a| ParsedAttachment {
+                    size: a.data.len() as i64,
+                    // Inline only when the message's HTML can actually refer to it.
+                    is_inline: a.content_id.is_some() && body.html.is_some(),
+                    filename: a.filename.as_deref().map(shown),
+                    mime_type: a.mime_type,
+                    content_id: a.content_id,
+                    data: a.data,
+                }),
+        );
     }
     body.attachments = attachments;
     body

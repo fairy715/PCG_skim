@@ -10,15 +10,18 @@
 
 use std::path::Path;
 
-/// Longest attachment file name kept on disk. Windows caps a whole path at
-/// 260 characters by default, and the cache directory takes its share.
-const MAX_FILE_NAME_CHARS: usize = 100;
+/// Longest attachment file name kept on disk, in UTF-16 units (what Windows
+/// counts). Windows caps a whole path at 260 by default, and the cache
+/// directory takes its share.
+const MAX_FILE_NAME_UNITS: usize = 100;
 
 /// A name safe to create inside the attachment cache: nothing a file system
-/// reserves, and short enough that a sender's 300-character file name cannot
-/// make the write fail. The extension survives the cut.
+/// reserves, no trailing dot or space (which Windows would silently drop,
+/// leaving the stored path pointing at nothing), and short enough that a
+/// sender's 300-character file name cannot make the write fail. The extension
+/// survives the cut.
 pub fn safe_file_name(name: &str) -> String {
-    let clean: Vec<char> = name
+    let mut clean: Vec<char> = name
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || ".-_ ()".contains(c) {
@@ -28,7 +31,14 @@ pub fn safe_file_name(name: &str) -> String {
             }
         })
         .collect();
-    if clean.len() <= MAX_FILE_NAME_CHARS {
+    while matches!(clean.last(), Some('.' | ' ')) {
+        clean.pop();
+    }
+    if clean.is_empty() {
+        return "attachment".to_string();
+    }
+    let units = |chars: &[char]| chars.iter().map(|c| c.len_utf16()).sum::<usize>();
+    if units(&clean) <= MAX_FILE_NAME_UNITS {
         return clean.into_iter().collect();
     }
     let ext_start = clean
@@ -36,9 +46,18 @@ pub fn safe_file_name(name: &str) -> String {
         .rposition(|c| *c == '.')
         .filter(|dot| clean.len() - dot <= 12)
         .unwrap_or(clean.len());
-    let ext = &clean[ext_start..];
-    let keep = MAX_FILE_NAME_CHARS - ext.len();
-    clean[..keep].iter().chain(ext).collect()
+    let (stem, ext) = clean.split_at(ext_start);
+    let mut room = MAX_FILE_NAME_UNITS - units(ext);
+    let mut kept = String::new();
+    for c in stem {
+        if c.len_utf16() > room {
+            break;
+        }
+        room -= c.len_utf16();
+        kept.push(*c);
+    }
+    kept.extend(ext);
+    kept
 }
 
 /// Write an attachment's bytes and mark the file as downloaded from the
@@ -159,14 +178,22 @@ mod tests {
         assert_eq!(safe_file_name("報告 (final).xlsx"), "報告 (final).xlsx");
         assert_eq!(safe_file_name("a/b\\c:d*.txt"), "a_b_c_d_.txt");
         assert_eq!(safe_file_name("..\\..\\x"), ".._.._x");
+        let units = |s: &str| s.encode_utf16().count();
         let long = format!("{}.pdf", "x".repeat(300));
         let safe = safe_file_name(&long);
-        assert_eq!(safe.chars().count(), MAX_FILE_NAME_CHARS);
+        assert_eq!(units(&safe), MAX_FILE_NAME_UNITS);
         assert!(safe.ends_with(".pdf"));
         assert_eq!(
-            safe_file_name(&"y".repeat(400)).chars().count(),
-            MAX_FILE_NAME_CHARS
+            units(&safe_file_name(&"y".repeat(400))),
+            MAX_FILE_NAME_UNITS
         );
+        // Outside the basic plane a character is two units to Windows.
+        let wide = safe_file_name(&format!("{}.doc", "𠀀".repeat(101)));
+        assert!(units(&wide) <= MAX_FILE_NAME_UNITS && wide.ends_with(".doc"));
+        // Windows drops a trailing dot or space; the name must match the file.
+        assert_eq!(safe_file_name("a. "), "a");
+        assert_eq!(safe_file_name(".."), "attachment");
+        assert_eq!(safe_file_name(""), "attachment");
     }
 
     #[test]

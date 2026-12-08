@@ -191,6 +191,14 @@ pub fn sanitize_email_html(
     message_id: i64,
     allow_remote_images: bool,
 ) -> SanitizedHtml {
+    // A shape that would cost the parser minutes or gigabytes is shown as
+    // the text it holds (see html_budget).
+    if crate::mail::html_budget::too_costly(html) {
+        return SanitizedHtml {
+            html: text_to_html(&crate::mail::parse::html_to_text(html)),
+            blocked_images: 0,
+        };
+    }
     let blocked = Arc::new(AtomicUsize::new(0));
     let blocked_in_filter = blocked.clone();
 

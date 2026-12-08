@@ -71,8 +71,40 @@ pub async fn set_setting(state: State<'_, AppState>, key: String, value: String)
     }
     state
         .db
-        .call(move |conn| queries::set_setting(conn, &key, &value))
-        .await
+        .call(move |conn| {
+            if key == "custom_base_url" {
+                let current = queries::get_setting(conn, &key)?.unwrap_or_default();
+                if !same_server(&current, &value) {
+                    return Ok(Err(SkimError::other(
+                        "settings",
+                        "the AI endpoint changes only together with its key",
+                    )));
+                }
+            }
+            queries::set_setting(conn, &key, &value).map(Ok)
+        })
+        .await?
+}
+
+/// The stored key goes to whatever server `custom_base_url` names, so that
+/// setting may change here only within the same server (a path fix such as
+/// adding `/v1`). Moving it elsewhere goes through `ai_set_custom`, which
+/// replaces the key in the same step: a script that got into the window could
+/// otherwise point the endpoint at itself and receive the key.
+fn same_server(current: &str, new: &str) -> bool {
+    let origin = |raw: &str| {
+        url::Url::parse(raw.trim()).ok().map(|u| {
+            (
+                u.scheme().to_string(),
+                u.host_str().map(str::to_string),
+                u.port_or_known_default(),
+            )
+        })
+    };
+    match (origin(current), origin(new)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// The Windows Credential Manager can refuse a write — most often because its
@@ -156,4 +188,30 @@ pub async fn prepare_update(state: State<'_, AppState>) -> Result<()> {
         ),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::same_server;
+
+    #[test]
+    fn the_ai_endpoint_moves_only_within_its_server() {
+        assert!(same_server(
+            "http://localhost:11434",
+            "http://localhost:11434/v1"
+        ));
+        assert!(same_server(
+            "https://api.example.com/v1",
+            "https://API.example.com:443/x"
+        ));
+        assert!(!same_server(
+            "http://localhost:11434",
+            "https://evil.example/v1"
+        ));
+        assert!(!same_server(
+            "http://localhost:11434",
+            "http://localhost:8080"
+        ));
+        assert!(!same_server("", "https://evil.example"));
+    }
 }

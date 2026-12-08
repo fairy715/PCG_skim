@@ -694,7 +694,10 @@ fn run_with(
     // The address book first: it is quick, and merging by address makes it
     // safe to repeat when an interrupted import resumes.
     if !contact_folders.is_empty() {
-        let found = pst_contacts::read(source.store(), &contact_folders);
+        // Cancelled while reading: nothing is imported, and the mail loop
+        // below sees the same flag and stops at once.
+        let found =
+            pst_contacts::read(source.store(), &contact_folders, cancel).unwrap_or_default();
         // People, not entries: someone who is a contact and also on a list
         // arrives twice and is one contact in the book.
         let people: HashSet<String> = found

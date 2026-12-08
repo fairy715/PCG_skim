@@ -21,6 +21,7 @@ use outlook_pst::messaging::store::Store;
 use outlook_pst::ndb::node_id::NodeId;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // Tagged properties.
 const PR_BODY: u16 = 0x1000;
@@ -301,7 +302,9 @@ fn read_distribution_list(props: &MessageProperties, names: &Names, found: &mut 
 
 /// Read every contact and distribution list in these contacts folders.
 /// An item that cannot be read is passed over; the rest still import.
-pub fn read(store: &dyn Store, folders: &[Rc<dyn Folder>]) -> Found {
+/// `None` when `cancel` was raised part-way: a large address book takes a
+/// while, and Stop should not wait for it.
+pub fn read(store: &dyn Store, folders: &[Rc<dyn Folder>], cancel: &AtomicBool) -> Option<Found> {
     let names = Names::read(store);
     let mut found = Found::default();
     for folder in folders {
@@ -309,6 +312,9 @@ pub fn read(store: &dyn Store, folders: &[Rc<dyn Folder>]) -> Found {
             continue;
         };
         for row in table.rows_matrix() {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let node = NodeId::from(u32::from(row.id()));
             let message = store
                 .properties()
@@ -333,7 +339,7 @@ pub fn read(store: &dyn Store, folders: &[Rc<dyn Folder>]) -> Found {
             }
         }
     }
-    found
+    Some(found)
 }
 
 /// Is this a folder of contacts? Outlook's own contacts folder and any other

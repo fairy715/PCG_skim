@@ -65,6 +65,17 @@ fn network(message: impl Into<String>) -> SkimError {
     SkimError::other("network", message)
 }
 
+/// Make room in `buf` by doubling, never past `limit` bytes of capacity, so
+/// the last step up cannot overshoot the cap by half again.
+fn grow_within(buf: &mut Vec<u8>, limit: usize) {
+    const MIN_SPARE: usize = 4096;
+    if buf.capacity() - buf.len() >= MIN_SPARE || buf.capacity() >= limit {
+        return;
+    }
+    let target = (buf.capacity() * 2).max(8192).min(limit);
+    buf.reserve_exact(target - buf.len());
+}
+
 impl<S: Stream> Pop3<S> {
     /// Wrap an already-connected stream. The greeting has not been read yet.
     pub fn new(stream: S) -> Self {
@@ -143,29 +154,57 @@ impl<S: Stream> Pop3<S> {
     /// Read a multi-line response body of at most `max` bytes up to the lone
     /// `.` terminator, undoing dot-stuffing. Lines are rejoined with CRLF, as
     /// they were on the wire. The whole read must finish within `deadline`.
+    ///
+    /// Lines are read straight into the body and cleaned up in place, and the
+    /// body grows by doubling only up to the cap: a server sending a body of
+    /// `max` bytes costs about `max` of memory, not the three to four times a
+    /// line buffer plus a doubling body would.
     async fn read_multiline(
         &mut self,
         max: usize,
         deadline: std::time::Duration,
     ) -> Result<Vec<u8>> {
+        // Room for one stuffed dot and a CRLF past the cap while a line is
+        // being looked at.
+        let limit = max.saturating_add(3);
         let read = async {
-            let mut out = Vec::new();
+            let mut out: Vec<u8> = Vec::new();
             loop {
-                // One more byte than the room left, for a dot-stuffed line.
-                let room = max.saturating_sub(out.len()).saturating_add(1);
-                let line = self.read_line(LINE_TIMEOUT, room).await?;
-                if line == b"." {
+                let start = out.len();
+                // A line may take several reads when the body has to grow.
+                loop {
+                    grow_within(&mut out, limit);
+                    let spare = out.capacity() - out.len();
+                    if spare == 0 {
+                        return Err(proto("message is too large to download"));
+                    }
+                    let mut capped = (&mut self.io).take(spare as u64);
+                    let n = tokio::time::timeout(LINE_TIMEOUT, capped.read_until(b'\n', &mut out))
+                        .await
+                        .map_err(|_| network("the POP3 server stopped responding"))?
+                        .map_err(|e| network(format!("POP3 connection failed: {e}")))?;
+                    if n == 0 {
+                        return Err(network("the POP3 server closed the connection"));
+                    }
+                    if out.ends_with(b"\n") {
+                        break;
+                    }
+                }
+                out.pop();
+                if out.ends_with(b"\r") {
+                    out.pop();
+                }
+                if &out[start..] == b"." {
+                    out.truncate(start);
                     return Ok(out);
                 }
-                let data = if line.starts_with(b".") {
-                    &line[1..]
-                } else {
-                    &line[..]
-                };
-                if out.len() + data.len() + 2 > max {
+                if out.get(start) == Some(&b'.') {
+                    out.remove(start);
+                }
+                if out.len() + 2 > max {
                     return Err(proto("message is too large to download"));
                 }
-                out.extend_from_slice(data);
+                grow_within(&mut out, limit);
                 out.extend_from_slice(b"\r\n");
             }
         };

@@ -49,7 +49,10 @@ PCG Mail 是公司內部使用的郵件程式，以開源的 [Skim](https://gith
 ## 開發與發版
 
 - 開發環境、建置與 CI 檢查見 [CONTRIBUTING.md](../CONTRIBUTING.md)；修改原則見 [CLAUDE.md](../CLAUDE.md)。
-- **發新版**：把 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 裡的版本號改成新版本，合併到 main，就會自動建置、簽章並發佈到 Releases，不需要手動推標籤。
+- **發新版**：
+  1. 在 [CHANGELOG.md](CHANGELOG.md) 最上面加一節 `## x.y.z（日期）`，寫這版的變更。這一節會成為 Release 頁面的說明，也是程式內更新提示顯示的內容；沒寫的話發版會停下來。
+  2. 把 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 裡的版本號改成新版本。
+  3. 合併到 main，就會自動建置、簽章並發佈到 Releases，不需要手動推標籤。
 - 自動更新的簽章私鑰放在 GitHub secret `TAURI_SIGNING_PRIVATE_KEY`。
 - 測試用郵件伺服器：`scripts/pcg-mail-test-server.sh`（只能在可拋棄的測試環境使用）。
 

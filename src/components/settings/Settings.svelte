@@ -13,6 +13,7 @@
   import { ui } from "../../lib/stores/ui.svelte";
   import type { Account, Lightness, Temperature } from "../../lib/types";
   import ConnectForm from "../onboarding/ConnectForm.svelte";
+  import { isArchive } from "../../lib/accounts";
 
   let { onclose }: { onclose: () => void } = $props();
 
@@ -628,9 +629,17 @@
         <section>
           <div class="microlabel">{t("settings.account")}</div>
           {#each mail.accounts as account (account.id)}
-            {@const open = mail.accounts.length === 1 || expandedAccountId === account.id}
+            {@const archive = isArchive(account)}
+            <!-- An imported archive sends nothing: no sender name or signature. -->
+            {@const open = !archive && (mail.accounts.length === 1 || expandedAccountId === account.id)}
             <div class="row">
-              <span class="avatar">{account.email.charAt(0).toUpperCase()}</span>
+              {#if archive}
+                <span class="avatar" aria-hidden="true">
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 3h12v3H2V3zm1 3v7h10V6M6.5 9h3" /></svg>
+                </span>
+              {:else}
+                <span class="avatar">{account.email.charAt(0).toUpperCase()}</span>
+              {/if}
               <div class="grow">
                 <div class="strong">
                   {account.displayName || account.email}
@@ -654,13 +663,15 @@
                 {/if}
               </div>
               {#if confirmingRemoveId === account.id}
-                <button class="danger" onclick={() => removeAccount(account.id)}>{t("settings.confirm_remove")}</button>
+                <button class="danger" onclick={() => removeAccount(account.id)}>
+                  {archive ? t("settings.confirm_remove_archive") : t("settings.confirm_remove")}
+                </button>
                 <button class="ghost" onclick={() => (confirmingRemoveId = null)}>{t("settings.cancel")}</button>
               {:else}
                 <button class="ghost" onclick={() => (confirmingRemoveId = account.id)}>
-                  {t("settings.remove_account")}
+                  {archive ? t("settings.remove_archive") : t("settings.remove_account")}
                 </button>
-                {#if mail.accounts.length > 1}
+                {#if mail.accounts.length > 1 && !archive}
                   <button
                     class="ghost chevron"
                     class:open
@@ -672,7 +683,9 @@
               {/if}
             </div>
             {#if confirmingRemoveId === account.id}
-              <div class="warn">{t("settings.remove_confirm")}</div>
+              <div class="warn">
+                {archive ? t("settings.remove_archive_confirm") : t("settings.remove_confirm")}
+              </div>
             {:else if open}
               <div class="identity">
                 <label class="writer-field">

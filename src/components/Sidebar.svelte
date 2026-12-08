@@ -8,7 +8,17 @@
   import { ui } from "../lib/stores/ui.svelte";
   import { updater } from "../lib/stores/update.svelte";
   import Settings from "./settings/Settings.svelte";
+  import { isArchive } from "../lib/accounts";
   import Contacts from "./Contacts.svelte";
+
+  // The settings button shows the user's own initial. An imported archive is
+  // named after its file ("2019-backup.pst"), so it never stands for them.
+  const me = $derived(
+    (mail.account && !isArchive(mail.account) ? mail.account : undefined) ??
+      mail.accounts.find((a) => !isArchive(a)) ??
+      mail.account ??
+      mail.accounts[0],
+  );
 
   async function compose() {
     const draft = await api.createDraft(await mail.composeAccountId());
@@ -181,7 +191,7 @@
       <span class="name">{t("nav.contacts")}</span>
     </button>
     <button class="item" onclick={() => ui.openSettings()} title={collapsed ? t("nav.settings") : undefined}>
-      <span class="avatar">{((mail.account ?? mail.accounts[0])?.email ?? "?").charAt(0).toUpperCase()}</span>
+      <span class="avatar">{(me?.email ?? "?").charAt(0).toUpperCase()}</span>
       <span class="name">{t("nav.settings")}</span>
     </button>
   </div>

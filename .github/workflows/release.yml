@@ -28,6 +28,7 @@ jobs:
     outputs:
       tag: ${{ steps.decide.outputs.tag }}
       release: ${{ steps.decide.outputs.release }}
+      notes: ${{ steps.notes.outputs.notes }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,6 +81,36 @@ jobs:
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # The release notes are the version's section of pcg/CHANGELOG.md
+      # ("## 1.2.3 …" up to the next "## "). They become the release page's
+      # text and the notes the in-app updater shows. A version with no
+      # section stops here rather than shipping with no notes.
+      - name: Release notes
+        id: notes
+        if: steps.decide.outputs.release == 'true'
+        env:
+          TAG: ${{ steps.decide.outputs.tag }}
+        run: |
+          version="${TAG#v}"
+          notes="$(awk -v v="$version" '
+            /^## / {
+              if (found) exit
+              # "## 1.0.37（2026-11-16）": the version, then anything but more of it.
+              found = (index($2, v) == 1 && substr($2, length(v) + 1, 1) !~ /[0-9.]/)
+              next
+            }
+            found' pcg/CHANGELOG.md)"
+          if [[ -z "${notes//[[:space:]]/}" ]]; then
+            echo "::error::pcg/CHANGELOG.md has no section for ${version}"
+            exit 1
+          fi
+          delimiter="NOTES_$(openssl rand -hex 16)"
+          {
+            echo "notes<<${delimiter}"
+            printf '%s\n' "$notes"
+            echo "${delimiter}"
+          } >> "$GITHUB_OUTPUT"
+
   build:
     needs: prepare
     if: needs.prepare.outputs.release == 'true'
@@ -123,6 +154,7 @@ jobs:
           # being built. A tag made with GITHUB_TOKEN starts no further runs.
           tagName: ${{ needs.prepare.outputs.tag }}
           releaseName: "PCG Mail ${{ needs.prepare.outputs.tag }}"
+          releaseBody: ${{ needs.prepare.outputs.notes }}
           releaseCommitish: ${{ github.sha }}
           releaseDraft: false
           # A full release, so the in-app updater (which reads the latest

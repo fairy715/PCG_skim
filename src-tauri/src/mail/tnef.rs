@@ -49,7 +49,7 @@ const MV_FLAG: u16 = 0x1000;
 /// Embedded messages are themselves TNEF; this bounds how deep we follow them.
 const MAX_DEPTH: u8 = 3;
 /// More attachments than this in one wrapper is not mail, it is an attack.
-const MAX_ATTACHMENTS: usize = 500;
+pub(crate) const MAX_ATTACHMENTS: usize = 500;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TnefAttachment {

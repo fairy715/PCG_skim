@@ -2013,21 +2013,14 @@ impl Engine {
             std::fs::create_dir_all(&dir)?;
         }
         for (i, a) in parsed.attachments.iter().enumerate() {
-            let safe_name = a
-                .filename
-                .as_deref()
-                .unwrap_or("attachment")
-                .chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || ".-_ ()".contains(c) {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect::<String>();
+            // Fork: the shared helper caps the name's length (a 300-character
+            // file name made the write, and so the whole message, fail) and
+            // marks the file as downloaded from the internet.
+            let safe_name = crate::mail::attachment_files::safe_file_name(
+                a.filename.as_deref().unwrap_or("attachment"),
+            );
             let path = dir.join(format!("{i}_{safe_name}"));
-            std::fs::write(&path, &a.data)?;
+            crate::mail::attachment_files::write(&path, &a.data)?;
             stored.push(bodies::StoredAttachment {
                 filename: a.filename.clone(),
                 mime_type: a.mime_type.clone(),

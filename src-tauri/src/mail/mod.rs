@@ -1,6 +1,8 @@
 pub mod archive;
+pub mod attachment_files;
 pub mod autoconfig;
 pub mod dns;
+pub mod html_budget;
 pub mod ics;
 pub mod imap_client;
 pub mod lang;

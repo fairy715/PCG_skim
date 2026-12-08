@@ -326,8 +326,13 @@ pub struct ImportReport {
     pub skipped: usize,
 }
 
+/// Most groups one import may create; a file asking for more is not an
+/// address book anyone exported by hand.
+const MAX_IMPORTED_GROUPS: usize = 500;
+
 /// Store what a file held: contacts merged by address, groups created as
-/// named. One transaction, so a failure half-way leaves the book untouched.
+/// named (members go only into groups the file creates, never into ones the
+/// user already has). One transaction, so a failure half-way leaves the book untouched.
 pub fn import(
     conn: &mut Connection,
     entries: &[Imported],
@@ -352,19 +357,23 @@ pub fn import(
                 .push(stored.id);
         }
     }
+    let mut created = 0;
     for (name, members) in memberships {
-        if name.is_empty() {
+        if name.is_empty() || created == MAX_IMPORTED_GROUPS {
             continue;
         }
-        tx.execute(
+        // Only groups this file creates get members. A group the user already
+        // has is theirs: a file from someone else must not slip addresses
+        // into "Finance" so the next mail to it goes to a stranger too.
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO pcg_contact_groups (name) VALUES (?1)",
             params![name],
         )?;
-        let group_id: i64 = tx.query_row(
-            "SELECT id FROM pcg_contact_groups WHERE name = ?1",
-            params![name],
-            |r| r.get(0),
-        )?;
+        if inserted == 0 {
+            continue;
+        }
+        created += 1;
+        let group_id = tx.last_insert_rowid();
         for contact_id in members {
             tx.execute(
                 "INSERT OR IGNORE INTO pcg_contact_group_members (group_id, contact_id)
@@ -577,10 +586,25 @@ fn parse_vcards(text: &str) -> (Vec<Imported>, usize) {
             } else {
                 done.formatted
             };
-            let emails: Vec<String> = done.emails.into_iter().filter(|e| valid_email(e)).collect();
+            let emails: Vec<String> = done
+                .emails
+                .into_iter()
+                .filter(|e| valid_email(e))
+                .take(MAX_ADDRESSES_PER_ENTRY)
+                .collect();
             if emails.is_empty() {
                 skipped += 1;
             }
+            let fields = Fields::new(
+                done.company,
+                done.phone,
+                done.note,
+                done.groups
+                    .into_iter()
+                    .take(MAX_GROUPS_PER_ENTRY)
+                    .map(|g| short(g, MAX_FIELD_CHARS))
+                    .collect(),
+            );
             // An export of a nameless contact names it after its address.
             let name = if emails.iter().any(|e| e.eq_ignore_ascii_case(name.trim())) {
                 String::new()
@@ -588,18 +612,9 @@ fn parse_vcards(text: &str) -> (Vec<Imported>, usize) {
                 name
             };
             // One contact per address: the book is keyed on the address.
+            let name = short(name.trim().to_string(), MAX_FIELD_CHARS);
             for email in emails {
-                out.push(Imported {
-                    contact: Contact {
-                        id: 0,
-                        name: name.trim().to_string(),
-                        email,
-                        company: done.company.clone(),
-                        phone: done.phone.clone(),
-                        note: done.note.clone(),
-                    },
-                    groups: done.groups.clone(),
-                });
+                out.push(fields.entry(&name, email));
             }
             continue;
         }
@@ -827,6 +842,62 @@ fn classify(header: &str) -> Column {
     Column::Other
 }
 
+/// Addresses one card or row may bring. Every address becomes its own contact
+/// with a copy of the other fields, so an entry listing thousands would
+/// multiply a long note into gigabytes.
+const MAX_ADDRESSES_PER_ENTRY: usize = 10;
+/// Groups one card may join.
+const MAX_GROUPS_PER_ENTRY: usize = 20;
+/// Longest name, company, phone or group name kept from a file.
+const MAX_FIELD_CHARS: usize = 200;
+/// Longest note kept from a file.
+const MAX_NOTE_CHARS: usize = 4000;
+
+fn short(mut text: String, max_chars: usize) -> String {
+    if let Some((cut, _)) = text.char_indices().nth(max_chars) {
+        text.truncate(cut);
+    }
+    text
+}
+
+/// What every contact made from one card or row shares, already cut to size.
+struct Fields {
+    company: Option<String>,
+    phone: Option<String>,
+    note: Option<String>,
+    groups: Vec<String>,
+}
+
+impl Fields {
+    fn new(
+        company: Option<String>,
+        phone: Option<String>,
+        note: Option<String>,
+        groups: Vec<String>,
+    ) -> Self {
+        Fields {
+            company: company.map(|c| short(c, MAX_FIELD_CHARS)),
+            phone: phone.map(|p| short(p, MAX_FIELD_CHARS)),
+            note: note.map(|n| short(n, MAX_NOTE_CHARS)),
+            groups,
+        }
+    }
+
+    fn entry(&self, name: &str, email: String) -> Imported {
+        Imported {
+            contact: Contact {
+                id: 0,
+                name: name.to_string(),
+                email,
+                company: self.company.clone(),
+                phone: self.phone.clone(),
+                note: self.note.clone(),
+            },
+            groups: self.groups.clone(),
+        }
+    }
+}
+
 fn parse_csv(text: &str) -> (Vec<Imported>, usize) {
     let first_line = text.lines().next().unwrap_or_default();
     let delimiter = [',', ';', '\t']
@@ -865,23 +936,22 @@ fn parse_csv(text: &str) -> (Vec<Imported>, usize) {
         };
         let emails: Vec<String> = cells(Column::Email)
             .filter(|e| valid_email(e))
+            .take(MAX_ADDRESSES_PER_ENTRY)
             .map(str::to_string)
             .collect();
         if emails.is_empty() {
             skipped += 1;
+            continue;
         }
+        let fields = Fields::new(
+            first(Column::Company),
+            first(Column::Phone),
+            first(Column::Note),
+            Vec::new(),
+        );
+        let name = short(name, MAX_FIELD_CHARS);
         for email in emails {
-            out.push(Imported {
-                contact: Contact {
-                    id: 0,
-                    name: name.clone(),
-                    email,
-                    company: first(Column::Company),
-                    phone: first(Column::Phone),
-                    note: first(Column::Note),
-                },
-                groups: Vec::new(),
-            });
+            out.push(fields.entry(&name, email));
         }
     }
     (out, skipped)
@@ -1268,6 +1338,49 @@ Budi,Santoso,Pak Budi,,budi@example.co.id,,021-555,PT Maju,\n";
             let again = import(conn, &entries, 0)?;
             assert_eq!((again.added, again.updated), (0, 2));
             assert_eq!(list_groups(conn)?[0].member_ids.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn one_card_cannot_multiply_into_gigabytes() {
+        let emails: String = (0..50)
+            .map(|k| format!("EMAIL:a{k}@example.com\n"))
+            .collect();
+        let card = format!(
+            "BEGIN:VCARD\nNOTE:{}\nCATEGORIES:{}\n{emails}END:VCARD\n",
+            "x".repeat(100_000),
+            "g,".repeat(1000)
+        );
+        let (found, _) = parse_file(&card);
+        assert_eq!(found.len(), MAX_ADDRESSES_PER_ENTRY);
+        let first = &found[0];
+        assert_eq!(first.contact.note.as_ref().unwrap().len(), MAX_NOTE_CHARS);
+        assert!(first.groups.len() <= MAX_GROUPS_PER_ENTRY);
+
+        let header = "email,".repeat(50);
+        let row = "a@b.co,".repeat(50);
+        let (found, _) = parse_file(&format!("{header}\n{row}\n"));
+        assert_eq!(found.len(), MAX_ADDRESSES_PER_ENTRY);
+    }
+
+    #[test]
+    fn an_import_never_joins_a_group_the_user_already_has() {
+        let db = db();
+        db.with(|conn| {
+            let (boss, _) = save(conn, &contact("Boss", "boss@example.com"))?;
+            save_group(conn, 0, "Finance", &[boss.id])?;
+            let entries = vec![Imported {
+                contact: contact("Mallory", "mallory@example.net"),
+                groups: vec!["finance".into(), "New".into()],
+            }];
+            import(conn, &entries, 0)?;
+            let groups = list_groups(conn)?;
+            let finance = groups.iter().find(|g| g.name == "Finance").unwrap();
+            assert_eq!(finance.member_ids, [boss.id]);
+            let new = groups.iter().find(|g| g.name == "New").unwrap();
+            assert_eq!(new.member_ids.len(), 1);
             Ok(())
         })
         .unwrap();

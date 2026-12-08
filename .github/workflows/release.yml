@@ -96,7 +96,7 @@ jobs:
             /^## / {
               if (found) exit
               # "## 1.0.37（2026-11-16）": the version, then anything but more of it.
-              found = (index($2, v) == 1 && substr($2, length(v) + 1, 1) !~ /[0-9.]/)
+              found = (index($2, v) == 1 && substr($2, length(v) + 1, 1) !~ /[0-9A-Za-z.+-]/)
               next
             }
             found' pcg/CHANGELOG.md)"
@@ -113,6 +113,11 @@ jobs:
 
   build:
     needs: prepare
+    # The signing key lives in this environment's secrets, which GitHub hands
+    # out only to the branches and tags its protection rules allow (main and
+    # v* tags) — so a workflow edited on any other branch cannot sign. See
+    # pcg/README.md.
+    environment: release
     if: needs.prepare.outputs.release == 'true'
     runs-on: windows-latest
     env:

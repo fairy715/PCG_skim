@@ -30,7 +30,9 @@ pub struct SearchHit {
 fn raw_terms(input: &str) -> Vec<String> {
     input
         .split_whitespace()
-        .map(|t| t.replace('"', ""))
+        // Fork: control characters too — a NUL ends an FTS5 string early,
+        // and the whole search failed.
+        .map(|t| t.replace(|c: char| c == '"' || c.is_control(), ""))
         .filter(|t| !t.is_empty())
         .collect()
 }
@@ -180,7 +182,14 @@ fn search_hits(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut body_stmt =
-        conn.prepare_cached("SELECT body_text FROM message_bodies WHERE message_id = ?1")?;
+        // Fork: only the start of a body is searched for an excerpt. The
+        // excerpt makes several full copies of what it reads, on the one
+        // reader connection everything else waits for, after every pause in
+        // typing; a 20 MB body (any POP3 or PST message can be one) froze the
+        // app for seconds. A match further in still finds the message.
+        conn.prepare_cached(
+            "SELECT substr(body_text, 1, 65536) FROM message_bodies WHERE message_id = ?1",
+        )?;
     let mut hits = Vec::with_capacity(rows.len());
     for (id, thread_id, folder_id, role, subject, from_name, from_addr, date, to, cc, snippet) in
         rows

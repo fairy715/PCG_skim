@@ -212,7 +212,7 @@ pub async fn notify_new_mail(app: &AppHandle, db: &Db, message_pks: &[i64]) {
         }
         None => format!("{URL_SCHEME}://open"),
     };
-    let read_uri = format!("{URL_SCHEME}://read?ids={ids_csv}");
+    let read_uri = format!("{URL_SCHEME}://read?ids={ids_csv}&t={}", read_token());
     let mark_read = mark_read_label(&locale);
 
     // Protocol-activated toast. A body click launches `open_uri`, the button
@@ -310,6 +310,12 @@ pub fn handle_skim_uri(app: &AppHandle, uri: &str, frontend_ready: bool) {
             }
         }
         "read" => {
+            // Fork: only our own toasts may mark mail read. Any web page can
+            // open a `pcgmail://` link, and without this a page could mark
+            // every message read, on the server too, with one URL.
+            if query_value(query, "t") != Some(read_token()) {
+                return;
+            }
             let ids: Vec<i64> = query_value(query, "ids")
                 .map(|v| v.split(',').filter_map(|s| s.parse().ok()).collect())
                 .unwrap_or_default();
@@ -323,6 +329,14 @@ pub fn handle_skim_uri(app: &AppHandle, uri: &str, frontend_ready: bool) {
         }
         _ => {}
     }
+}
+
+/// A secret that only this run of the app knows, put into the "mark as
+/// read" button of the toasts it shows. A toast left over from an earlier run
+/// no longer marks anything, which is a small price; opening still works.
+fn read_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
 }
 
 fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {

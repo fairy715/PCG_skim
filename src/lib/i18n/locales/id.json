@@ -161,6 +161,7 @@
   "reading.attachments": "Lampiran",
   "reading.save": "Simpan",
   "reading.open": "Buka",
+  "reading.attachment_blocked": "File ini dapat menjalankan program, jadi tidak dibuka langsung dari email. Simpan jika Anda memercayai pengirimnya; Windows akan memeriksanya sebelum dijalankan.",
   "reading.loading": "Memuat…",
   "reading.fetching": "Mengambil dari server…",
   "reading.load_failed": "Tidak dapat memuat pesan ini",

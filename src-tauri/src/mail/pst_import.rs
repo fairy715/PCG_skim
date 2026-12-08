@@ -674,7 +674,7 @@ fn run_with(
 
     // The special folders first, so the sidebar is complete from the start —
     // then the standard ones for any role the file did not bring.
-    let already: HashSet<u32> = db.with(|conn| {
+    let mut already: HashSet<u32> = db.with(|conn| {
         ensure_schema(conn)?;
         conn.execute(
             "UPDATE accounts SET folder_delimiter = '/' WHERE id = ?1",
@@ -728,7 +728,10 @@ fn run_with(
                 report(&progress);
             }
             progress.done += 1;
-            if already.contains(&node) {
+            // `insert` doubles as the check: a damaged file can list one
+            // message in several tables (or twice in one), and it is stored
+            // once.
+            if !already.insert(node) {
                 continue;
             }
             let (message, attachments) = match source.message(NodeId::from(node)) {

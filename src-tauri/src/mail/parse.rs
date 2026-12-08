@@ -3,9 +3,19 @@
 use crate::db::models::{Address, NewMessage};
 use mail_parser::{Addr, HeaderName, HeaderValue, MessageParser, MimeHeaders, PartType};
 
+/// Display text from a sender, minus the explicit bidi controls (U+202A–202E,
+/// U+2066–2069). One RLO turns "invoice\u{202E}fdp.exe" into what reads as
+/// "invoiceexe.pdf", or a stranger's name into a colleague's. Ordinary
+/// Arabic or Hebrew text needs none of them: the Unicode algorithm orders it.
+pub fn shown(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .collect()
+}
+
 fn convert_addr(a: &Addr) -> Option<Address> {
     a.address.as_ref().map(|addr| Address {
-        name: a.name.as_ref().map(|n| n.to_string()),
+        name: a.name.as_deref().map(shown),
         addr: addr.to_string(),
     })
 }
@@ -56,7 +66,7 @@ pub fn parse_headers(
         return msg;
     };
 
-    msg.subject = parsed.subject().map(|s| s.to_string());
+    msg.subject = parsed.subject().map(shown);
     msg.message_id = parsed.message_id().map(|s| format!("<{s}>"));
 
     if internal_date.is_none() {
@@ -72,7 +82,7 @@ pub fn parse_headers(
         mail_parser::Address::List(l) => l.first(),
         mail_parser::Address::Group(g) => g.first().and_then(|g| g.addresses.first()),
     }) {
-        msg.from_name = from.name.as_ref().map(|n| n.to_string());
+        msg.from_name = from.name.as_deref().map(shown);
         msg.from_addr = from.address.as_ref().map(|a| a.to_string());
     }
 
@@ -238,7 +248,7 @@ fn extract_body(parsed: &mail_parser::Message<'_>) -> ParsedBody {
         .map(|part| {
             let content_type = part.content_type();
             ParsedAttachment {
-                filename: part.attachment_name().map(|s| s.to_string()),
+                filename: part.attachment_name().map(shown),
                 mime_type: content_type.map(|ct| match ct.subtype() {
                     Some(sub) => format!("{}/{}", ct.ctype(), sub),
                     None => ct.ctype().to_string(),
@@ -307,7 +317,7 @@ fn unwrap_tnef(mut body: ParsedBody) -> ParsedBody {
             size: a.data.len() as i64,
             // Inline only when the message's HTML can actually refer to it.
             is_inline: a.content_id.is_some() && body.html.is_some(),
-            filename: a.filename,
+            filename: a.filename.as_deref().map(shown),
             mime_type: a.mime_type,
             content_id: a.content_id,
             data: a.data,
@@ -667,7 +677,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 pub fn make_snippet(text: &str) -> String {
-    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = shown(text).split_whitespace().collect::<Vec<_>>().join(" ");
     let mut snippet: String = cleaned.chars().take(140).collect();
     if cleaned.chars().count() > 140 {
         snippet.push('…');
@@ -695,6 +705,18 @@ mod tests {
 
     /// A late delivery sorts by arrival, not by its (days old) Date header;
     /// the header only fills in when the server sent no INTERNALDATE.
+    #[test]
+    fn bidi_overrides_never_reach_the_screen() {
+        let msg = headers(
+            "From: =?UTF-8?Q?=E2=80=AEBoss?= <x@evil.example>\r\n\
+             Subject: =?UTF-8?Q?invoice=E2=80=AEfdp.exe?=\r\n\r\n",
+        );
+        assert_eq!(msg.subject.as_deref(), Some("invoicefdp.exe"));
+        assert_eq!(msg.from_name.as_deref(), Some("Boss"));
+        assert_eq!(make_snippet("a\u{2067}b\u{202D}c"), "abc");
+        assert_eq!(shown("שלום world"), "שלום world");
+    }
+
     #[test]
     fn date_is_arrival_with_header_fallback() {
         let raw = b"Date: Fri, 23 Oct 2026 11:12:10 +0000\r\nSubject: x\r\n\r\n";

@@ -70,6 +70,35 @@ fn bidi_value_ok(prop: &str, val: &str) -> bool {
     }
 }
 
+/// CSS functions a mail may use: colours, arithmetic and gradients, none of
+/// which load anything. Everything else — `url()`, `image-set()` (which takes
+/// a bare string URL), `image()`, `expression()`, … — drops the declaration.
+const STYLE_FUNCTIONS: &[&str] = &[
+    "rgb",
+    "rgba",
+    "hsl",
+    "hsla",
+    "calc",
+    "min",
+    "max",
+    "clamp",
+    "linear-gradient",
+    "radial-gradient",
+    "repeating-linear-gradient",
+    "repeating-radial-gradient",
+];
+
+fn functions_ok(val: &str) -> bool {
+    val.match_indices('(').all(|(i, _)| {
+        let name_start = val[..i]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .map_or(0, |j| j + 1);
+        let name = &val[name_start..i];
+        // A bare `(` only nests inside calc() and friends.
+        name.is_empty() || STYLE_FUNCTIONS.contains(&name)
+    })
+}
+
 fn filter_style(value: &str) -> Option<String> {
     let mut kept = Vec::new();
     for decl in value.split(';') {
@@ -97,9 +126,12 @@ fn filter_style(value: &str) -> Option<String> {
         if !bidi_value_ok(&prop, &val_lower) {
             continue;
         }
-        // No external fetches or layout escapes through CSS.
-        if val_lower.contains("url(")
-            || val_lower.contains("expression(")
+        // No external fetches or layout escapes through CSS. Escapes and
+        // comments go first: the browser reads `\75rl(` and `url/**/(` as
+        // `url(`, which a substring check would not see.
+        if val_lower.contains('\\')
+            || val_lower.contains("/*")
+            || !functions_ok(&val_lower)
             || val_lower.contains("fixed")
             || val_lower.contains("absolute")
         {
@@ -350,6 +382,26 @@ mod tests {
             Some("color:red".to_string())
         );
         assert_eq!(filter_style("position: fixed"), None);
+        // The browser reads each of these as a remote fetch.
+        for hidden in [
+            r"background:\75rl(https://x/t.png)",
+            r"background:\75 rl(https://x/t.png)",
+            "background:url/**/(https://x/t.png)",
+            "background:image-set('https://x/i.png' 1x)",
+            "background:-webkit-image-set('https://x/i.png' 1x)",
+            "background:image('https://x/i.png')",
+            "background:cross-fade(url(https://x), red)",
+        ] {
+            assert_eq!(filter_style(hidden), None, "{hidden}");
+        }
+        assert_eq!(
+            filter_style("background: linear-gradient(rgb(1, 2, 3), #fff)"),
+            Some("background:linear-gradient(rgb(1, 2, 3), #fff)".into())
+        );
+        assert_eq!(
+            filter_style("width: calc((100% - 2px) / 2)"),
+            Some("width:calc((100% - 2px) / 2)".into())
+        );
     }
 
     #[test]

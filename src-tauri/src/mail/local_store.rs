@@ -17,7 +17,7 @@
 
 use crate::db::{bodies, queries, Db};
 use crate::error::Result;
-use crate::mail::{parse, threading};
+use crate::mail::{attachment_files, parse, threading};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::path::Path;
@@ -194,9 +194,10 @@ fn write_body(
     }
     let mut stored = Vec::with_capacity(parsed.attachments.len());
     for (i, a) in parsed.attachments.iter().enumerate() {
-        let safe_name = safe_file_name(a.filename.as_deref().unwrap_or("attachment"));
+        let safe_name =
+            attachment_files::safe_file_name(a.filename.as_deref().unwrap_or("attachment"));
         let path = dir.join(format!("{i}_{safe_name}"));
-        std::fs::write(&path, &a.data)?;
+        attachment_files::write(&path, &a.data)?;
         stored.push(bodies::StoredAttachment {
             filename: a.filename.clone(),
             mime_type: a.mime_type.clone(),
@@ -215,37 +216,6 @@ fn write_body(
         &stored,
     )?;
     Ok(())
-}
-
-/// Longest attachment file name kept on disk. Windows caps a whole path at
-/// 260 characters by default, and the cache directory takes its share.
-const MAX_FILE_NAME_CHARS: usize = 100;
-
-/// A name safe to create inside the attachment cache: nothing a file system
-/// reserves, and short enough that a sender's 300-character file name cannot
-/// make the write fail. The extension survives the cut.
-fn safe_file_name(name: &str) -> String {
-    let clean: Vec<char> = name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || ".-_ ()".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if clean.len() <= MAX_FILE_NAME_CHARS {
-        return clean.into_iter().collect();
-    }
-    let ext_start = clean
-        .iter()
-        .rposition(|c| *c == '.')
-        .filter(|dot| clean.len() - dot <= 12)
-        .unwrap_or(clean.len());
-    let ext = &clean[ext_start..];
-    let keep = MAX_FILE_NAME_CHARS - ext.len();
-    clean[..keep].iter().chain(ext).collect()
 }
 
 /// Where a local mutation sends its messages.
@@ -516,21 +486,6 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
              ORDER BY last_date DESC LIMIT 8",
         );
         assert!(subject.contains("idx_pcg_threads_subject"), "{subject}");
-    }
-
-    #[test]
-    fn file_names_are_made_safe_and_kept_short() {
-        assert_eq!(safe_file_name("報告 (final).xlsx"), "報告 (final).xlsx");
-        assert_eq!(safe_file_name("a/b\\c:d*.txt"), "a_b_c_d_.txt");
-        let long = format!("{}.pdf", "x".repeat(400));
-        let safe = safe_file_name(&long);
-        assert_eq!(safe.chars().count(), MAX_FILE_NAME_CHARS);
-        assert!(safe.ends_with(".pdf"));
-        // No extension worth keeping: just cut.
-        assert_eq!(
-            safe_file_name(&"y".repeat(400)).chars().count(),
-            MAX_FILE_NAME_CHARS
-        );
     }
 
     #[test]

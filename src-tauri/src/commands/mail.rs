@@ -1092,6 +1092,8 @@ pub async fn save_attachment(
         .into_path()
         .map_err(|e| SkimError::other("io", e.to_string()))?;
     tokio::fs::copy(&cache_path, &dest_path).await?;
+    // Fork: a saved attachment keeps its "downloaded from the internet" mark.
+    crate::mail::attachment_files::mark_from_internet(&dest_path);
     Ok(Some(dest_path.to_string_lossy().into_owned()))
 }
 
@@ -1111,6 +1113,21 @@ pub async fn open_attachment(
     let cache_path = file
         .cache_path
         .ok_or_else(|| SkimError::other("mail", "attachment is not downloaded yet"))?;
+    // Fork: a program, script or shortcut is never started from a mail — one
+    // click would run whatever the sender chose. It can still be saved (and
+    // then carries the Mark of the Web, so SmartScreen sees it first). Both
+    // names are checked: the one shown and the one on disk.
+    let shown = file.filename.as_deref().unwrap_or_default();
+    if crate::mail::attachment_files::runs_code(shown)
+        || crate::mail::attachment_files::runs_code(&cache_path)
+    {
+        return Err(SkimError::other(
+            "attachment_blocked",
+            "this kind of file can run programs, so it is not opened from mail; save it instead",
+        ));
+    }
+    // Files cached before the mark was written get it now.
+    crate::mail::attachment_files::mark_from_internet(std::path::Path::new(&cache_path));
     app.opener()
         .open_path(cache_path, None::<&str>)
         .map_err(|e| SkimError::other("io", e.to_string()))

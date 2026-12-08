@@ -161,6 +161,7 @@
   "reading.attachments": "Attachments",
   "reading.save": "Save",
   "reading.open": "Open",
+  "reading.attachment_blocked": "This file can run programs, so it isn't opened from mail. Save it if you trust the sender; Windows will check it before it runs.",
   "reading.loading": "Loading…",
   "reading.fetching": "Fetching from the server…",
   "reading.load_failed": "Couldn't load this message",

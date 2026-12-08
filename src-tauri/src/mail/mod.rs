@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod attachment_files;
 pub mod autoconfig;
 pub mod dns;
 pub mod ics;

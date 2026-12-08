@@ -161,6 +161,7 @@
   "reading.attachments": "附件",
   "reading.save": "儲存",
   "reading.open": "開啟",
+  "reading.attachment_blocked": "這個檔案可以執行程式，所以不會從郵件直接開啟。確定寄件人可信的話請先儲存，Windows 會在執行前檢查它。",
   "reading.loading": "載入中…",
   "reading.fetching": "正在從伺服器擷取…",
   "reading.load_failed": "無法載入這封郵件",

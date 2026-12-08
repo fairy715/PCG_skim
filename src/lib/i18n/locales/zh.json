@@ -149,6 +149,7 @@
   "reading.attachments": "附件",
   "reading.save": "保存",
   "reading.open": "打开",
+  "reading.attachment_blocked": "这个文件可以运行程序，所以不会从邮件直接打开。确定发件人可信的话请先保存，Windows 会在运行前检查它。",
   "reading.loading": "加载中…",
   "reading.fetching": "正在从服务器获取…",
   "reading.load_failed": "无法加载此邮件",

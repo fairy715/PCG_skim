@@ -1,9 +1,23 @@
 <script lang="ts">
-  import { api } from "../lib/api";
+  import { api, errorCode } from "../lib/api";
   import { t } from "../lib/i18n/index.svelte";
   import type { AttachmentMeta } from "../lib/types";
 
   let { attachments }: { attachments: AttachmentMeta[] } = $props();
+
+  // Fork: programs and scripts are not opened from mail (the core refuses);
+  // say why under the chip instead of failing silently.
+  let blockedId = $state<number | null>(null);
+
+  async function open(id: number) {
+    blockedId = null;
+    try {
+      await api.openAttachment(id);
+    } catch (e) {
+      if (errorCode(e) === "attachment_blocked") blockedId = id;
+      else throw e;
+    }
+  }
 
   function formatSize(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
@@ -17,7 +31,7 @@
   <div class="row">
     {#each attachments as a (a.id)}
       <div class="chip">
-        <button class="name" onclick={() => api.openAttachment(a.id)} title={t("reading.open")}>
+        <button class="name" onclick={() => void open(a.id)} title={t("reading.open")}>
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2">
             <path d="M10 2.5H4.5v11h7V6L10 2.5zM10 2.5V6h1.5" />
           </svg>
@@ -32,11 +46,19 @@
       </div>
     {/each}
   </div>
+  {#if blockedId !== null}
+    <div class="blocked">{t("reading.attachment_blocked")}</div>
+  {/if}
 </div>
 
 <style>
   .chips {
     margin-top: 16px;
+  }
+  .blocked {
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--text-faint);
   }
   .row {
     display: flex;

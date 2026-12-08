@@ -67,7 +67,9 @@ pub async fn save_contact(state: State<'_, AppState>, contact: Contact) -> Resul
             let taken: bool = conn
                 .prepare_cached("SELECT 1 FROM pcg_contacts WHERE email = ?1 AND id <> ?2")?
                 .exists(rusqlite::params![email, id])?;
-            if id != 0 && taken {
+            // A new contact typed onto a known address would otherwise be
+            // merged into it and the typed fields quietly dropped.
+            if taken {
                 return Ok(Err(SkimError::other(
                     "contact_exists",
                     "another contact already has this address",

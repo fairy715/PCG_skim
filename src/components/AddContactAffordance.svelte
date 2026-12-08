@@ -2,7 +2,7 @@
   // Hover button beside a sender's address: one click files them in the
   // address book (fork addition). Shaped after CopyAffordance, which it sits
   // next to — same size, same reveal, same brief checkmark.
-  import { api } from "../lib/api";
+  import { api, errorCode } from "../lib/api";
   import { t } from "../lib/i18n/index.svelte";
 
   interface Props {
@@ -21,8 +21,10 @@
     e.preventDefault();
     try {
       await api.saveContact({ id: 0, name: name ?? "", email, company: null, phone: null, note: null });
-    } catch {
-      return; // not an address worth keeping; nothing to confirm
+    } catch (err) {
+      // Already in the book is as good as added; anything else is an address
+      // not worth keeping, with nothing to confirm.
+      if (errorCode(err) !== "contact_exists") return;
     }
     justAdded = true;
     if (timer !== undefined) clearTimeout(timer);

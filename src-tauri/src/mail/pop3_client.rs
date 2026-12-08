@@ -171,7 +171,10 @@ impl<S: Stream> Pop3<S> {
         };
         tokio::time::timeout(deadline, read)
             .await
-            .map_err(|_| network("the POP3 server is sending too slowly"))?
+            // Not a `network` error: it is this message that cannot be
+            // fetched in time, and it counts against the message (see
+            // `pop3::note_failure`) rather than stalling every pass.
+            .map_err(|_| SkimError::other("pop3_slow", "the POP3 server is sending too slowly"))?
     }
 
     pub async fn read_greeting(&mut self) -> Result<()> {
@@ -527,7 +530,7 @@ mod tests {
             .read_multiline(MAX_MESSAGE_BYTES, std::time::Duration::from_millis(200))
             .await
             .unwrap_err();
-        assert_eq!(err.code(), "network");
+        assert_eq!(err.code(), "pop3_slow");
     }
 
     #[test]

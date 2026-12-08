@@ -53,7 +53,10 @@ PCG Mail 是公司內部使用的郵件程式，以開源的 [Skim](https://gith
   1. 在 [CHANGELOG.md](CHANGELOG.md) 最上面加一節 `## x.y.z（日期）`，寫這版的變更。這一節會成為 Release 頁面的說明，也是程式內更新提示顯示的內容；沒寫的話發版會停下來。
   2. 把 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 裡的版本號改成新版本。
   3. 合併到 main，就會自動建置、簽章並發佈到 Releases，不需要手動推標籤。
-- 自動更新的簽章私鑰放在 GitHub secret `TAURI_SIGNING_PRIVATE_KEY`。
+- 自動更新的簽章私鑰（`TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）應放在 GitHub 的 **release 環境**，不要放在一般的 repository secret，這樣只有 main 分支的發版流程拿得到，別的分支改了流程也簽不了章。設定一次就好：
+  1. Settings → Environments → `release`（第一次發版後會自動出現，也可以先按 New environment 建立）。
+  2. Deployment branches and tags 選 **Selected branches and tags**，只加 `main`。
+  3. 在這個環境的 Environment secrets 加上上面兩個 secret，再到 Settings → Secrets and variables → Actions 把同名的 repository secret 刪掉。
 - 測試用郵件伺服器：`scripts/pcg-mail-test-server.sh`（只能在可拋棄的測試環境使用）。
 
 ## 授權

@@ -120,9 +120,10 @@ fn now_unix() -> i64 {
 /// Write one raw message into a local folder — header row, threading, body,
 /// attachments and search index — and return its `messages.id`.
 ///
-/// All or nothing: when an attachment cannot be written (a full disk, or an
-/// antivirus refusing the file) the message row goes again, so a retry does
-/// not leave a bodiless duplicate behind.
+/// An attachment file that cannot be written (an antivirus refusing it) is
+/// left out and the message kept. Anything else that fails after the row is
+/// in — the attachment folder, the body — removes the row again, so a retry
+/// does not leave a bodiless duplicate behind.
 pub fn store_raw(
     conn: &mut Connection,
     data_dir: &Path,
@@ -197,7 +198,13 @@ fn write_body(
         let safe_name =
             attachment_files::safe_file_name(a.filename.as_deref().unwrap_or("attachment"));
         let path = dir.join(format!("{i}_{safe_name}"));
-        attachment_files::write(&path, &a.data)?;
+        // One file that won't write — an antivirus quarantining it, most
+        // often — costs that file, not the message: refusing the whole
+        // message would, after a few retries, leave it on the server unseen.
+        if let Err(e) = attachment_files::write(&path, &a.data) {
+            tracing::warn!(message_pk, error = %e, "cannot write an attachment; skipped");
+            continue;
+        }
         stored.push(bodies::StoredAttachment {
             filename: a.filename.clone(),
             mime_type: a.mime_type.clone(),

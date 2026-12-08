@@ -326,8 +326,13 @@ pub struct ImportReport {
     pub skipped: usize,
 }
 
+/// Most groups one import may create; a file asking for more is not an
+/// address book anyone exported by hand.
+const MAX_IMPORTED_GROUPS: usize = 500;
+
 /// Store what a file held: contacts merged by address, groups created as
-/// named. One transaction, so a failure half-way leaves the book untouched.
+/// named (members go only into groups the file creates, never into ones the
+/// user already has). One transaction, so a failure half-way leaves the book untouched.
 pub fn import(
     conn: &mut Connection,
     entries: &[Imported],
@@ -352,19 +357,23 @@ pub fn import(
                 .push(stored.id);
         }
     }
+    let mut created = 0;
     for (name, members) in memberships {
-        if name.is_empty() {
+        if name.is_empty() || created == MAX_IMPORTED_GROUPS {
             continue;
         }
-        tx.execute(
+        // Only groups this file creates get members. A group the user already
+        // has is theirs: a file from someone else must not slip addresses
+        // into "Finance" so the next mail to it goes to a stranger too.
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO pcg_contact_groups (name) VALUES (?1)",
             params![name],
         )?;
-        let group_id: i64 = tx.query_row(
-            "SELECT id FROM pcg_contact_groups WHERE name = ?1",
-            params![name],
-            |r| r.get(0),
-        )?;
+        if inserted == 0 {
+            continue;
+        }
+        created += 1;
+        let group_id = tx.last_insert_rowid();
         for contact_id in members {
             tx.execute(
                 "INSERT OR IGNORE INTO pcg_contact_group_members (group_id, contact_id)
@@ -1268,6 +1277,27 @@ Budi,Santoso,Pak Budi,,budi@example.co.id,,021-555,PT Maju,\n";
             let again = import(conn, &entries, 0)?;
             assert_eq!((again.added, again.updated), (0, 2));
             assert_eq!(list_groups(conn)?[0].member_ids.len(), 2);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_import_never_joins_a_group_the_user_already_has() {
+        let db = db();
+        db.with(|conn| {
+            let (boss, _) = save(conn, &contact("Boss", "boss@example.com"))?;
+            save_group(conn, 0, "Finance", &[boss.id])?;
+            let entries = vec![Imported {
+                contact: contact("Mallory", "mallory@example.net"),
+                groups: vec!["finance".into(), "New".into()],
+            }];
+            import(conn, &entries, 0)?;
+            let groups = list_groups(conn)?;
+            let finance = groups.iter().find(|g| g.name == "Finance").unwrap();
+            assert_eq!(finance.member_ids, [boss.id]);
+            let new = groups.iter().find(|g| g.name == "New").unwrap();
+            assert_eq!(new.member_ids.len(), 1);
             Ok(())
         })
         .unwrap();

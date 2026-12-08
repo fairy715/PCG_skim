@@ -11,6 +11,7 @@ PCG Mail 是公司內部使用的郵件程式，以開源的 [Skim](https://gith
 ### 收信
 
 - **POP3 收信**：新增帳號時可選 IMAP 或 POP3。POP3 會把郵件下載到這台電腦，**伺服器上的郵件不會刪除**；已讀、封存、刪除只記錄在本機。每 3 分鐘檢查一次新信。
+- **Office 365／Outlook.com**：新增帳號時按「用 Microsoft 登入」，在微軟頁面登入即可，收信走 IMAP、寄信走 SMTP（Microsoft 已關閉帳號密碼的 POP3／IMAP 登入，所以 Office 365 只能用這個方式）。應用程式註冊在 Microsoft Entra，識別碼放在 GitHub secret `SKIM_MICROSOFT_CLIENT_ID`，建置時寫入程式。公司若設定第三方程式需管理員核准，請 IT 在「企業應用程式」中對 PCG Mail 授與管理員同意。
 - **一律加密連線**：POP3 使用 995 埠（TLS），或在其他埠先升級為 STLS；伺服器不支援加密就拒絕連線，密碼不會以明文送出。
 - **winmail.dat 自動拆開**：Outlook 寄出的 `winmail.dat`（TNEF 格式）會自動還原成裡面的原始附件與內文。只拆開確實標明為 winmail.dat 的附件。
 - **公司憑證**：所有連線（郵件伺服器、AI、自動更新）都信任 Windows 憑證存放區，公司自建的 CA 不需另外設定。
@@ -43,7 +44,6 @@ PCG Mail 是公司內部使用的郵件程式，以開源的 [Skim](https://gith
 
 ## 目前不支援
 
-- **Office 365**：程式本身支援 Microsoft 帳號登入，但需要公司在 Microsoft Entra 註冊應用程式，並把它的識別碼設成 GitHub secret `SKIM_MICROSOFT_CLIENT_ID`。設定之前，「用 Microsoft 登入」按鈕不會出現。POP3 只支援帳號密碼登入，所以也不能收 Office 365。
 - **公司目錄（LDAP／AD）查詢**：尚未開始，需要 IT 提供伺服器位址、Base DN 與登入方式。
 
 ## 開發與發版

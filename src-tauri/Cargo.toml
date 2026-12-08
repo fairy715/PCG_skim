@@ -66,6 +66,8 @@ url = "2"
 sha2 = "0.11"
 getrandom = "0.3"
 ammonia = "4"
+# The parser ammonia uses, run once over a counting sink (mail/html_budget.rs).
+html5ever = "0.40"
 tauri-winrt-notification = "0.7"
 # `Win32_NetworkManagement_Dns`: DnsQuery_W for onboarding's MX probe. The system
 # resolver (and its cache) instead of a bundled stub resolver — nothing new to

@@ -1,4 +1,5 @@
-//! IPC surface of the PST import (fork addition, see `mail::pst_import`).
+//! IPC surface of the mail import — PST, mbox, EML (fork addition, see
+//! `mail::pst_import` and `mail::mail_files`).
 
 use crate::db::accounts as db_accounts;
 use crate::db::models::Account;
@@ -57,18 +58,28 @@ fn archive_account(
     Ok((account, true))
 }
 
-/// Ask for a `.pst` file and import it into a local archive. Returns the
-/// archive's account right away — the import itself runs in the background
-/// and reports through `import:progress` — or `None` if the user cancelled.
+/// Ask for a mail file — `.pst`, mbox or `.eml` — or, with `folder`, a folder
+/// of them (a Thunderbird profile folder, a Windows Live Mail store), and
+/// import it into a local archive. Returns the archive's account right away —
+/// the import itself runs in the background and reports through
+/// `import:progress` — or `None` if the user cancelled.
 #[tauri::command]
-pub async fn import_pst(app: AppHandle, state: State<'_, AppState>) -> Result<Option<Account>> {
-    let dialog = app
-        .dialog()
-        .file()
-        .add_filter("Outlook data file", &["pst"]);
-    let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_file())
-        .await
-        .map_err(|e| SkimError::other("internal", e.to_string()))?;
+pub async fn import_pst(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder: Option<bool>,
+) -> Result<Option<Account>> {
+    let dialog = app.dialog().file();
+    let picked = if folder.unwrap_or(false) {
+        tokio::task::spawn_blocking(move || dialog.blocking_pick_folder()).await
+    } else {
+        // Thunderbird's own mbox files have no extension, hence "all files".
+        let dialog = dialog
+            .add_filter("Mail files", &["pst", "mbox", "mbx", "eml"])
+            .add_filter("All files", &["*"]);
+        tokio::task::spawn_blocking(move || dialog.blocking_pick_file()).await
+    }
+    .map_err(|e| SkimError::other("internal", e.to_string()))?;
     let Some(picked) = picked else {
         return Ok(None);
     };
@@ -85,11 +96,11 @@ pub async fn import_pst(app: AppHandle, state: State<'_, AppState>) -> Result<Op
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "archive.pst".into());
-    let stem = path
-        .file_stem()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| file_name.clone());
+        .unwrap_or_else(|| "archive".into());
+    let stem = match path.file_stem() {
+        Some(stem) if !path.is_dir() => stem.to_string_lossy().into_owned(),
+        _ => file_name.clone(),
+    };
     let (account, created) = state
         .db
         .call(move |conn| archive_account(conn, &identity.key, &file_name, &stem))

@@ -99,6 +99,12 @@ fn stem_of(path: &Path) -> String {
 /// Everything importable under `root`, in a stable order. `None` when
 /// cancelled.
 fn collect(root: &Path, cancel: &AtomicBool) -> Result<Option<Vec<Item>>> {
+    if !root.exists() {
+        return Err(SkimError::other(
+            IMPORT_ERROR,
+            "the file or folder is not there",
+        ));
+    }
     if root.is_file() {
         let kind = classify(root).ok_or_else(not_mail)?;
         let folder = match kind {
@@ -133,7 +139,7 @@ fn collect(root: &Path, cancel: &AtomicBool) -> Result<Option<Vec<Item>>> {
             seen += 1;
             if seen > MAX_FILES {
                 return Err(SkimError::other(
-                    "import",
+                    IMPORT_ERROR,
                     "this folder holds too many files to be a mail store",
                 ));
             }
@@ -193,9 +199,13 @@ fn collect(root: &Path, cancel: &AtomicBool) -> Result<Option<Vec<Item>>> {
     Ok(Some(items))
 }
 
+/// Error code of a source that cannot be imported — the PST import's, which
+/// this shares a button and an error path with.
+const IMPORT_ERROR: &str = "pst";
+
 fn not_mail() -> SkimError {
     SkimError::other(
-        "import",
+        IMPORT_ERROR,
         "no mail found here (.pst, .mbox or .eml, or a Thunderbird or Windows Live Mail folder)",
     )
 }

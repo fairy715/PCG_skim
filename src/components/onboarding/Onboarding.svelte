@@ -7,6 +7,8 @@
   import { mail } from "../../lib/stores/mail.svelte";
   import type { Account } from "../../lib/types";
   import ConnectForm from "./ConnectForm.svelte";
+  import shibaIcon from "../../assets/shiba-icon.svg";
+  import shiba from "../../assets/shiba.svg";
 
   let { oncomplete }: { oncomplete: (account: Account) => void } = $props();
 
@@ -101,13 +103,10 @@
   {#if step === "welcome"}
     <div class="card welcome">
       <div class="wordmark">
-        <svg class="mark" width="22" height="22" viewBox="0 0 96 96" aria-hidden="true">
-          <rect width="96" height="96" rx="22" fill="#eadfc2" />
-          <rect x="25" y="39" width="46" height="8.5" rx="4.25" fill="#0d0d10" />
-          <rect x="25" y="55" width="29" height="8.5" rx="4.25" fill="#0d0d10" fill-opacity="0.55" />
-        </svg>
+        <img class="mark" src={shibaIcon} width="22" height="22" alt="" />
         {t("app.name")}
       </div>
+      <img class="mascot" src={shiba} alt="" />
       <h1>
         {t("onb.tagline_1")}<br />
         <em>{t("onb.tagline_2")}</em>
@@ -307,6 +306,13 @@
   }
   .mark {
     flex-shrink: 0;
+    border-radius: 5px;
+  }
+  .mascot {
+    display: block;
+    width: 120px;
+    height: 135px;
+    margin: -24px 0 12px -8px;
   }
   h1 {
     font-size: 44px;

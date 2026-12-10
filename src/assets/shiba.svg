@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 900" width="800" height="900">
+  <defs>
+    <radialGradient id="fur" cx="0.38" cy="0.28" r="0.85">
+      <stop offset="0" stop-color="#FFC27A"/>
+      <stop offset="0.45" stop-color="#F59A42"/>
+      <stop offset="1" stop-color="#C9601C"/>
+    </radialGradient>
+    <radialGradient id="cream" cx="0.45" cy="0.3" r="0.8">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="0.6" stop-color="#FFF3E2"/>
+      <stop offset="1" stop-color="#F2D7B8"/>
+    </radialGradient>
+    <radialGradient id="earIn" cx="0.5" cy="0.7" r="0.7">
+      <stop offset="0" stop-color="#FFE0C8"/>
+      <stop offset="1" stop-color="#F7B28C"/>
+    </radialGradient>
+    <radialGradient id="eye" cx="0.4" cy="0.35" r="0.7">
+      <stop offset="0" stop-color="#3A3F5C"/>
+      <stop offset="0.7" stop-color="#11131F"/>
+      <stop offset="1" stop-color="#05060B"/>
+    </radialGradient>
+    <radialGradient id="nose" cx="0.4" cy="0.3" r="0.8">
+      <stop offset="0" stop-color="#5A4038"/>
+      <stop offset="1" stop-color="#1E1411"/>
+    </radialGradient>
+    <linearGradient id="env" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E4EAF5"/>
+    </linearGradient>
+    <radialGradient id="seal" cx="0.35" cy="0.3" r="0.8">
+      <stop offset="0" stop-color="#FF7A5C"/>
+      <stop offset="1" stop-color="#C02A17"/>
+    </radialGradient>
+    <radialGradient id="shadow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#000" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3DE0A8"/>
+      <stop offset="1" stop-color="#14A673"/>
+    </linearGradient>
+  </defs>
+
+  <!-- ground shadow -->
+  <ellipse cx="400" cy="860" rx="250" ry="30" fill="url(#shadow)"/>
+
+  <!-- tail (curled) -->
+  <path d="M600 640 C700 600 720 500 660 470 C620 452 590 490 615 520 C640 550 640 600 580 620 Z" fill="url(#fur)"/>
+  <path d="M640 488 C664 498 668 530 648 548" fill="none" stroke="#FFF3E2" stroke-width="22" stroke-linecap="round"/>
+
+  <!-- body -->
+  <path d="M400 470 C560 470 640 580 640 700 C640 800 560 850 400 850 C240 850 160 800 160 700 C160 580 240 470 400 470 Z" fill="url(#fur)"/>
+  <path d="M400 540 C490 540 540 610 540 700 C540 790 490 830 400 830 C310 830 260 790 260 700 C260 610 310 540 400 540 Z" fill="url(#cream)"/>
+
+  <!-- feet -->
+  <ellipse cx="300" cy="835" rx="70" ry="34" fill="url(#cream)"/>
+  <ellipse cx="500" cy="835" rx="70" ry="34" fill="url(#cream)"/>
+
+  <!-- ears -->
+  <path d="M190 300 C180 200 200 110 235 80 C260 60 285 75 300 95 L380 200 Z" fill="url(#fur)"/>
+  <path d="M610 300 C620 200 600 110 565 80 C540 60 515 75 500 95 L420 200 Z" fill="url(#fur)"/>
+  <path d="M225 270 C220 200 232 140 250 120 L340 215 Z" fill="url(#earIn)"/>
+  <path d="M575 270 C580 200 568 140 550 120 L460 215 Z" fill="url(#earIn)"/>
+
+  <!-- head -->
+  <path d="M400 150 C590 150 680 270 680 400 C680 540 570 610 400 610 C230 610 120 540 120 400 C120 270 210 150 400 150 Z" fill="url(#fur)"/>
+  <!-- mask -->
+  <path d="M400 380 C455 380 490 345 545 345 C625 345 660 420 650 470 C632 560 540 605 400 605 C260 605 168 560 150 470 C140 420 175 345 255 345 C310 345 345 380 400 380 Z" fill="url(#cream)"/>
+  <!-- eyebrow dots -->
+  <ellipse cx="300" cy="290" rx="30" ry="18" fill="#FFF3E2"/>
+  <ellipse cx="500" cy="290" rx="30" ry="18" fill="#FFF3E2"/>
+
+  <!-- eyes -->
+  <ellipse cx="292" cy="370" rx="50" ry="56" fill="url(#eye)"/>
+  <ellipse cx="508" cy="370" rx="50" ry="56" fill="url(#eye)"/>
+  <circle cx="276" cy="350" r="18" fill="#FFFFFF"/>
+  <circle cx="492" cy="350" r="18" fill="#FFFFFF"/>
+  <circle cx="306" cy="392" r="7" fill="#FFFFFF" opacity="0.8"/>
+  <circle cx="522" cy="392" r="7" fill="#FFFFFF" opacity="0.8"/>
+
+  <!-- blush -->
+  <ellipse cx="215" cy="455" rx="38" ry="20" fill="#FF9C7A" opacity="0.55"/>
+  <ellipse cx="585" cy="455" rx="38" ry="20" fill="#FF9C7A" opacity="0.55"/>
+
+  <!-- nose + mouth -->
+  <path d="M368 430 C385 418 415 418 432 430 C436 452 418 466 400 468 C382 466 364 452 368 430 Z" fill="url(#nose)"/>
+  <ellipse cx="390" cy="432" rx="10" ry="5" fill="#FFFFFF" opacity="0.5"/>
+  <path d="M400 468 L400 488 M400 488 C390 506 366 506 356 492 M400 488 C410 506 434 506 444 492" fill="none" stroke="#3B2618" stroke-width="9" stroke-linecap="round"/>
+
+  <!-- mail cap -->
+  <path d="M290 190 C300 120 500 120 510 190 C470 176 330 176 290 190 Z" fill="url(#cap)"/>
+  <path d="M290 190 C330 176 470 176 510 190 C540 196 560 208 556 218 C500 204 300 204 244 218 C240 208 260 196 290 190 Z" fill="#0F8A5E"/>
+  <rect x="380" y="140" width="40" height="28" rx="6" fill="#FFFFFF" opacity="0.9"/>
+  <path d="M384 146 L400 158 L416 146" fill="none" stroke="#14A673" stroke-width="4"/>
+  <path d="M320 150 C360 132 420 130 470 142" fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" opacity="0.35"/>
+
+  <!-- envelope in paws -->
+  <g transform="rotate(-5 400 680)">
+    <rect x="270" y="600" width="260" height="170" rx="22" fill="url(#env)"/>
+    <path d="M282 614 L400 700 L518 614" fill="none" stroke="#B9C4D8" stroke-width="10" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="400" cy="700" r="28" fill="url(#seal)"/>
+    <circle cx="392" cy="692" r="8" fill="#FFFFFF" opacity="0.45"/>
+  </g>
+  <!-- paws over envelope -->
+  <ellipse cx="270" cy="690" rx="44" ry="36" fill="url(#cream)"/>
+  <ellipse cx="530" cy="672" rx="44" ry="36" fill="url(#cream)"/>
+
+  <!-- gloss on head -->
+  <path d="M170 330 C180 280 205 245 240 220" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" opacity="0.35"/>
+</svg>

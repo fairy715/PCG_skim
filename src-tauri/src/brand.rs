@@ -12,7 +12,7 @@
 
 /// Name shown to the user: window title, tray, notifications, installer.
 /// Must match `productName` in `tauri.conf.json`.
-pub const NAME: &str = "PCG Mail";
+pub const NAME: &str = "Shiba Mail";
 
 /// Application identifier. Names the data folder and the toast identity, and
 /// keeps a second copy from starting. Must match `identifier` in
@@ -26,6 +26,8 @@ pub const URL_SCHEME: &str = "pcgmail";
 pub const URL_PREFIX: &str = "pcgmail://";
 
 /// Service name under which passwords are kept in Windows Credential Manager.
+/// Frozen at the product's first name: renaming it would lose every saved
+/// password. Nobody sees it but Credential Manager.
 pub const CREDENTIAL_SERVICE: &str = "PCG Mail";
 
 /// Folder in the user's profile that holds the notification icon.

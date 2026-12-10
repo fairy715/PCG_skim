@@ -1,15 +1,15 @@
 > [!NOTE]
-> **這是 PCG Mail**：以 Skim 為基礎、供公司內部使用的版本。新增了 POP3 收信、winmail.dat 自動拆開、Outlook PST 匯入、通訊錄、繁體中文與印尼文，並信任 Windows 憑證存放區。
+> **這是 Shiba Mail（柴柴信，原名 PCG Mail）**：以 Skim 為基礎、供公司內部使用的版本。新增了 POP3 收信、winmail.dat 自動拆開、Outlook PST 匯入、通訊錄、繁體中文與印尼文，並信任 Windows 憑證存放區。
 >
 > - 功能說明與截圖：[pcg/README.md](pcg/README.md)
 > - 各版本變更：[pcg/CHANGELOG.md](pcg/CHANGELOG.md)
-> - 下載：[最新版 PCG Mail](https://github.com/fairy715/pcg_skim/releases/latest)（`PCG.Mail_x.y.z_x64-setup.exe`）
+> - 下載：[最新版 Shiba Mail](https://github.com/fairy715/pcg_skim/releases/latest)（`Shiba.Mail_x.y.z_x64-setup.exe`）
 >
 > 以下是原作者 Skim 的說明，其中的下載連結與「沒有聯絡人功能」等描述指的是原版。
 
 <div align="center">
 
-<img src="src-tauri/icons/128x128.png" alt="Skim logo" width="88">
+<img src="src-tauri/icons/128x128.png" alt="Shiba Mail logo" width="88">
 
 # Skim
 

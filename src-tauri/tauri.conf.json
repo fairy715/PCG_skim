@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "PCG Mail",
+  "productName": "Shiba Mail",
   "version": "1.0.40",
   "identifier": "com.pcg.mail",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "PCG Mail",
+        "title": "Shiba Mail",
         "width": 1200,
         "height": 800,
         "minWidth": 900,
@@ -49,8 +49,13 @@
       "icons/icon.ico"
     ],
     "windows": {
+      "wix": {
+        "upgradeCode": "2716dbf8-1857-557a-b422-fffdd5b393a1"
+      },
       "nsis": {
         "installMode": "currentUser",
+        "headerImage": "./windows/nsis-header.bmp",
+        "sidebarImage": "./windows/nsis-sidebar.bmp",
         "installerHooks": "./windows/hooks.nsh"
       }
     }

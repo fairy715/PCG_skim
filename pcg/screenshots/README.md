@@ -1,4 +1,4 @@
-# PCG Mail screenshots
+# Shiba Mail screenshots
 
 Screens added in this fork, rendered from the real Svelte components with
 sample data (no mail server, no real people). Traditional Chinese UI, light

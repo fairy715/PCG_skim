@@ -28,7 +28,7 @@ use crate::db::models::{Address, NewMessage};
 use crate::db::Db;
 use crate::error::{Result, SkimError};
 use crate::mail::parse::{self, ParsedAttachment, ParsedBody};
-use crate::mail::{local_store, pst_contacts, tnef};
+use crate::mail::{local_store, mail_files, pst_contacts, tnef};
 use outlook_pst::ltp::prop_context::PropertyValue;
 use outlook_pst::messaging::attachment::{
     AnsiAttachment, Attachment, AttachmentData, UnicodeAttachment,
@@ -358,7 +358,7 @@ impl Walk<'_> {
 
 /// The special-use role of a top-level folder, by the names Outlook gives it
 /// in English, Chinese and Indonesian.
-fn role_for(path: &[String]) -> Option<&'static str> {
+pub(crate) fn role_for(path: &[String]) -> Option<&'static str> {
     let [name] = path else { return None };
     let role = match name.to_lowercase().as_str() {
         "inbox" | "收件匣" | "收件箱" | "kotak masuk" => "inbox",
@@ -370,7 +370,7 @@ fn role_for(path: &[String]) -> Option<&'static str> {
         "junk e-mail" | "junk email" | "junk" | "垃圾郵件" | "垃圾邮件" | "email sampah" => {
             "junk"
         }
-        "archive" | "封存" | "存档" | "arsip" => "archive",
+        "archive" | "archives" | "封存" | "存档" | "arsip" => "archive",
         _ => return None,
     };
     Some(role)
@@ -600,7 +600,7 @@ pub fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 }
 
 /// Find or create the sidebar folder for a PST folder path.
-fn ensure_folder(
+pub(crate) fn ensure_folder(
     conn: &rusqlite::Connection,
     account_id: &str,
     path: &[String],
@@ -635,6 +635,10 @@ pub fn run(
     cancel: &AtomicBool,
     report: impl FnMut(&Progress),
 ) -> Result<Progress> {
+    // EML and MBOX sources share the running, progress and resuming here.
+    if !mail_files::is_pst(path) {
+        return mail_files::run_with(db, data_dir, account_id, path, cancel, REPORT_EVERY, report);
+    }
     run_with(db, data_dir, account_id, path, cancel, REPORT_EVERY, report)
 }
 
@@ -806,6 +810,11 @@ pub struct Identity {
 
 /// Check that `path` is a readable PST and return its identity.
 pub fn identify(path: &Path) -> Result<Identity> {
+    if !mail_files::is_pst(path) {
+        return Ok(Identity {
+            key: mail_files::identify(path)?,
+        });
+    }
     let source = Source::open(path)?;
     Ok(Identity {
         key: source.record_key()?,
@@ -959,7 +968,7 @@ pub fn resume(app: &AppHandle, db: &Db, data_dir: &Path, account_id: &str) {
         .with(|conn| crate::db::queries::get_setting(conn, &key))
         .ok()
         .flatten();
-    let Some(path) = path.filter(|p| Path::new(p).is_file()) else {
+    let Some(path) = path.filter(|p| Path::new(p).exists()) else {
         return;
     };
     if !may_resume(db, account_id) {

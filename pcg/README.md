@@ -18,9 +18,10 @@ Shiba Mail（原名 PCG Mail，1.0.41 起改名）是公司內部使用的郵件
 - **winmail.dat 自動拆開**：Outlook 寄出的 `winmail.dat`（TNEF 格式）會自動還原成裡面的原始附件與內文。只拆開確實標明為 winmail.dat 的附件。
 - **公司憑證**：所有連線（郵件伺服器、AI、自動更新）都信任 Windows 憑證存放區，公司自建的 CA 不需另外設定。
 
-### Outlook PST 匯入
+### 匯入舊郵件（PST、MBOX、EML）
 
-- 在「設定 → 帳號 → 匯入 Outlook 檔案（.pst）」選擇 PST 檔，會建立一個本機的封存帳號，保留原本的資料夾結構與附件。
+- 在「設定 → 帳號 → 匯入郵件檔（.pst、.mbox、.eml）」選擇檔案，會建立一個本機的封存帳號，保留原本的資料夾結構與附件。
+- **Thunderbird、Windows Live Mail**：按「匯入郵件資料夾」，選 Thunderbird 的郵件資料夾（例如 `Mail\Local Folders` 或 `ImapMail\伺服器名稱`）或 Windows Live Mail 的存放資料夾，裡面的 mbox 檔與 .eml 檔會依原本的資料夾分好匯入；Thunderbird 已刪除但尚未壓縮的信不會匯入。
 - 支援 20 GB 以上的大檔；匯入在背景進行，可以隨時停止，下次開啟程式會從中斷處繼續。
 - PST 裡的**聯絡人與通訊群組**會一併匯入通訊錄。
 - 封存帳號只存在本機，不會連線到任何伺服器。

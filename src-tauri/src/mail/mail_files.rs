@@ -1,0 +1,799 @@
+//! EML and MBOX import.
+//!
+//! Fork addition. Brings in mail kept as plain RFC 822 files by other clients:
+//!
+//! - `.eml` — one message per file. Windows Live Mail keeps its whole store
+//!   this way, a folder per mail folder.
+//! - mbox — many messages in one file, each starting with a `From ` line.
+//!   Thunderbird keeps one per mail folder (a file with no extension, beside
+//!   an `.msf` index, subfolders in a `<name>.sbd` directory); exports usually
+//!   end in `.mbox`.
+//!
+//! The source is either one file or a folder, walked for both kinds. Folder
+//! structure becomes the archive's folders, and every message goes through
+//! [`local_store::store_raw`] — the same path POP3 uses. Running, progress,
+//! cancelling and resuming are shared with the PST import
+//! ([`pst_import::launch`]), which hands non-PST sources to [`run_with`].
+//!
+//! Files are only read, never changed.
+
+use crate::db::Db;
+use crate::error::{Result, SkimError};
+use crate::mail::local_store;
+use crate::mail::pst_import::{ensure_folder, role_for, Phase, Progress};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Largest message imported; bigger ones are counted as failed. Same bound
+/// as a POP3 download.
+const MAX_MESSAGE_BYTES: usize = 150 * 1024 * 1024;
+/// Files looked at when walking a folder, and how deep it goes. A mail store
+/// is nowhere near either; picking the whole drive by mistake stops here.
+const MAX_FILES: usize = 500_000;
+const MAX_DEPTH: usize = 32;
+/// Lines are read in pieces of at most this, so a file with no line breaks
+/// cannot make one read take all memory.
+const MAX_CHUNK: u64 = 64 * 1024;
+/// Write failures in a row that mean the disk, not the message.
+const MAX_IO_FAILURES: u32 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Eml,
+    Mbox,
+}
+
+/// One file to import and the archive folder it goes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Item {
+    folder: Vec<String>,
+    path: PathBuf,
+    /// Path relative to the source, `/`-separated: the resume key.
+    rel: String,
+    kind: Kind,
+}
+
+/// A PST starts with this; anything else is for this module.
+pub fn is_pst(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    path.is_file()
+        && std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+        && &magic == b"!BDN"
+}
+
+fn starts_with_from(path: &Path) -> bool {
+    let mut head = [0u8; 5];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && &head == b"From "
+}
+
+/// What a file is, by its name and, for names that say nothing, its start.
+fn classify(path: &Path) -> Option<Kind> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    match ext.as_deref() {
+        Some("eml") => Some(Kind::Eml),
+        // Thunderbird's folder index, and its other bookkeeping.
+        Some("msf" | "dat" | "json" | "sqlite" | "html" | "js" | "txt") => None,
+        _ => starts_with_from(path).then_some(Kind::Mbox),
+    }
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn stem_of(path: &Path) -> String {
+    path.file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Everything importable under `root`, in a stable order. `None` when
+/// cancelled.
+fn collect(root: &Path, cancel: &AtomicBool) -> Result<Option<Vec<Item>>> {
+    if !root.exists() {
+        return Err(SkimError::other(
+            IMPORT_ERROR,
+            "the file or folder is not there",
+        ));
+    }
+    if root.is_file() {
+        let kind = classify(root).ok_or_else(not_mail)?;
+        let folder = match kind {
+            Kind::Eml => "Inbox".to_string(),
+            Kind::Mbox => stem_of(root),
+        };
+        return Ok(Some(vec![Item {
+            folder: vec![folder],
+            path: root.to_path_buf(),
+            rel: name_of(root),
+            kind,
+        }]));
+    }
+
+    let root_name = name_of(root);
+    let mut items = Vec::new();
+    let mut seen = 0usize;
+    // (directory, its folder path, its relative path)
+    let mut stack = vec![(root.to_path_buf(), Vec::<String>::new(), String::new())];
+    while let Some((dir, folder, rel)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        // Pushed in reverse so subfolders are walked in name order.
+        let mut subdirs = Vec::new();
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_FILES {
+                return Err(SkimError::other(
+                    IMPORT_ERROR,
+                    "this folder holds too many files to be a mail store",
+                ));
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if kind.is_symlink() || name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let rel_here = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if kind.is_dir() {
+                if folder.len() + 1 >= MAX_DEPTH {
+                    continue;
+                }
+                // Thunderbird keeps the subfolders of "Inbox" in "Inbox.sbd".
+                let shown = name.strip_suffix(".sbd").unwrap_or(&name).to_string();
+                let mut sub = folder.clone();
+                sub.push(shown);
+                subdirs.push((path, sub, rel_here));
+            } else if kind.is_file() {
+                match classify(&path) {
+                    Some(Kind::Eml) => items.push(Item {
+                        folder: if folder.is_empty() {
+                            vec![root_name.clone()]
+                        } else {
+                            folder.clone()
+                        },
+                        path,
+                        rel: rel_here,
+                        kind: Kind::Eml,
+                    }),
+                    Some(Kind::Mbox) => {
+                        let mut f = folder.clone();
+                        f.push(stem_of(&path));
+                        items.push(Item {
+                            folder: f,
+                            path,
+                            rel: rel_here,
+                            kind: Kind::Mbox,
+                        });
+                    }
+                    None => {}
+                }
+            }
+        }
+        stack.extend(subdirs.into_iter().rev());
+    }
+    if items.is_empty() {
+        return Err(not_mail());
+    }
+    Ok(Some(items))
+}
+
+/// Error code of a source that cannot be imported — the PST import's, which
+/// this shares a button and an error path with.
+const IMPORT_ERROR: &str = "pst";
+
+fn not_mail() -> SkimError {
+    SkimError::other(
+        IMPORT_ERROR,
+        "no mail found here (.pst, .mbox or .eml, or a Thunderbird or Windows Live Mail folder)",
+    )
+}
+
+// ---- reading mbox -----------------------------------------------------------
+
+/// One message read from an mbox: where it starts, and its bytes — or `None`
+/// when it was larger than [`MAX_MESSAGE_BYTES`] and skipped.
+type MboxMessage = (u64, Option<Vec<u8>>);
+
+/// Streams the messages of an mbox file, one at a time.
+///
+/// A message starts at a line beginning with `From ` that opens the file or
+/// follows an empty line. Body lines that began with `From ` were written as
+/// `>From ` (and `>From ` as `>>From `, in the mboxrd variant); one `>` is
+/// taken off again. The empty line before the next `From ` belongs to the
+/// separator, not to the message.
+struct Mbox<R> {
+    reader: R,
+    offset: u64,
+    /// The message being read: its start and its bytes so far (`None` once
+    /// it is too large).
+    current: Option<(u64, Option<Vec<u8>>)>,
+    at_line_start: bool,
+    prev_blank: bool,
+    chunk: Vec<u8>,
+}
+
+impl<R: BufRead> Mbox<R> {
+    fn new(reader: R) -> Self {
+        Mbox {
+            reader,
+            offset: 0,
+            current: None,
+            at_line_start: true,
+            prev_blank: true,
+            chunk: Vec::new(),
+        }
+    }
+
+    fn finish(current: (u64, Option<Vec<u8>>)) -> MboxMessage {
+        let (start, bytes) = current;
+        let bytes = bytes.map(|mut b| {
+            if b.ends_with(b"\r\n\r\n") {
+                b.truncate(b.len() - 2);
+            } else if b.ends_with(b"\n\n") {
+                b.truncate(b.len() - 1);
+            }
+            b
+        });
+        (start, bytes)
+    }
+
+    fn next_message(&mut self) -> std::io::Result<Option<MboxMessage>> {
+        loop {
+            self.chunk.clear();
+            let start = self.offset;
+            let n = (&mut self.reader)
+                .take(MAX_CHUNK)
+                .read_until(b'\n', &mut self.chunk)?;
+            if n == 0 {
+                return Ok(self.current.take().map(Self::finish));
+            }
+            self.offset += n as u64;
+            let line_start = self.at_line_start;
+            let line_end = self.chunk.ends_with(b"\n");
+            self.at_line_start = line_end;
+
+            let separator = line_start && is_separator(&self.chunk, self.prev_blank);
+            if line_start {
+                self.prev_blank = line_end && (self.chunk == b"\n" || self.chunk == b"\r\n");
+            } else {
+                self.prev_blank = false;
+            }
+            if separator {
+                let previous = self.current.replace((start, Some(Vec::new())));
+                if let Some(done) = previous {
+                    return Ok(Some(Self::finish(done)));
+                }
+                continue;
+            }
+            let Some((_, Some(bytes))) = self.current.as_mut() else {
+                // Text before the first message, or the rest of one that is
+                // being skipped for its size.
+                continue;
+            };
+            let mut piece: &[u8] = &self.chunk;
+            if line_start && piece.starts_with(b">") {
+                let quoted = piece.iter().position(|&b| b != b'>').unwrap_or(piece.len());
+                if piece[quoted..].starts_with(b"From ") {
+                    piece = &piece[1..];
+                }
+            }
+            if bytes.len() + piece.len() > MAX_MESSAGE_BYTES {
+                self.current.as_mut().expect("checked above").1 = None;
+            } else {
+                bytes.extend_from_slice(piece);
+            }
+        }
+    }
+}
+
+/// Whether a line that starts a line opens a new message: a `From ` line
+/// after an empty line, or — for writers that leave out the empty line — one
+/// that carries the envelope date (`From - Mon Jan  1 00:00:00 2024`), which
+/// running text does not.
+fn is_separator(line: &[u8], prev_blank: bool) -> bool {
+    let Some(rest) = line.strip_prefix(b"From ") else {
+        return false;
+    };
+    if prev_blank {
+        return true;
+    }
+    let Some(space) = rest.iter().position(|&b| b == b' ') else {
+        return false;
+    };
+    let date = rest[space..].trim_ascii_start();
+    date.len() >= 20
+        && date[..3].iter().all(u8::is_ascii_alphabetic)
+        && date[3] == b' '
+        && date[4..7].iter().all(u8::is_ascii_alphabetic)
+        && date[7] == b' '
+        && date.contains(&b':')
+}
+
+/// Messages in an mbox file, for the progress total.
+fn count_mbox(path: &Path, cancel: &AtomicBool) -> u64 {
+    let Ok(file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut chunk = Vec::new();
+    let (mut count, mut at_line_start, mut prev_blank) = (0u64, true, true);
+    loop {
+        chunk.clear();
+        match (&mut reader).take(MAX_CHUNK).read_until(b'\n', &mut chunk) {
+            Ok(0) | Err(_) => return count,
+            Ok(_) => {}
+        }
+        if count.is_multiple_of(1000) && cancel.load(Ordering::Relaxed) {
+            return count;
+        }
+        let line_end = chunk.ends_with(b"\n");
+        if at_line_start {
+            if is_separator(&chunk, prev_blank) {
+                count += 1;
+            }
+            prev_blank = line_end && (chunk == b"\n" || chunk == b"\r\n");
+        } else {
+            prev_blank = false;
+        }
+        at_line_start = line_end;
+    }
+}
+
+// ---- one message -------------------------------------------------------------
+
+/// What the client that wrote the file knew about a message: whether it was
+/// read, and whether it was deleted (Thunderbird leaves deleted mail in the
+/// file until the folder is compacted). Mail with no such header counts as
+/// read: this is an archive.
+fn state_of(raw: &[u8]) -> (bool, bool) {
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(raw.len().min(64 * 1024));
+    let head = String::from_utf8_lossy(&raw[..head_end]);
+    let mut read = None;
+    let mut deleted = false;
+    for line in head.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("X-Mozilla-Status") {
+            if let Ok(flags) = u32::from_str_radix(value, 16) {
+                read = Some(flags & 0x0001 != 0);
+                deleted = flags & 0x0008 != 0;
+            }
+        } else if name.eq_ignore_ascii_case("Status") && read.is_none() {
+            read = Some(value.contains('R'));
+        }
+    }
+    (read.unwrap_or(true), deleted)
+}
+
+// ---- the import --------------------------------------------------------------
+
+pub fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    crate::mail::pst_import::ensure_schema(conn)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mail_file_imported (
+           account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+           item       TEXT NOT NULL,
+           PRIMARY KEY (account_id, item)
+         ) WITHOUT ROWID;",
+    )
+}
+
+/// The identity of a source: where it is. A moved folder imports as a new
+/// archive; the same one picked again continues the old.
+pub fn identify(path: &Path) -> Result<String> {
+    let never = AtomicBool::new(false);
+    collect(path, &never)?;
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok(format!("files:{}", canonical.to_string_lossy()))
+}
+
+struct Importer<'a> {
+    db: &'a Db,
+    data_dir: &'a Path,
+    account_id: &'a str,
+    already: HashSet<String>,
+    folders: HashMap<Vec<String>, i64>,
+    io_failures: u32,
+}
+
+impl Importer<'_> {
+    /// Store one message. `Err` only when the disk keeps failing.
+    fn store(
+        &mut self,
+        item: &Item,
+        key: String,
+        raw: &[u8],
+        progress: &mut Progress,
+    ) -> Result<()> {
+        let (is_read, deleted) = state_of(raw);
+        if deleted {
+            return Ok(());
+        }
+        let account_id = self.account_id;
+        let data_dir = self.data_dir;
+        let cached = self.folders.get(&item.folder).copied();
+        let stored = self.db.with(|conn| {
+            let folder = match cached {
+                Some(id) => id,
+                None => ensure_folder(conn, account_id, &item.folder)?,
+            };
+            let outcome = local_store::store_raw(conn, data_dir, account_id, folder, raw, is_read);
+            if outcome.is_ok() {
+                // Only once the message is safely in: an interruption costs
+                // one duplicate at worst, never a lost message.
+                conn.execute(
+                    "INSERT OR IGNORE INTO mail_file_imported (account_id, item) VALUES (?1, ?2)",
+                    rusqlite::params![account_id, key],
+                )?;
+            }
+            Ok((folder, outcome))
+        })?;
+        self.folders.insert(item.folder.clone(), stored.0);
+        match stored.1 {
+            Ok(_) => {
+                progress.imported += 1;
+                self.io_failures = 0;
+            }
+            Err(e) => {
+                tracing::warn!(file = %item.rel, error = %e, "cannot store imported message");
+                progress.failed += 1;
+                if matches!(e, SkimError::Io(_)) {
+                    self.io_failures += 1;
+                    if self.io_failures >= MAX_IO_FAILURES {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Import the mail at `path` (a file or a folder) into an archive account.
+/// Synchronous and long-running, like [`crate::mail::pst_import::run`].
+pub fn run_with(
+    db: &Db,
+    data_dir: &Path,
+    account_id: &str,
+    path: &Path,
+    cancel: &AtomicBool,
+    report_every: u64,
+    mut report: impl FnMut(&Progress),
+) -> Result<Progress> {
+    let mut progress = Progress {
+        account_id: account_id.to_string(),
+        phase: Phase::Running,
+        total: 0,
+        done: 0,
+        imported: 0,
+        failed: 0,
+        contacts: 0,
+        message: None,
+    };
+    let cancelled = |mut progress: Progress, report: &mut dyn FnMut(&Progress)| {
+        progress.phase = Phase::Cancelled;
+        report(&progress);
+        Ok(progress)
+    };
+    let Some(items) = collect(path, cancel)? else {
+        return cancelled(progress, &mut report);
+    };
+    for item in &items {
+        progress.total += match item.kind {
+            Kind::Eml => 1,
+            Kind::Mbox => count_mbox(&item.path, cancel),
+        };
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return cancelled(progress, &mut report);
+    }
+
+    let already = db.with(|conn| {
+        ensure_schema(conn)?;
+        conn.execute(
+            "UPDATE accounts SET folder_delimiter = '/' WHERE id = ?1",
+            rusqlite::params![account_id],
+        )?;
+        // The special folders first, so a file's own "Sent" takes the role
+        // rather than sitting beside an empty standard one.
+        for item in items.iter().filter(|i| role_for(&i.folder).is_some()) {
+            ensure_folder(conn, account_id, &item.folder)?;
+        }
+        local_store::ensure_folders(conn, account_id)?;
+        let mut stmt = conn.prepare("SELECT item FROM mail_file_imported WHERE account_id = ?1")?;
+        let seen = stmt
+            .query_map(rusqlite::params![account_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(seen)
+    })?;
+    report(&progress);
+
+    let mut importer = Importer {
+        db,
+        data_dir,
+        account_id,
+        already,
+        folders: HashMap::new(),
+        io_failures: 0,
+    };
+    let tick = |progress: &mut Progress, report: &mut dyn FnMut(&Progress)| {
+        if progress.done > 0 && progress.done.is_multiple_of(report_every) {
+            report(progress);
+        }
+        progress.done += 1;
+    };
+
+    'items: for item in &items {
+        match item.kind {
+            Kind::Eml => {
+                if cancel.load(Ordering::Relaxed) {
+                    progress.phase = Phase::Cancelled;
+                    break 'items;
+                }
+                tick(&mut progress, &mut report);
+                let key = item.rel.clone();
+                if importer.already.contains(&key) {
+                    continue;
+                }
+                let too_big = std::fs::metadata(&item.path)
+                    .map(|m| m.len() > MAX_MESSAGE_BYTES as u64)
+                    .unwrap_or(false);
+                let raw = match (too_big, std::fs::read(&item.path)) {
+                    (false, Ok(raw)) => raw,
+                    (_, Err(e)) => {
+                        tracing::warn!(file = %item.rel, error = %e, "cannot read .eml file");
+                        progress.failed += 1;
+                        continue;
+                    }
+                    (true, _) => {
+                        progress.failed += 1;
+                        continue;
+                    }
+                };
+                importer.store(item, key, &raw, &mut progress)?;
+            }
+            Kind::Mbox => {
+                let file = match std::fs::File::open(&item.path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        tracing::warn!(file = %item.rel, error = %e, "cannot open mbox file");
+                        continue;
+                    }
+                };
+                let mut mbox = Mbox::new(BufReader::with_capacity(256 * 1024, file));
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        progress.phase = Phase::Cancelled;
+                        break 'items;
+                    }
+                    let (start, raw) = match mbox.next_message() {
+                        Ok(Some(m)) => m,
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::warn!(file = %item.rel, error = %e, "mbox read failed");
+                            progress.failed += 1;
+                            break;
+                        }
+                    };
+                    tick(&mut progress, &mut report);
+                    let key = format!("{}#{start}", item.rel);
+                    if importer.already.contains(&key) {
+                        continue;
+                    }
+                    let Some(raw) = raw else {
+                        progress.failed += 1;
+                        continue;
+                    };
+                    importer.store(item, key, &raw, &mut progress)?;
+                }
+            }
+        }
+    }
+
+    if progress.phase == Phase::Running {
+        progress.phase = Phase::Done;
+        progress.done = progress.total.max(progress.done);
+    }
+    report(&progress);
+    Ok(progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn messages(data: &[u8]) -> Vec<MboxMessage> {
+        let mut mbox = Mbox::new(std::io::Cursor::new(data.to_vec()));
+        let mut out = Vec::new();
+        while let Some(m) = mbox.next_message().unwrap() {
+            out.push(m);
+        }
+        out
+    }
+
+    #[test]
+    fn mbox_splits_on_from_lines_and_unquotes() {
+        let data = b"From a@x Mon Jan  1 00:00:00 2024\nSubject: one\n\nbody\n>From here\n>>From there\n\nFrom b@x Tue Jan  2 00:00:00 2024\nSubject: two\n\nsecond\n";
+        let got = messages(data);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, 0);
+        assert_eq!(
+            got[0].1.as_deref().unwrap(),
+            b"Subject: one\n\nbody\nFrom here\n>From there\n"
+        );
+        assert_eq!(got[1].1.as_deref().unwrap(), b"Subject: two\n\nsecond\n");
+        assert_eq!(count_mbox_bytes(data), 2);
+    }
+
+    #[test]
+    fn from_inside_a_paragraph_is_not_a_separator() {
+        let data = b"From a@x\r\nSubject: s\r\n\r\nline\r\nFrom me, with love\r\n";
+        let got = messages(data);
+        assert_eq!(got.len(), 1);
+        assert!(got[0]
+            .1
+            .as_deref()
+            .unwrap()
+            .ends_with(b"From me, with love\r\n"));
+    }
+
+    #[test]
+    fn an_envelope_line_without_a_blank_line_before_it_still_splits() {
+        let data = b"From - Mon Jan  1 00:00:00 2024\nSubject: a\n\nbody\nFrom - Tue Jan  2 10:00:00 2024\nSubject: b\n\nnext\n";
+        let got = messages(data);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].1.as_deref().unwrap(), b"Subject: a\n\nbody\n");
+        assert_eq!(count_mbox_bytes(data), 2);
+    }
+
+    #[test]
+    fn a_line_longer_than_a_chunk_does_not_start_a_message() {
+        let mut data = b"From a@x\nSubject: s\n\n".to_vec();
+        data.extend(std::iter::repeat_n(b'a', MAX_CHUNK as usize + 10));
+        data.extend_from_slice(b"From not a separator\n");
+        let got = messages(&data);
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn mozilla_status_says_read_and_deleted() {
+        assert_eq!(
+            state_of(b"X-Mozilla-Status: 0001\nSubject: a\n\nb"),
+            (true, false)
+        );
+        assert_eq!(state_of(b"X-Mozilla-Status: 0000\n\nb"), (false, false));
+        assert_eq!(state_of(b"X-Mozilla-Status: 0009\n\nb"), (true, true));
+        assert_eq!(state_of(b"Status: O\n\nb"), (false, false));
+        assert_eq!(state_of(b"Subject: none\n\nb"), (true, false));
+    }
+
+    fn count_mbox_bytes(data: &[u8]) -> u64 {
+        let dir = tempdir();
+        let path = dir.join("box");
+        std::fs::write(&path, data).unwrap();
+        count_mbox(&path, &AtomicBool::new(false))
+    }
+
+    fn tempdir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("skim-mailfiles-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_thunderbird_folder_and_a_live_mail_folder_are_walked() {
+        let root = tempdir();
+        // Thunderbird: Inbox + its index, Inbox.sbd/Work, Sent.
+        std::fs::write(root.join("Inbox"), b"From a\nSubject: x\n\nb\n").unwrap();
+        std::fs::write(root.join("Inbox.msf"), b"// index").unwrap();
+        std::fs::create_dir(root.join("Inbox.sbd")).unwrap();
+        std::fs::write(root.join("Inbox.sbd").join("Work"), b"From a\n\nb\n").unwrap();
+        std::fs::write(root.join("Sent"), b"From a\n\nb\n").unwrap();
+        // Live Mail: a folder of .eml files.
+        std::fs::create_dir(root.join("Deleted items")).unwrap();
+        std::fs::write(root.join("Deleted items").join("1.eml"), b"Subject: y\n\nz").unwrap();
+        std::fs::write(root.join("notes.txt"), b"From not mail").unwrap();
+
+        let items = collect(&root, &AtomicBool::new(false)).unwrap().unwrap();
+        let got: Vec<(Vec<String>, Kind)> =
+            items.iter().map(|i| (i.folder.clone(), i.kind)).collect();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            got,
+            vec![
+                (s(&["Inbox"]), Kind::Mbox),
+                (s(&["Sent"]), Kind::Mbox),
+                (s(&["Deleted items"]), Kind::Eml),
+                (s(&["Inbox", "Work"]), Kind::Mbox),
+            ]
+        );
+        assert!(!is_pst(&root.join("Inbox")));
+        assert!(collect(&root.join("notes.txt"), &AtomicBool::new(false)).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_import_stores_once_and_resumes_without_duplicates() {
+        let root = tempdir();
+        let data_dir = tempdir();
+        std::fs::write(
+            root.join("export.mbox"),
+            b"From a\nMessage-ID: <1@x>\nSubject: one\nX-Mozilla-Status: 0000\n\nbody\n\nFrom b\nMessage-ID: <2@x>\nSubject: gone\nX-Mozilla-Status: 0009\n\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("old.eml"),
+            b"Message-ID: <3@x>\nSubject: three\n\nbody",
+        )
+        .unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let account_id = db
+            .with(|conn| {
+                let account = crate::db::models::Account {
+                    id: "arch".into(),
+                    email: "export".into(),
+                    imap_user: Some("files:x".into()),
+                    display_name: None,
+                    provider: local_store::ARCHIVE.into(),
+                    imap_host: "export".into(),
+                    imap_port: 0,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_security: "none".into(),
+                    auth_kind: "none".into(),
+                    signature: None,
+                };
+                crate::db::accounts::insert(conn, &account)?;
+                Ok(account.id)
+            })
+            .unwrap();
+        let never = AtomicBool::new(false);
+        let first = run_with(&db, &data_dir, &account_id, &root, &never, 1, |_| {}).unwrap();
+        assert_eq!(first.phase, Phase::Done);
+        assert_eq!(first.total, 3);
+        // The deleted Thunderbird message is left out.
+        assert_eq!(first.imported, 2);
+        let again = run_with(&db, &data_dir, &account_id, &root, &never, 1, |_| {}).unwrap();
+        assert_eq!(again.imported, 0);
+        let (count, unread): (i64, i64) = db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*), SUM(is_read = 0) FROM messages WHERE account_id = ?1",
+                    rusqlite::params![account_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!((count, unread), (2, 1));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+}

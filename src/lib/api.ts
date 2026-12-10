@@ -81,8 +81,9 @@ export const api = {
   importContacts: () => invoke<ContactImportReport | null>("import_contacts"),
   /** Asks where to save; returns the path, or null if cancelled. */
   exportContacts: () => invoke<string | null>("export_contacts"),
-  // PST import: picks a file, returns the archive account (null if cancelled).
-  importPst: () => invoke<Account | null>("import_pst"),
+  // Mail import (.pst, mbox, .eml): picks a file — or, with `folder`, a folder
+  // of them — and returns the archive account (null if cancelled).
+  importPst: (folder = false) => invoke<Account | null>("import_pst", { folder }),
   cancelPstImport: (accountId: string) => invoke<void>("cancel_pst_import", { accountId }),
   pstImportStatus: () => invoke<ImportProgress[]>("pst_import_status"),
   // accounts

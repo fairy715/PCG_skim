@@ -7,6 +7,7 @@ pub mod ics;
 pub mod imap_client;
 pub mod lang;
 pub mod local_store;
+pub mod mail_files;
 pub mod oauth;
 pub mod parse;
 pub mod pop3;

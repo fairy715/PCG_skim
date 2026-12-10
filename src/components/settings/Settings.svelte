@@ -509,7 +509,7 @@
     await mail.accountAdded(account);
   }
 
-  // ---- PST import (fork addition) ----------------------------------------
+  // ---- Mail import: PST, mbox, EML (fork addition) ----------------------------------------
   // Progress per archive account. Filled from the backend on open, so a
   // settings view opened mid-import shows where it is, then kept live.
   let imports = $state<Record<string, ImportProgress>>({});
@@ -529,11 +529,11 @@
     return () => void unlisten.then((stop) => stop());
   });
 
-  async function importPst() {
+  async function importPst(folder = false) {
     importBusy = true;
     importError = "";
     try {
-      const account = await api.importPst();
+      const account = await api.importPst(folder);
       if (account && !mail.accounts.some((a) => a.id === account.id)) {
         await mail.accountAdded(account);
       }
@@ -717,8 +717,11 @@
           <button class="ghost add-btn" onclick={() => (addingAccount = true)}>
             + {t("settings.add_account")}
           </button>
-          <button class="ghost add-btn" onclick={importPst} disabled={importBusy}>
+          <button class="ghost add-btn" onclick={() => importPst()} disabled={importBusy}>
             + {t("settings.import_pst")}
+          </button>
+          <button class="ghost add-btn" onclick={() => importPst(true)} disabled={importBusy}>
+            + {t("settings.import_folder")}
           </button>
           {#if importError}
             <div class="dim">{importError}</div>

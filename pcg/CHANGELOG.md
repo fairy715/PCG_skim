@@ -1,5 +1,11 @@
 # Shiba Mail（原 PCG Mail）變更紀錄
 
+## 1.0.42（2026-12-10）
+
+### 新功能
+- 可以匯入 Thunderbird 與 Windows Live Mail 的舊信：「設定 → 帳號」新增「匯入郵件資料夾」，選 Thunderbird 的郵件資料夾或 Live Mail 的存放資料夾，會依原本的資料夾結構匯入；「匯入郵件檔」除了 .pst，也接受單一 .mbox 與 .eml 檔。
+- 匯入保留已讀／未讀狀態；Thunderbird 已刪除但未壓縮的信不會匯入；可以中途停止，再匯入同一個來源會接續、不重複。
+
 ## 1.0.41（2026-12-10）
 
 ### 改名：PCG Mail → Shiba Mail（柴柴信）

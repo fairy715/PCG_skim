@@ -133,7 +133,7 @@ pub async fn login(
             Credentials::Password(password) => client
                 .login(user, password)
                 .await
-                .map_err(|(e, _)| SkimError::other("auth", format!("sign-in failed: {e}"))),
+                .map_err(|(e, _)| password_login_error(e)),
             Credentials::OauthToken(token) => {
                 let auth = Xoauth2 {
                     user,
@@ -150,6 +150,26 @@ pub async fn login(
     tokio::time::timeout(LOGIN_TIMEOUT, attempt)
         .await
         .map_err(|_| SkimError::other("auth", format!("{host} did not answer the sign-in")))?
+}
+
+/// Turn a refused password into a user-facing error. Microsoft 365 refuses
+/// every password with "Basic authentication is disabled": the password may
+/// well be right, and the way in is the Microsoft sign-in instead, so that gets
+/// its own `basic_auth_disabled` code.
+pub(crate) fn password_login_error(e: impl std::fmt::Display) -> SkimError {
+    let msg = e.to_string();
+    if msg
+        .to_ascii_lowercase()
+        .contains("basic authentication is disabled")
+    {
+        SkimError::other(
+            "basic_auth_disabled",
+            "This mailbox no longer accepts passwords. Use “Continue with \
+             Microsoft” to sign in.",
+        )
+    } else {
+        SkimError::other("auth", format!("sign-in failed: {msg}"))
+    }
 }
 
 /// Turn an XOAUTH2 failure into a user-facing error. Exchange Online answers a
@@ -223,6 +243,14 @@ mod tests {
     fn other_auth_errors_pass_through() {
         let e = oauth_login_error("LOGIN failed.");
         assert!(e.to_string().contains("sign-in failed"));
+    }
+
+    #[test]
+    fn microsoft_refusing_passwords_points_to_the_microsoft_sign_in() {
+        let e = password_login_error("-ERR Logon failure: Basic authentication is disabled.");
+        assert_eq!(e.code(), "basic_auth_disabled");
+        let e = password_login_error("NO LOGIN failed.");
+        assert_eq!(e.code(), "auth");
     }
 
     #[test]

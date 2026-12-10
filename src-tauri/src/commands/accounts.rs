@@ -214,16 +214,24 @@ pub async fn start_google_oauth(app: AppHandle, state: State<'_, AppState>) -> R
 }
 
 /// Full Microsoft OAuth flow (Exchange Online / Office 365): browser consent →
-/// tokens → account. Uses the `common` authority, so both work/school and
-/// personal Microsoft accounts sign in through the same button.
+/// tokens → account. Both work/school and personal Microsoft accounts sign in
+/// through the same button; a company address typed beforehand is limited to
+/// work and school accounts (see `OauthConfig::tenant`).
 #[tauri::command]
-pub async fn start_microsoft_oauth(app: AppHandle, state: State<'_, AppState>) -> Result<Account> {
-    let config = oauth::baked_in_config(oauth::OauthProvider::Microsoft).ok_or_else(|| {
+pub async fn start_microsoft_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    login_hint: Option<String>,
+) -> Result<Account> {
+    let mut config = oauth::baked_in_config(oauth::OauthProvider::Microsoft).ok_or_else(|| {
         SkimError::other(
             "oauth_unconfigured",
             "Microsoft OAuth client id is not configured",
         )
     })?;
+    // The address typed before pressing the button: a company one is signed
+    // in with work and school accounts only.
+    config.login_hint = login_hint.filter(|h| h.contains('@'));
 
     let opener = app.clone();
     let outcome = oauth::authorize(&config, move |url| {
@@ -234,9 +242,36 @@ pub async fn start_microsoft_oauth(app: AppHandle, state: State<'_, AppState>) -
     })
     .await?;
 
+    // A company address registered as a personal Microsoft account too: the
+    // sign-in went to that account, which holds no company mail.
+    if outcome.personal_microsoft && oauth::is_work_address(&outcome.email) {
+        return Err(SkimError::other(
+            "microsoft_personal_account",
+            format!(
+                "{} signed in as a personal Microsoft account, which has no company \
+                 mailbox. Try again and choose “Work or school account”.",
+                outcome.email
+            ),
+        ));
+    }
+
     // Verify the token actually works for IMAP before saving anything.
     let creds = imap_client::Credentials::OauthToken(outcome.access_token.clone());
-    let session = imap_client::login("outlook.office365.com", 993, &outcome.email, &creds).await?;
+    let session = imap_client::login("outlook.office365.com", 993, &outcome.email, &creds)
+        .await
+        .map_err(|e| {
+            // A company mailbox with IMAP off is the IT department's switch,
+            // not a setting the user can reach.
+            if e.code() == "imap_disabled" && oauth::is_work_address(&outcome.email) {
+                SkimError::other(
+                    "imap_disabled_work",
+                    "Signed in, but IMAP is turned off for this mailbox. Ask IT to \
+                     enable IMAP for it in the Exchange admin center.",
+                )
+            } else {
+                e
+            }
+        })?;
     drop(session);
 
     let account = Account {

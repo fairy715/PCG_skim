@@ -95,7 +95,10 @@ export const api = {
   addAccount: (input: AddAccountInput, password: string) =>
     invoke<Account>("add_account", { input, password }),
   startGoogleOauth: () => invoke<Account>("start_google_oauth"),
-  startMicrosoftOauth: () => invoke<Account>("start_microsoft_oauth"),
+  // `loginHint`: the address typed first, so a company one signs in with a
+  // work account rather than a personal Microsoft account of the same name.
+  startMicrosoftOauth: (loginHint?: string) =>
+    invoke<Account>("start_microsoft_oauth", { loginHint: loginHint ?? null }),
   /** The name on outgoing mail and the sign-off, per account. Blank clears. */
   updateAccountIdentity: (
     accountId: string,

@@ -79,6 +79,9 @@
     else if (code === "oauth_consent_blocked") error = t("onb.err_admin_consent");
     else if (code === "starttls_unsupported") error = t("onb.err_starttls_unsupported");
     else if (code === "plaintext_port") error = t("onb.err_plaintext_port");
+    else if (code === "basic_auth_disabled") error = t("onb.err_basic_auth_disabled");
+    else if (code === "microsoft_personal_account") error = t("onb.err_microsoft_personal");
+    else if (code === "imap_disabled_work") error = t("onb.err_imap_disabled_work");
     else error = errorMessage(e);
   }
 
@@ -157,7 +160,7 @@
     credStore = null;
     retryAttempt = connectMicrosoft;
     try {
-      const account = await api.startMicrosoftOauth();
+      const account = await api.startMicrosoftOauth(email.trim() || undefined);
       onconnected(account);
     } catch (e) {
       // Outlook.com mailbox with IMAP switched off: guide the user to the setting

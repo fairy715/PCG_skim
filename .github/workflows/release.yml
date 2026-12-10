@@ -160,7 +160,7 @@ jobs:
           # When the tag does not exist yet it is created here, on the commit
           # being built. A tag made with GITHUB_TOKEN starts no further runs.
           tagName: ${{ needs.prepare.outputs.tag }}
-          releaseName: "PCG Mail ${{ needs.prepare.outputs.tag }}"
+          releaseName: "Shiba Mail ${{ needs.prepare.outputs.tag }}"
           releaseBody: ${{ needs.prepare.outputs.notes }}
           releaseCommitish: ${{ github.sha }}
           releaseDraft: false

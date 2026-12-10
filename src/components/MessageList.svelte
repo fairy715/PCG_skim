@@ -7,6 +7,7 @@
   import { ui } from "../lib/stores/ui.svelte";
   import MessageRow from "./MessageRow.svelte";
   import SelectionBar from "./SelectionBar.svelte";
+  import shiba from "../assets/shiba.svg";
 
   const title = $derived.by(() => {
     const f = mail.selectedFolder;
@@ -141,6 +142,7 @@
         {#if mail.loadFailed}
           <button class="retry" onclick={() => void mail.retryLoad()}>{t("list.load_failed")}</button>
         {:else}
+          <img class="mascot" src={shiba} alt="" />
           {mail.syncState === "syncing" ? t("sync.syncing") : t("list.empty")}
         {/if}
       </div>
@@ -271,6 +273,13 @@
     text-align: center;
     color: var(--text-faint);
     font-size: 13px;
+  }
+  .mascot {
+    display: block;
+    width: 88px;
+    height: 99px;
+    margin: 0 auto 12px;
+    opacity: 0.9;
   }
   /* Reads as the same line of text the empty state shows, only clickable —
      the failure is the message, the retry is not a separate control. */

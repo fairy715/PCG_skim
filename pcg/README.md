@@ -1,8 +1,10 @@
-# PCG Mail
+# Shiba Mail（柴柴信）
 
-PCG Mail 是公司內部使用的郵件程式，以開源的 [Skim](https://github.com/nikserg/skim)（MIT 授權）為基礎修改而成。保留了 Skim 精簡、快速、可離線使用的特點，再加上公司環境需要的功能。
+![Shiba Mail：信太多看不完？柴柴幫你收、幫你讀。](promo.jpg)
 
-**下載**：到 [Releases](https://github.com/fairy715/pcg_skim/releases/latest) 下載最新版的 `PCG.Mail_x.y.z_x64-setup.exe`（一般安裝）或 `.msi`（IT 大量部署）。安裝不需要系統管理員權限，之後的新版會自動提示更新。
+Shiba Mail（原名 PCG Mail，1.0.41 起改名）是公司內部使用的郵件程式，以開源的 [Skim](https://github.com/nikserg/skim)（MIT 授權）為基礎修改而成。保留了 Skim 精簡、快速、可離線使用的特點，再加上公司環境需要的功能。
+
+**下載**：到 [Releases](https://github.com/fairy715/pcg_skim/releases/latest) 下載最新版的 `Shiba.Mail_x.y.z_x64-setup.exe`（一般安裝）或 `.msi`（IT 大量部署）。安裝不需要系統管理員權限，之後的新版會自動提示更新。
 
 各版本的變更見 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -11,7 +13,7 @@ PCG Mail 是公司內部使用的郵件程式，以開源的 [Skim](https://gith
 ### 收信
 
 - **POP3 收信**：新增帳號時可選 IMAP 或 POP3。POP3 會把郵件下載到這台電腦，**伺服器上的郵件不會刪除**；已讀、封存、刪除只記錄在本機。每 3 分鐘檢查一次新信。
-- **Office 365／Outlook.com**：新增帳號時按「用 Microsoft 登入」，在微軟頁面登入即可，收信走 IMAP、寄信走 SMTP（Microsoft 已關閉帳號密碼的 POP3／IMAP 登入，所以 Office 365 只能用這個方式）。應用程式註冊在 Microsoft Entra，識別碼放在 GitHub secret `SKIM_MICROSOFT_CLIENT_ID`，建置時寫入程式。公司若設定第三方程式需管理員核准，請 IT 在「企業應用程式」中對 PCG Mail 授與管理員同意。
+- **Office 365／Outlook.com**：新增帳號時按「用 Microsoft 登入」，在微軟頁面登入即可，收信走 IMAP、寄信走 SMTP（Microsoft 已關閉帳號密碼的 POP3／IMAP 登入，所以 Office 365 只能用這個方式）。應用程式註冊在 Microsoft Entra，識別碼放在 GitHub secret `SKIM_MICROSOFT_CLIENT_ID`，建置時寫入程式。公司若設定第三方程式需管理員核准，請 IT 在「企業應用程式」中對本程式（Entra 中註冊的名稱）授與管理員同意。
 - **一律加密連線**：POP3 使用 995 埠（TLS），或在其他埠先升級為 STLS；伺服器不支援加密就拒絕連線，密碼不會以明文送出。
 - **winmail.dat 自動拆開**：Outlook 寄出的 `winmail.dat`（TNEF 格式）會自動還原成裡面的原始附件與內文。只拆開確實標明為 winmail.dat 的附件。
 - **公司憑證**：所有連線（郵件伺服器、AI、自動更新）都信任 Windows 憑證存放區，公司自建的 CA 不需另外設定。
@@ -37,7 +39,8 @@ PCG Mail 是公司內部使用的郵件程式，以開源的 [Skim](https://gith
 
 ### 其他
 
-- **名稱與資料位置**：程式名稱是 PCG Mail，名稱、資料與密碼都和原版 Skim 分開存放。資料放在 `%LOCALAPPDATA%\com.pcg.mail`；密碼與 API 金鑰存在 Windows 認證管理員（名稱為「PCG Mail」），不會寫進資料庫或設定檔。
+- **名稱與資料位置**：程式名稱是 Shiba Mail，吉祥物是戴郵差帽的柴犬「柴柴」。名稱、資料與密碼都和原版 Skim 分開存放。資料放在 `%LOCALAPPDATA%\com.pcg.mail`；密碼與 API 金鑰存在 Windows 認證管理員（名稱為「PCG Mail」），不會寫進資料庫或設定檔。這兩個內部名稱沿用舊名，改名後資料、密碼與自動更新都不受影響。
+- **從 PCG Mail 升級**：安裝 Shiba Mail（或由舊版自動更新）時，會先靜默移除舊的「PCG Mail」程式，再裝到新的資料夾；信件、帳號、密碼與設定原樣保留，開始功能表與桌面捷徑會換成新名稱。
 - **語言**：新增繁體中文與印尼文（原版已有英文、簡體中文等 11 種）。
 - **AI 功能**：保留原版全部選項，包括 Anthropic、OpenRouter，以及任何相容 OpenAI 的端點（例如公司內部架設的模型）。
 - **自動更新**：從本 repo 的 Releases 取得新版，更新檔有簽章驗證。

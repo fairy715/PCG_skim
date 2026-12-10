@@ -249,7 +249,7 @@ impl<S: Stream> Pop3<S> {
             ));
         }
         let as_auth = |e: SkimError| match e.code() {
-            "pop3" => SkimError::other("auth", format!("sign-in failed: {e}")),
+            "pop3" => crate::mail::imap_client::password_login_error(e),
             _ => e,
         };
         self.command(&format!("USER {user}"))

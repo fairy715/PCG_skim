@@ -46,21 +46,40 @@ pub enum OauthProvider {
     Microsoft,
 }
 
+/// Microsoft's personal mail brands, by the first label of the domain
+/// (outlook.com, hotmail.co.uk, live.jp, msn.com …). Any other address that
+/// signs in with Microsoft is a work or school (Office 365) mailbox.
+const MICROSOFT_PERSONAL_BRANDS: &[&str] = &["outlook", "hotmail", "live", "msn"];
+
+/// The tenant id Microsoft puts in the id token of every personal account.
+const MICROSOFT_PERSONAL_TENANT: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
+
+/// Whether an address is a company mailbox rather than a personal Microsoft
+/// one.
+pub fn is_work_address(email: &str) -> bool {
+    let Some((_, domain)) = email.trim().rsplit_once('@') else {
+        return false;
+    };
+    let domain = domain.to_ascii_lowercase();
+    let brand = domain.split('.').next().unwrap_or_default();
+    domain.contains('.') && !MICROSOFT_PERSONAL_BRANDS.contains(&brand)
+}
+
 impl OauthProvider {
-    fn auth_endpoint(self) -> &'static str {
+    fn auth_endpoint(self, tenant: &str) -> String {
         match self {
-            OauthProvider::Google => "https://accounts.google.com/o/oauth2/v2/auth",
+            OauthProvider::Google => "https://accounts.google.com/o/oauth2/v2/auth".into(),
             OauthProvider::Microsoft => {
-                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+                format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize")
             }
         }
     }
 
-    fn token_endpoint(self) -> &'static str {
+    fn token_endpoint(self, tenant: &str) -> String {
         match self {
-            OauthProvider::Google => "https://oauth2.googleapis.com/token",
+            OauthProvider::Google => "https://oauth2.googleapis.com/token".into(),
             OauthProvider::Microsoft => {
-                "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+                format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
             }
         }
     }
@@ -85,6 +104,24 @@ pub struct OauthConfig {
     pub provider: OauthProvider,
     pub client_id: String,
     pub client_secret: String,
+    /// The address the user typed before choosing to sign in, if any.
+    pub login_hint: Option<String>,
+}
+
+impl OauthConfig {
+    /// Microsoft authority for this sign-in. A company address goes to
+    /// `organizations`, which offers work and school accounts only: an address
+    /// that is also registered as a personal Microsoft account (common with
+    /// company addresses) would otherwise sign in to that account, which has no
+    /// company mailbox. Anything else, and every refresh, uses `common`.
+    fn tenant(&self) -> &'static str {
+        match &self.login_hint {
+            Some(hint) if self.provider == OauthProvider::Microsoft && is_work_address(hint) => {
+                "organizations"
+            }
+            _ => "common",
+        }
+    }
 }
 
 /// Client credentials baked in at build time, if any, for the given provider.
@@ -105,6 +142,7 @@ pub fn baked_in_config(provider: OauthProvider) -> Option<OauthConfig> {
         provider,
         client_id: id.to_string(),
         client_secret: secret.to_string(),
+        login_hint: None,
     })
 }
 
@@ -138,6 +176,9 @@ pub struct OauthOutcome {
     /// restricted-scope app's verification. The Sent-folder scan covers the
     /// rest, so this is a head start, not the mechanism.
     pub display_name: Option<String>,
+    /// Microsoft only: the account is a personal Microsoft account, not a
+    /// work or school one.
+    pub personal_microsoft: bool,
 }
 
 #[derive(Deserialize)]
@@ -251,7 +292,7 @@ pub async fn authorize(
         form.push(("client_secret", config.client_secret.clone()));
     }
     let resp = client
-        .post(config.provider.token_endpoint())
+        .post(config.provider.token_endpoint(config.tenant()))
         .form(&form)
         .send()
         .await
@@ -286,12 +327,19 @@ pub async fn authorize(
     let email = resolve_email(client, config.provider, &tokens).await?;
 
     let display_name = tokens.id_token.as_deref().and_then(name_from_id_token);
+    let personal_microsoft = config.provider == OauthProvider::Microsoft
+        && tokens
+            .id_token
+            .as_deref()
+            .and_then(|t| claim(t, &["tid"]))
+            .is_some_and(|tid| tid == MICROSOFT_PERSONAL_TENANT);
     Ok(OauthOutcome {
         email,
         refresh_token,
         access_token: tokens.access_token,
         expires_at: now_unix() + tokens.expires_in.unwrap_or(3600) - 60,
         display_name,
+        personal_microsoft,
     })
 }
 
@@ -302,7 +350,8 @@ fn build_auth_url(
     challenge: &str,
     state: &str,
 ) -> url::Url {
-    let mut auth_url = url::Url::parse(config.provider.auth_endpoint()).expect("static url");
+    let mut auth_url =
+        url::Url::parse(&config.provider.auth_endpoint(config.tenant())).expect("static url");
     {
         let mut q = auth_url.query_pairs_mut();
         q.append_pair("client_id", &config.client_id)
@@ -322,6 +371,9 @@ fn build_auth_url(
             // let the user pick which account to sign in with.
             OauthProvider::Microsoft => {
                 q.append_pair("prompt", "select_account");
+                if let Some(hint) = config.login_hint.as_deref().filter(|h| h.contains('@')) {
+                    q.append_pair("login_hint", hint.trim());
+                }
             }
         }
     }
@@ -407,7 +459,7 @@ pub async fn refresh_access_token(
         form.push(("client_secret", config.client_secret.clone()));
     }
     let resp = client
-        .post(config.provider.token_endpoint())
+        .post(config.provider.token_endpoint(config.tenant()))
         .form(&form)
         .send()
         .await
@@ -501,7 +553,7 @@ async fn wait_for_code(listener: TcpListener, expected_state: &str) -> Result<St
         let detail = get("error_description").unwrap_or_else(|| error.clone().unwrap_or_default());
         let body = if ok {
             page(
-                "Skim is connected",
+                &format!("{} is connected", crate::brand::NAME),
                 "You can close this tab and return to the app.",
             )
         } else if let Some(err) = error.as_deref() {
@@ -544,7 +596,38 @@ mod tests {
             provider,
             client_id: "client-123".into(),
             client_secret: String::new(),
+            login_hint: None,
         }
+    }
+
+    #[test]
+    fn a_company_address_signs_in_with_work_accounts_only() {
+        let mut config = cfg(OauthProvider::Microsoft);
+        config.login_hint = Some("hedi@pci.co.id".into());
+        let url = build_auth_url(&config, "http://127.0.0.1:1", "c", "s");
+        assert!(url
+            .as_str()
+            .starts_with("https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize"));
+        let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            q.get("login_hint").map(String::as_str),
+            Some("hedi@pci.co.id")
+        );
+
+        config.login_hint = Some("someone@outlook.com".into());
+        assert_eq!(config.tenant(), "common");
+        config.login_hint = None;
+        assert_eq!(config.tenant(), "common");
+    }
+
+    #[test]
+    fn personal_microsoft_domains_are_told_from_company_ones() {
+        assert!(is_work_address("a@pci.co.id"));
+        assert!(is_work_address("a@pouchen.com"));
+        assert!(!is_work_address("a@outlook.com"));
+        assert!(!is_work_address("a@hotmail.co.uk"));
+        assert!(!is_work_address("a@live.jp"));
+        assert!(!is_work_address("not-an-address"));
     }
 
     #[test]

@@ -301,6 +301,19 @@ pub fn run() {
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
+                // Fork: database housekeeping, before the first sync takes the
+                // writer (see `db::maintenance`). Usually milliseconds; a
+                // rebuild only after a large account was removed.
+                let disk_free = db::maintenance::disk_free(&state.data_dir);
+                match state
+                    .db
+                    .call(move |conn| db::maintenance::run(conn, disk_free))
+                    .await
+                {
+                    Ok(db::maintenance::Outcome::Optimized) => {}
+                    Ok(outcome) => append_log("skim-maintenance.log", &format!("{outcome:?}")),
+                    Err(e) => append_log("skim-maintenance.log", &format!("failed: {e}")),
+                }
                 let accounts = match state.db.call(|conn| db::accounts::list(conn)).await {
                     Ok(a) => a,
                     Err(e) => {

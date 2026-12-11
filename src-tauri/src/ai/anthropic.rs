@@ -11,7 +11,31 @@ use std::collections::BTreeMap;
 const API_BASE: &str = "https://api.anthropic.com/v1";
 const API_VERSION: &str = "2023-06-01";
 
-pub const DEFAULT_MODEL: &str = "claude-sonnet-5";
+pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+
+/// Models Settings used to offer, and the current model of the same tier
+/// (fork addition). A saved choice from that list is moved up once, so it
+/// stays the highlighted option instead of silently pinning a model the
+/// list no longer shows.
+const RETIRED_PICKS: &[(&str, &str)] = &[
+    ("claude-sonnet-5", "claude-sonnet-5-5"),
+    ("claude-opus-4-8", "claude-opus-5-5"),
+    ("claude-haiku-4-5-20251001", "claude-haiku-5-5"),
+];
+
+/// Move a saved model choice off a retired preset. Anything else, including a
+/// model the user typed themselves, is left alone.
+pub fn upgrade_saved_model(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let saved = crate::db::queries::get_setting(conn, "ai_model")?;
+    if let Some(next) = saved
+        .as_deref()
+        .and_then(|s| RETIRED_PICKS.iter().find(|(old, _)| *old == s))
+        .map(|(_, new)| *new)
+    {
+        crate::db::queries::set_setting(conn, "ai_model", next)?;
+    }
+    Ok(())
+}
 
 pub struct Request {
     pub model: String,
@@ -619,6 +643,25 @@ struct ToolDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retired_preset_moves_to_the_same_tier() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let saved = |value: &str| {
+            let value = value.to_string();
+            db.with(move |conn| {
+                crate::db::queries::set_setting(conn, "ai_model", &value)?;
+                upgrade_saved_model(conn)?;
+                crate::db::queries::get_setting(conn, "ai_model")
+            })
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(saved("claude-opus-4-8"), "claude-opus-5-5");
+        assert_eq!(saved("claude-haiku-4-5-20251001"), "claude-haiku-5-5");
+        assert_eq!(saved("claude-sonnet-5"), "claude-sonnet-5-5");
+        assert_eq!(saved("claude-sonnet-4-6"), "claude-sonnet-4-6");
+    }
 
     fn user(content: &str) -> ChatMessage {
         ChatMessage {

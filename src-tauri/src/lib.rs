@@ -259,6 +259,10 @@ pub fn run() {
                 }
             }
 
+            // Fork: a model picked from an older version of the Settings list
+            // follows that list to the current model of the same tier.
+            let _ = db.with(|conn| ai::anthropic::upgrade_saved_model(conn));
+
             // `--minimized` (autostart) keeps the window hidden in the tray —
             // except right after a self-update: the installer relaunches Skim
             // with the old process args, but the user explicitly clicked

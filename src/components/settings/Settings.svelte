@@ -79,7 +79,7 @@
   let aiKeyInput = $state("");
   let aiBusy = $state(false);
   let aiError = $state("");
-  let model = $state("claude-sonnet-5");
+  let model = $state("claude-sonnet-5-5");
   let providerTab = $state<AiProvider>("anthropic");
   let orModel = $state("anthropic/claude-sonnet-5");
   let orCustom = $state("");
@@ -239,9 +239,9 @@
   }
 
   const MODELS = [
-    { id: "claude-sonnet-5", labelKey: "settings.model_default" },
-    { id: "claude-opus-4-8", labelKey: "settings.model_opus" },
-    { id: "claude-haiku-4-5-20251001", labelKey: "settings.model_haiku" },
+    { id: "claude-sonnet-5-5", labelKey: "settings.model_default" },
+    { id: "claude-opus-5-5", labelKey: "settings.model_opus" },
+    { id: "claude-haiku-5-5", labelKey: "settings.model_haiku" },
   ];
 
   // Cross-vendor picks for OpenRouter; any other slug goes in the custom field.

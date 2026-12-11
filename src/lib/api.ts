@@ -35,6 +35,8 @@ export interface OauthAvailability {
 /** The Claude mail connector's state (fork addition). */
 export interface McpStatus {
   enabled: boolean;
+  /** Claude may also mark, star, archive and file mail. */
+  organize: boolean;
   claudeDesktopFound: boolean;
   claudeDesktopAdded: boolean;
   /** The command that starts the connector, quoted for a shell. */
@@ -96,6 +98,7 @@ export const api = {
   // Claude mail connector (fork addition, see src-tauri/src/mcp.rs).
   mcpStatus: () => invoke<McpStatus>("mcp_status"),
   mcpSetEnabled: (enabled: boolean) => invoke<void>("mcp_set_enabled", { enabled }),
+  mcpSetOrganize: (enabled: boolean) => invoke<void>("mcp_set_organize", { enabled }),
   mcpAddToClaudeDesktop: () => invoke<void>("mcp_add_to_claude_desktop"),
   cancelPstImport: (accountId: string) => invoke<void>("cancel_pst_import", { accountId }),
   pstImportStatus: () => invoke<ImportProgress[]>("pst_import_status"),

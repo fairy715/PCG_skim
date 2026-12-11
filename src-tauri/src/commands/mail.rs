@@ -481,22 +481,24 @@ pub fn open_thread_in_main(
 }
 
 /// Optimistic mutation + queued server op, shared by all flag/move actions.
-async fn queue_op(
-    app: &AppHandle,
-    state: &AppState,
+/// The database half of [`queue_op`]: apply the change locally and queue it for
+/// the server. Returns the accounts whose op queue now has work. Also used by
+/// the Claude connector (`mcp`), which runs in its own process and then asks
+/// the running app to drain the queue.
+pub(crate) async fn queue_op_in_db(
+    db: &crate::db::Db,
+    data_dir: &std::path::Path,
     message_ids: Vec<i64>,
     kind: &'static str,
     extra: serde_json::Value,
     local: impl FnOnce(&mut rusqlite::Connection, &[i64]) -> rusqlite::Result<()> + Send + 'static,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Local-only accounts (POP3) have no server to move mail on: their messages
     // are relocated right here, and only what is left goes down the IMAP path.
     let message_ids =
-        crate::mail::local_store::intercept(&state.db, &state.data_dir, message_ids, kind, &extra)
-            .await?;
+        crate::mail::local_store::intercept(db, data_dir, message_ids, kind, &extra).await?;
     let ids = message_ids.clone();
-    let account_ids: Vec<String> = state
-        .db
+    let account_ids: Vec<String> = db
         .call(move |conn| {
             // Resolve coordinates BEFORE the optimistic mutation removes rows.
             let groups = bodies::resolve_uids(conn, &ids)?;
@@ -521,6 +523,19 @@ async fn queue_op(
             Ok(accounts)
         })
         .await?;
+    Ok(account_ids)
+}
+
+async fn queue_op(
+    app: &AppHandle,
+    state: &AppState,
+    message_ids: Vec<i64>,
+    kind: &'static str,
+    extra: serde_json::Value,
+    local: impl FnOnce(&mut rusqlite::Connection, &[i64]) -> rusqlite::Result<()> + Send + 'static,
+) -> Result<()> {
+    let account_ids =
+        queue_op_in_db(&state.db, &state.data_dir, message_ids, kind, extra, local).await?;
 
     let engines = state.engines.lock().await;
     for account_id in account_ids {
@@ -624,7 +639,7 @@ pub async fn report_spam(
 
 /// The accounts these messages belong to — one entry unless a selection somehow
 /// spans mailboxes, and the folders they currently sit in.
-fn message_origin(
+pub(crate) fn message_origin(
     conn: &mut rusqlite::Connection,
     ids: &[i64],
 ) -> rusqlite::Result<(Vec<String>, Vec<i64>)> {
@@ -854,6 +869,68 @@ pub async fn move_targets(
         .await
 }
 
+/// Where a move goes, inside `account_id`: an existing folder, or a new one
+/// named `new_folder_name`, inserted locally now and created on the server
+/// with the queued move. Returns the folder's id, its wire name, and whether
+/// it is new. Shared with the Claude connector (`mcp`).
+pub(crate) async fn move_destination(
+    db: &crate::db::Db,
+    account_id: &str,
+    dest_folder_id: Option<i64>,
+    new_folder_name: Option<String>,
+) -> Result<(i64, String, bool)> {
+    Ok(match new_folder_name {
+        Some(typed) => {
+            let typed = typed.trim().to_string();
+            if typed.is_empty() {
+                return Err(SkimError::other("mail", "folder name is empty"));
+            }
+            let account = account_id.to_string();
+            let (id, imap_name) = db
+                .call(move |conn| {
+                    // Store the wire name so discover_folders' ON CONFLICT
+                    // reconciles onto this very row instead of adding a second
+                    // one for the same mailbox.
+                    let (imap_name, display_name) = wire_folder_name(conn, &account, &typed)?;
+                    conn.execute(
+                        "INSERT OR IGNORE INTO folders
+                           (account_id, imap_name, role, display_name, sort_order)
+                         VALUES (?1, ?2, NULL, ?3, 100)",
+                        rusqlite::params![account, imap_name, display_name],
+                    )?;
+                    let id: i64 = conn.query_row(
+                        "SELECT id FROM folders WHERE account_id = ?1 AND imap_name = ?2",
+                        rusqlite::params![account, imap_name],
+                        |r| r.get(0),
+                    )?;
+                    Ok((id, imap_name))
+                })
+                .await?;
+            (id, imap_name, true)
+        }
+        None => {
+            let Some(id) = dest_folder_id else {
+                return Err(SkimError::other("mail", "no destination folder"));
+            };
+            let account = account_id.to_string();
+            let imap_name: String = db
+                .call(move |conn| {
+                    use rusqlite::OptionalExtension;
+                    // Matching on the account too is the cross-account guard.
+                    conn.query_row(
+                        "SELECT imap_name FROM folders WHERE id = ?1 AND account_id = ?2",
+                        rusqlite::params![id, account],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                })
+                .await?
+                .ok_or_else(|| SkimError::other("mail", "destination folder not found"))?;
+            (id, imap_name, false)
+        }
+    })
+}
+
 /// File messages into another folder of the same account. With
 /// `new_folder_name` the folder is created as part of the move: the row is
 /// inserted locally right away so the sidebar shows it, and the server-side
@@ -884,59 +961,11 @@ pub async fn move_messages(
         }
     };
 
-    let (dest_folder_id, dest_imap_name, create_dest) = match new_folder_name {
-        Some(typed) => {
-            let typed = typed.trim().to_string();
-            if typed.is_empty() {
-                return Err(SkimError::other("mail", "folder name is empty"));
-            }
-            let account = account_id.clone();
-            let (id, imap_name) = state
-                .db
-                .call(move |conn| {
-                    // Store the wire name so discover_folders' ON CONFLICT
-                    // reconciles onto this very row instead of adding a second
-                    // one for the same mailbox.
-                    let (imap_name, display_name) = wire_folder_name(conn, &account, &typed)?;
-                    conn.execute(
-                        "INSERT OR IGNORE INTO folders
-                           (account_id, imap_name, role, display_name, sort_order)
-                         VALUES (?1, ?2, NULL, ?3, 100)",
-                        rusqlite::params![account, imap_name, display_name],
-                    )?;
-                    let id: i64 = conn.query_row(
-                        "SELECT id FROM folders WHERE account_id = ?1 AND imap_name = ?2",
-                        rusqlite::params![account, imap_name],
-                        |r| r.get(0),
-                    )?;
-                    Ok((id, imap_name))
-                })
-                .await?;
-            let _ = app.emit("folders:updated", json!({}));
-            (id, imap_name, true)
-        }
-        None => {
-            let Some(id) = dest_folder_id else {
-                return Err(SkimError::other("mail", "no destination folder"));
-            };
-            let account = account_id.clone();
-            let imap_name: String = state
-                .db
-                .call(move |conn| {
-                    use rusqlite::OptionalExtension;
-                    // Matching on the account too is the cross-account guard.
-                    conn.query_row(
-                        "SELECT imap_name FROM folders WHERE id = ?1 AND account_id = ?2",
-                        rusqlite::params![id, account],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                })
-                .await?
-                .ok_or_else(|| SkimError::other("mail", "destination folder not found"))?;
-            (id, imap_name, false)
-        }
-    };
+    let (dest_folder_id, dest_imap_name, create_dest) =
+        move_destination(&state.db, &account_id, dest_folder_id, new_folder_name).await?;
+    if create_dest {
+        let _ = app.emit("folders:updated", json!({}));
+    }
 
     // Filing mail where it already is does nothing — and must not go through
     // queue_op, whose optimistic step deletes the local rows for a move that

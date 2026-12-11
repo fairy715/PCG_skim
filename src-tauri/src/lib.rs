@@ -362,6 +362,7 @@ pub fn run() {
             commands::pst::import_pst,
             commands::mcp::mcp_status,
             commands::mcp::mcp_set_enabled,
+            commands::mcp::mcp_set_organize,
             commands::mcp::mcp_add_to_claude_desktop,
             commands::pst::cancel_pst_import,
             commands::pst::pst_import_status,

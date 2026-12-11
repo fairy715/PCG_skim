@@ -568,6 +568,16 @@
     }
   }
 
+  async function setMcpOrganize(on: boolean) {
+    mcpError = "";
+    try {
+      await api.mcpSetOrganize(on);
+      mcp = await api.mcpStatus();
+    } catch (e) {
+      mcpError = errorMessage(e);
+    }
+  }
+
   async function addToClaudeDesktop() {
     mcpBusy = true;
     mcpError = "";
@@ -1153,6 +1163,10 @@
         )}
         <div class="dim key-hint">{t("settings.claude_connector_hint")}</div>
         {#if mcp?.enabled}
+          {@render toggleRow(t("settings.claude_organize"), mcp.organize, () =>
+            void setMcpOrganize(!mcp?.organize),
+          )}
+          <div class="dim key-hint">{t("settings.claude_organize_hint")}</div>
           {#if mcp.claudeDesktopAdded}
             <div class="dim key-hint">{t("settings.claude_added")}</div>
           {:else if mcp.claudeDesktopFound}

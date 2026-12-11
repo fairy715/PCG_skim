@@ -2,7 +2,7 @@
 //! the on/off switch, and adding Shiba Mail to Claude Desktop's configuration.
 
 use crate::error::{Result, SkimError};
-use crate::mcp::{ENABLED_KEY, FLAG, SERVER_NAME};
+use crate::mcp::{ENABLED_KEY, FLAG, ORGANIZE_KEY, SERVER_NAME};
 use crate::state::AppState;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,8 @@ use tauri::State;
 pub struct McpStatus {
     /// Claude may read mail.
     pub enabled: bool,
+    /// Claude may also mark, star, archive and file mail.
+    pub organize: bool,
     /// Claude Desktop is installed for this user.
     pub claude_desktop_found: bool,
     /// Claude Desktop's configuration already starts this app as a connector.
@@ -95,18 +97,19 @@ fn is_added(dir: &Path) -> bool {
 
 #[tauri::command]
 pub async fn mcp_status(state: State<'_, AppState>) -> Result<McpStatus> {
-    let enabled = state
+    let (enabled, organize) = state
         .db
         .read("mcp_status", |conn| {
-            crate::db::queries::get_setting(conn, ENABLED_KEY)
+            let on =
+                |key| crate::db::queries::get_setting(conn, key).map(|v| v.as_deref() == Some("1"));
+            Ok((on(ENABLED_KEY)?, on(ORGANIZE_KEY)?))
         })
-        .await?
-        .as_deref()
-        == Some("1");
+        .await?;
     let dirs = claude_desktop_dirs();
     let exe = exe()?;
     Ok(McpStatus {
         enabled,
+        organize,
         claude_desktop_found: !dirs.is_empty(),
         claude_desktop_added: !dirs.is_empty() && dirs.iter().all(|d| is_added(d)),
         command: format!("\"{}\" {FLAG}", exe.display()),
@@ -119,6 +122,17 @@ pub async fn mcp_set_enabled(state: State<'_, AppState>, enabled: bool) -> Resul
         .db
         .call(move |conn| {
             crate::db::queries::set_setting(conn, ENABLED_KEY, if enabled { "1" } else { "0" })
+        })
+        .await
+}
+
+/// Also let Claude organize mail (`organize_emails`), or stop it.
+#[tauri::command]
+pub async fn mcp_set_organize(state: State<'_, AppState>, enabled: bool) -> Result<()> {
+    state
+        .db
+        .call(move |conn| {
+            crate::db::queries::set_setting(conn, ORGANIZE_KEY, if enabled { "1" } else { "0" })
         })
         .await
 }

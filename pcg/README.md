@@ -88,6 +88,8 @@ Shiba Mail（原名 PCG Mail，1.0.41 起改名）是公司內部使用的郵件
 - **從 PCG Mail 升級**：安裝 Shiba Mail（或由舊版自動更新）時，會先靜默移除舊的「PCG Mail」程式，再裝到新的資料夾；信件、帳號、密碼與設定原樣保留，開始功能表與桌面捷徑會換成新名稱。
 - **語言**：新增繁體中文與印尼文（原版已有英文、簡體中文等 11 種）。
 - **AI 功能**：保留原版全部選項，包括 Anthropic、OpenRouter，以及任何相容 OpenAI 的端點（例如公司內部架設的模型）。
+  - Anthropic 可選 Claude Sonnet 5.5（預設）、Opus 5.5、Haiku 5.5。
+  - 「自訂」端點會自動列出可用模型：本機 Ollama 列出已安裝的模型；Groq、OpenAI 等雲端服務填入網址與 API 金鑰後列出該服務的模型，點一下即可選用。例如 Groq 的網址是 `https://api.groq.com/openai/v1`。
 - **自動更新**：從本 repo 的 Releases 取得新版，更新檔有簽章驗證。
 
 ## 目前不支援

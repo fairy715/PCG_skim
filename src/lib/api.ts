@@ -32,6 +32,17 @@ export interface OauthAvailability {
   verified: boolean;
 }
 
+/** The Claude mail connector's state (fork addition). */
+export interface McpStatus {
+  enabled: boolean;
+  /** Claude may also mark, star, archive and file mail. */
+  organize: boolean;
+  claudeDesktopFound: boolean;
+  claudeDesktopAdded: boolean;
+  /** The command that starts the connector, quoted for a shell. */
+  command: string;
+}
+
 /** Running totals of a PST import (fork addition), from `import:progress`. */
 export interface ImportProgress {
   accountId: string;
@@ -84,6 +95,11 @@ export const api = {
   // Mail import (.pst, mbox, .eml): picks a file — or, with `folder`, a folder
   // of them — and returns the archive account (null if cancelled).
   importPst: (folder = false) => invoke<Account | null>("import_pst", { folder }),
+  // Claude mail connector (fork addition, see src-tauri/src/mcp.rs).
+  mcpStatus: () => invoke<McpStatus>("mcp_status"),
+  mcpSetEnabled: (enabled: boolean) => invoke<void>("mcp_set_enabled", { enabled }),
+  mcpSetOrganize: (enabled: boolean) => invoke<void>("mcp_set_organize", { enabled }),
+  mcpAddToClaudeDesktop: () => invoke<void>("mcp_add_to_claude_desktop"),
   cancelPstImport: (accountId: string) => invoke<void>("cancel_pst_import", { accountId }),
   pstImportStatus: () => invoke<ImportProgress[]>("pst_import_status"),
   // accounts

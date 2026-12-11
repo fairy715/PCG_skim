@@ -4,7 +4,8 @@
   import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { aiApi, aiStream, api, credentialStoreError, errorMessage } from "../../lib/api";
-  import type { AiModel, AiProvider, ImportProgress } from "../../lib/api";
+  import type { AiModel, AiProvider, ImportProgress, McpStatus } from "../../lib/api";
+  import { copyText } from "../../lib/clipboard";
   import { backdropClose } from "../../lib/backdrop";
   import { LOCALES, getLocale, setLocale, t, type Locale } from "../../lib/i18n/index.svelte";
   import { createOllamaDetection, ollamaV1 } from "../../lib/ollama-detect.svelte";
@@ -542,6 +543,58 @@
     } finally {
       importBusy = false;
     }
+  }
+
+  // ---- Claude mail connector (fork addition) -----------------------------
+  let mcp = $state<McpStatus | null>(null);
+  let mcpBusy = $state(false);
+  let mcpError = $state("");
+  let mcpCopied = $state(false);
+
+  $effect(() => {
+    void api
+      .mcpStatus()
+      .then((s) => (mcp = s))
+      .catch(() => {});
+  });
+
+  async function setMcp(on: boolean) {
+    mcpError = "";
+    try {
+      await api.mcpSetEnabled(on);
+      mcp = await api.mcpStatus();
+    } catch (e) {
+      mcpError = errorMessage(e);
+    }
+  }
+
+  async function setMcpOrganize(on: boolean) {
+    mcpError = "";
+    try {
+      await api.mcpSetOrganize(on);
+      mcp = await api.mcpStatus();
+    } catch (e) {
+      mcpError = errorMessage(e);
+    }
+  }
+
+  async function addToClaudeDesktop() {
+    mcpBusy = true;
+    mcpError = "";
+    try {
+      await api.mcpAddToClaudeDesktop();
+      mcp = await api.mcpStatus();
+    } catch (e) {
+      mcpError = errorMessage(e);
+    } finally {
+      mcpBusy = false;
+    }
+  }
+
+  async function copyMcpCommand() {
+    if (!mcp) return;
+    mcpCopied = await copyText(`claude mcp add shiba-mail -- ${mcp.command}`);
+    if (mcpCopied) setTimeout(() => (mcpCopied = false), 2000);
   }
 
   function importLine(p: ImportProgress): string {
@@ -1101,6 +1154,35 @@
           {#if aiError}
             <div class="warn">{aiError}</div>
           {/if}
+        {/if}
+      </section>
+
+      <section>
+        {@render toggleRow(t("settings.claude_connector"), mcp?.enabled ?? false, () =>
+          void setMcp(!(mcp?.enabled ?? false)),
+        )}
+        <div class="dim key-hint">{t("settings.claude_connector_hint")}</div>
+        {#if mcp?.enabled}
+          {@render toggleRow(t("settings.claude_organize"), mcp.organize, () =>
+            void setMcpOrganize(!mcp?.organize),
+          )}
+          <div class="dim key-hint">{t("settings.claude_organize_hint")}</div>
+          {#if mcp.claudeDesktopAdded}
+            <div class="dim key-hint">{t("settings.claude_added")}</div>
+          {:else if mcp.claudeDesktopFound}
+            <button class="ghost add-btn" onclick={addToClaudeDesktop} disabled={mcpBusy}>
+              + {t("settings.claude_add")}
+            </button>
+          {/if}
+          <div class="dim key-hint">
+            {t("settings.claude_code")}
+            <button class="key-link" onclick={copyMcpCommand}>
+              {mcpCopied ? t("settings.claude_copied") : t("settings.claude_copy")}
+            </button>
+          </div>
+        {/if}
+        {#if mcpError}
+          <div class="warn">{mcpError}</div>
         {/if}
       </section>
 

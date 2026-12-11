@@ -309,6 +309,50 @@ pub fn handle_skim_uri(app: &AppHandle, uri: &str, frontend_ready: bool) {
                 }
             }
         }
+        // A draft Claude wrote through the mail connector (`mcp`): open it
+        // for the user to review. Opening a compose window is all this does,
+        // so it needs no token — the draft is already the user's own.
+        "draft" => {
+            let Some(id) = query_value(query, "id").and_then(|v| v.parse::<i64>().ok()) else {
+                return;
+            };
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let Some(state) = app.try_state::<AppState>() else {
+                    return;
+                };
+                let exists = state
+                    .db
+                    .call(move |conn| crate::db::drafts::get(conn, id))
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if exists {
+                    let _ = crate::commands::compose::open_compose_window(app.clone(), id).await;
+                }
+            });
+        }
+        // The Claude connector (`mcp`, another process) queued changes: send
+        // them to the server and redraw. Harmless from anywhere — it only does
+        // what the next sync would do anyway — so it needs no token.
+        "refresh" => {
+            if !frontend_ready {
+                return; // a cold start drains the queue on its first sync
+            }
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let Some(state) = app.try_state::<AppState>() else {
+                    return;
+                };
+                for engine in state.engines.lock().await.values() {
+                    engine.run_ops();
+                }
+                let _ = app.emit("folders:updated", json!({}));
+                let _ = app.emit("mail:updated", json!({}));
+                crate::badge::refresh(&app).await;
+            });
+        }
         "read" => {
             // Fork: only our own toasts may mark mail read. Any web page can
             // open a `pcgmail://` link, and without this a page could mark

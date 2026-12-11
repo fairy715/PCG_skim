@@ -341,6 +341,9 @@ export const aiApi = {
   /** Installed models on an Ollama server, if the given (custom-provider) base
    *  URL turns out to be one — any error means "not Ollama", handled by the caller. */
   ollamaModels: (url: string) => invoke<AiModel[]>("ollama_models", { url }),
+  // Fork: the models a hosted OpenAI-compatible endpoint (Groq, OpenAI…) lists.
+  customModels: (url: string, key?: string) =>
+    invoke<AiModel[]>("custom_models", { url, key: key || null }),
 };
 
 /** What to show the user for a failed AI request. Codes the backend gives a

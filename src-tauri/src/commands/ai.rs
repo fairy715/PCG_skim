@@ -212,6 +212,44 @@ pub async fn ollama_models(url: String) -> Result<Vec<ollama::Model>> {
     ollama::list_models(&url).await
 }
 
+/// The chat models a hosted OpenAI-compatible endpoint (Groq, OpenAI, a
+/// gateway) lists, for the custom provider's model picker (fork addition).
+/// `key` is the one being typed in the setup form; without it the stored key
+/// is used, but only for the server it was saved with — never sent to a URL
+/// the user is still typing.
+#[tauri::command]
+pub async fn custom_models(
+    state: State<'_, AppState>,
+    url: String,
+    key: Option<String>,
+) -> Result<Vec<ollama::Model>> {
+    let key = match key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+        Some(typed) => typed,
+        None => {
+            let saved = state
+                .db
+                .read("custom_models", |conn| {
+                    queries::get_setting(conn, "custom_base_url")
+                })
+                .await?
+                .unwrap_or_default();
+            if crate::commands::settings::same_server(&saved, &url) {
+                secrets::get(secrets::CUSTOM_KEY)?.unwrap_or_default()
+            } else {
+                String::new()
+            }
+        }
+    };
+    Ok(openai_compat::list_models(&url, &key)
+        .await?
+        .into_iter()
+        .map(|id| ollama::Model {
+            name: id.clone(),
+            id,
+        })
+        .collect())
+}
+
 // ---- shared plumbing -----------------------------------------------------
 
 struct AiContext {

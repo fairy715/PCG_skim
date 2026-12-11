@@ -11,15 +11,21 @@ export function ollamaV1(url: string): string {
 }
 
 /**
- * Silent Ollama detection for the custom (OpenAI-compatible) provider: if the
+ * Silent model detection for the custom (OpenAI-compatible) provider: if the
  * base URL turns out to belong to an Ollama server, its installed tool-capable
- * models become clickable chips. Any error (unreachable, not Ollama, …) just
- * means an empty list: no error UI, per upstream's no-connectivity-probe
- * philosophy for this provider.
+ * models become clickable chips. Otherwise (fork addition) the endpoint's own
+ * `/models` list is asked for, so a hosted service such as Groq offers its
+ * models the same way; `kind` says which kind answered. Any error
+ * (unreachable, wrong key, …) just means an empty list: no error UI, per
+ * upstream's no-connectivity-probe philosophy for this provider.
  */
-export function createOllamaDetection(getUrl: () => string) {
+export function createOllamaDetection(
+  getUrl: () => string,
+  getKey: () => string = () => "",
+) {
   let models = $state<AiModel[]>([]);
   let status = $state<"idle" | "some" | "none">("idle");
+  let kind = $state<"ollama" | "hosted">("ollama");
   // Guards against a stale response landing after a newer request started
   // (e.g. the user edits the URL again while the first lookup is in flight).
   let generation = 0;
@@ -39,8 +45,19 @@ export function createOllamaDetection(getUrl: () => string) {
     try {
       const found = await aiApi.ollamaModels(url);
       if (gen !== generation) return;
+      kind = "ollama";
       models = found;
       status = found.length > 0 ? "some" : "none";
+      return;
+    } catch {
+      // Not an Ollama server: try the endpoint's own model list below.
+    }
+    try {
+      const found = await aiApi.customModels(url, getKey().trim());
+      if (gen !== generation) return;
+      kind = "hosted";
+      models = found;
+      status = found.length > 0 ? "some" : "idle";
     } catch {
       if (gen !== generation) return;
       models = [];
@@ -54,6 +71,9 @@ export function createOllamaDetection(getUrl: () => string) {
     },
     get status() {
       return status;
+    },
+    get kind() {
+      return kind;
     },
     detect,
   };

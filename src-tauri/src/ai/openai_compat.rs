@@ -112,6 +112,64 @@ fn tool_body(request: &ToolRequest, tokens_key: &str, effort: Option<&str>) -> s
     body
 }
 
+/// The models an OpenAI-compatible endpoint offers (`GET /models`), by id
+/// (fork addition), so hosted services such as Groq or OpenAI can be picked
+/// from a list like an Ollama server's. Speech, embedding and moderation
+/// models are left out: they cannot answer a chat. No tool-capability filter —
+/// the endpoint doesn't say.
+pub async fn list_models(base_url: &str, key: &str) -> Result<Vec<String>> {
+    let base = normalize_base_url(base_url)
+        .ok_or_else(|| SkimError::other("ai", "enter a valid http(s) URL"))?;
+    let mut req = super::http_client().get(format!("{base}/models"));
+    if !key.is_empty() {
+        req = req.bearer_auth(key);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| SkimError::other("ai_unreachable", e.to_string()))?;
+    if resp.status() != 200 {
+        return Err(SkimError::other(
+            "ai",
+            format!("could not load the model list: {}", resp.status()),
+        ));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| SkimError::other("ai", e.to_string()))?;
+    Ok(chat_model_ids(&body))
+}
+
+fn chat_model_ids(body: &Value) -> Vec<String> {
+    const NOT_CHAT: &[&str] = &[
+        "whisper",
+        "tts",
+        "embed",
+        "guard",
+        "moderation",
+        "dall-e",
+        "image",
+    ];
+    let mut ids: Vec<String> = body
+        .get("data")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.get("active").and_then(Value::as_bool) != Some(false))
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .filter(|id| {
+            let id = id.to_ascii_lowercase();
+            !NOT_CHAT.iter().any(|word| id.contains(word))
+        })
+        .map(str::to_string)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids.truncate(200);
+    ids
+}
+
 /// POST to the endpoint's `/chat/completions`. No Authorization header at all
 /// when `key` is empty — local servers need none, and some reject an empty
 /// bearer.
@@ -597,6 +655,24 @@ struct FunctionDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_chat_models_are_listed() {
+        let body = json!({"object": "list", "data": [
+            {"id": "llama-3.3-70b-versatile", "active": true},
+            {"id": "whisper-large-v3", "active": true},
+            {"id": "llama-guard-4-12b"},
+            {"id": "text-embedding-3-small"},
+            {"id": "retired-model", "active": false},
+            {"id": "gpt-oss-120b"},
+            {"id": "gpt-oss-120b"}
+        ]});
+        assert_eq!(
+            chat_model_ids(&body),
+            ["gpt-oss-120b", "llama-3.3-70b-versatile"]
+        );
+        assert!(chat_model_ids(&json!({"error": "nope"})).is_empty());
+    }
 
     #[test]
     fn normalize_accepts_clean_url_unchanged() {

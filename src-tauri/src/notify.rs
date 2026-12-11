@@ -309,6 +309,30 @@ pub fn handle_skim_uri(app: &AppHandle, uri: &str, frontend_ready: bool) {
                 }
             }
         }
+        // A draft Claude wrote through the mail connector (`mcp`): open it
+        // for the user to review. Opening a compose window is all this does,
+        // so it needs no token — the draft is already the user's own.
+        "draft" => {
+            let Some(id) = query_value(query, "id").and_then(|v| v.parse::<i64>().ok()) else {
+                return;
+            };
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let Some(state) = app.try_state::<AppState>() else {
+                    return;
+                };
+                let exists = state
+                    .db
+                    .call(move |conn| crate::db::drafts::get(conn, id))
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if exists {
+                    let _ = crate::commands::compose::open_compose_window(app.clone(), id).await;
+                }
+            });
+        }
         "read" => {
             // Fork: only our own toasts may mark mail read. Any web page can
             // open a `pcgmail://` link, and without this a page could mark

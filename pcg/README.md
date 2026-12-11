@@ -38,6 +38,16 @@ Shiba Mail（原名 PCG Mail，1.0.41 起改名）是公司內部使用的郵件
 
 <img src="screenshots/contacts-list.png" alt="通訊錄清單" width="270"> <img src="screenshots/contacts-edit.png" alt="編輯聯絡人" width="270"> <img src="screenshots/contacts-group.png" alt="編輯群組" width="270">
 
+### 讓 Claude 讀取郵件（Claude 連接器）
+
+就像 Claude 可以連結 Gmail，Shiba Mail 也能當 Claude 的連接器：在 Claude 裡直接問「上週供應商有沒有回覆交期？」「幫我整理這週未讀的客訴信」「替這封信擬個回覆」。
+
+- 預設關閉。在「設定」最下方打開「讓這台電腦上的 Claude 讀取我的郵件」，再按「加入 Claude 桌面版」，重新啟動 Claude 即可；Claude Code 則按「複製設定指令」貼到終端機執行。
+- Claude 能做的事：列出帳號與資料夾、搜尋郵件、讀信與整串對話、讀附件內容、擬草稿。草稿會在 Shiba Mail 開成寫信視窗，由你確認後自己按寄出。
+- Claude **不能**寄信、刪信或搬移郵件。
+- 連接器在這台電腦本機執行，不開網路連接埠；只有在你問 Claude 問題時，相關郵件內容才會送給 Claude。關掉開關後，Claude 立即無法再讀取。
+- 原本內建的 AI 功能完全不變，兩者各自獨立。
+
 ### 其他
 
 - **名稱與資料位置**：程式名稱是 Shiba Mail，吉祥物是戴郵差帽的柴犬「柴柴」。名稱、資料與密碼都和原版 Skim 分開存放。資料放在 `%LOCALAPPDATA%\com.pcg.mail`；密碼與 API 金鑰存在 Windows 認證管理員（名稱為「PCG Mail」），不會寫進資料庫或設定檔。這兩個內部名稱沿用舊名，改名後資料、密碼與自動更新都不受影響。

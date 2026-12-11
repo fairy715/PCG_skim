@@ -6,6 +6,7 @@ pub mod contacts;
 pub mod db;
 pub mod error;
 pub mod mail;
+pub mod mcp;
 pub mod net;
 pub mod notify;
 pub mod secrets;
@@ -71,6 +72,12 @@ fn install_panic_hook() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Started by Claude as its mail connector: speak MCP on stdin/stdout and
+    // nothing else — no window, no log lines on stdout.
+    if mcp::requested() {
+        mcp::serve();
+        return;
+    }
     {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
@@ -353,6 +360,9 @@ pub fn run() {
             commands::contacts::import_contacts,
             commands::contacts::export_contacts,
             commands::pst::import_pst,
+            commands::mcp::mcp_status,
+            commands::mcp::mcp_set_enabled,
+            commands::mcp::mcp_add_to_claude_desktop,
             commands::pst::cancel_pst_import,
             commands::pst::pst_import_status,
             commands::mail::list_folders,

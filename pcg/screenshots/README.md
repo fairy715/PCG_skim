@@ -10,3 +10,4 @@ warm theme.
 | `contacts-list.png` | The Contacts panel: search, People and Groups tabs, import and export. |
 | `contacts-edit.png` | A contact opened in place for editing. |
 | `contacts-group.png` | A group being edited, adding a member by typing a name. |
+| `settings-claude.png` | Settings → Claude: reading and organizing switched on, the "Add to Claude Desktop" button, and the Claude Code command link. |

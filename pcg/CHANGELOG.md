@@ -1,5 +1,11 @@
 # Shiba Mail（原 PCG Mail）變更紀錄
 
+## 1.0.45（2026-12-11）
+
+### 內建 AI
+- Anthropic 的模型選項更新為 Claude Sonnet 5.5（預設）、Claude Opus 5.5、Claude Haiku 5.5。之前選過舊選項（Sonnet 5、Opus 4.8、Haiku 4.5）的人，會自動換成同等級的新版；自己輸入的模型不變。
+- 「設定 → AI → 自訂」接 Groq、OpenAI 或公司的 AI 閘道時，填入網址與 API 金鑰後會自動列出可用的模型，點一下即可選用，不必手動輸入模型名稱。金鑰只會送到你填寫的那台伺服器。
+
 ## 1.0.44（2026-12-11）
 
 ### 新功能：Claude 連接器

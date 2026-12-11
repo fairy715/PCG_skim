@@ -91,7 +91,7 @@ pub async fn set_setting(state: State<'_, AppState>, key: String, value: String)
 /// adding `/v1`). Moving it elsewhere goes through `ai_set_custom`, which
 /// replaces the key in the same step: a script that got into the window could
 /// otherwise point the endpoint at itself and receive the key.
-fn same_server(current: &str, new: &str) -> bool {
+pub(crate) fn same_server(current: &str, new: &str) -> bool {
     let origin = |raw: &str| {
         url::Url::parse(raw.trim()).ok().map(|u| {
             (

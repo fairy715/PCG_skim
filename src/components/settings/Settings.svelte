@@ -94,7 +94,10 @@
   let customModel = $state("");
   // Silent probe: does customBaseUrl belong to an Ollama server? Runs on tab
   // entry and on base-URL blur.
-  const ollama = createOllamaDetection(() => customBaseUrl);
+  const ollama = createOllamaDetection(
+    () => customBaseUrl,
+    () => customKey,
+  );
   let imagesPolicy = $state("block");
   let notifications = $state("on");
   let groupThreads = $state("on");
@@ -298,7 +301,9 @@
   function pickOllamaModel(id: string, persist: boolean) {
     if (aiBusy) return;
     customModel = id;
-    const fixed = ollamaV1(customBaseUrl);
+    // Only an Ollama server needs its /v1 completed; a hosted endpoint's URL
+    // already listed these models, so it is right as typed.
+    const fixed = ollama.kind === "ollama" ? ollamaV1(customBaseUrl) : customBaseUrl;
     if (persist) {
       if (fixed !== customBaseUrl) {
         customBaseUrl = fixed;
@@ -637,7 +642,9 @@
 {#snippet ollamaChips(persist: boolean)}
   {#if ollama.status === "some"}
     <div class="writer-field">
-      <span class="microlabel">{t("settings.custom_models_detected")}</span>
+      <span class="microlabel"
+        >{t(ollama.kind === "ollama" ? "settings.custom_models_detected" : "settings.custom_models_available")}</span
+      >
       <div class="chips">
         {#each ollama.models as m (m.id)}
           <button
@@ -651,7 +658,9 @@
         {/each}
       </div>
       {#if customModelUnknown}
-        <span class="dim hint">{t("settings.custom_model_unknown")}</span>
+        <span class="dim hint"
+          >{t(ollama.kind === "ollama" ? "settings.custom_model_unknown" : "settings.custom_model_not_listed")}</span
+        >
       {/if}
     </div>
   {:else if ollama.status === "none"}
@@ -1094,6 +1103,7 @@
               <span class="microlabel">{t("settings.custom_key")}</span>
               <input
                 bind:value={customKey}
+                onblur={ollama.detect}
                 placeholder="sk-…"
                 spellcheck="false"
                 autocomplete="off"

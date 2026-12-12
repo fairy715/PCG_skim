@@ -70,7 +70,8 @@ fn step(name: &str) {
 }
 
 async fn pass(db: &Db, dir: &std::path::Path, acc: &Account, pw: &str, batch: usize) -> pop3::Pass {
-    pop3::download_pass(db, dir, acc, pw, batch, |_, _, _| {})
+    let creds = imap_client::Credentials::Password(pw.to_string());
+    pop3::download_pass(db, dir, acc, &creds, batch, |_, _, _| {})
         .await
         .unwrap_or_else(|p| {
             panic!(

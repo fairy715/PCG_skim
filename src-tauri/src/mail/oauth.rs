@@ -92,7 +92,10 @@ impl OauthProvider {
                 // `outlook.office365.com` alias is NOT valid for personal
                 // Microsoft accounts and yields `invalid_scope`. (The IMAP/SMTP
                 // *server* hosts are still *.office365.com; that's unrelated.)
+                // POP rides along so one consent — an admin's, in a company
+                // that requires it — covers a mailbox whose IT has IMAP off.
                 "https://outlook.office.com/IMAP.AccessAsUser.All \
+                 https://outlook.office.com/POP.AccessAsUser.All \
                  https://outlook.office.com/SMTP.Send offline_access openid email profile"
             }
         }
@@ -655,6 +658,7 @@ mod tests {
         assert!(!q.contains_key("access_type"));
         let scope = q.get("scope").expect("scope present");
         assert!(scope.contains("https://outlook.office.com/IMAP.AccessAsUser.All"));
+        assert!(scope.contains("https://outlook.office.com/POP.AccessAsUser.All"));
         assert!(scope.contains("https://outlook.office.com/SMTP.Send"));
         assert!(scope.contains("offline_access"));
     }

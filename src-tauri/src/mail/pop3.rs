@@ -17,7 +17,6 @@ use crate::db::{accounts as db_accounts, Db};
 use crate::error::{Result, SkimError};
 use crate::mail::sync::{SyncCommand, SyncHandle};
 use crate::mail::{imap_client, local_store, pop3_client, smtp};
-use crate::secrets;
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -121,6 +120,9 @@ struct Engine {
     db: Db,
     account: Account,
     data_dir: PathBuf,
+    /// Access token and its expiry, for a Microsoft 365 mailbox signed in
+    /// with OAuth; the password accounts never fill it.
+    oauth_token: Option<(String, i64)>,
 }
 
 /// Outcome of one download pass.
@@ -198,7 +200,7 @@ pub async fn download_pass(
     db: &Db,
     data_dir: &std::path::Path,
     account: &Account,
-    password: &str,
+    credentials: &imap_client::Credentials,
     batch: usize,
     mut progress: impl FnMut(i64, usize, usize),
 ) -> std::result::Result<Pass, PartialPass> {
@@ -208,11 +210,11 @@ pub async fn download_pass(
         stored,
         error,
     };
-    let mut session = pop3_client::login(
+    let mut session = pop3_client::login_with(
         &account.imap_host,
         account.imap_port,
         account.login_user(),
-        password,
+        credentials,
     )
     .await
     .map_err(|e| partial(Vec::new(), e))?;
@@ -338,19 +340,19 @@ impl Engine {
         }
     }
 
-    fn password(&self) -> Result<String> {
-        secrets::get(&secrets::mail_key(&self.account.id))?
-            .ok_or_else(|| SkimError::other("auth", "no stored credentials for this account"))
+    /// The stored password, or for an OAuth account a fresh access token.
+    async fn credentials(&mut self) -> Result<imap_client::Credentials> {
+        crate::mail::sync::resolve_credentials(&self.account, &mut self.oauth_token).await
     }
 
     async fn download(&mut self) -> Result<Pass> {
-        let password = self.password()?;
+        let credentials = self.credentials().await?;
         let app = self.app.clone();
         let pass = download_pass(
             &self.db,
             &self.data_dir,
             &self.account,
-            &password,
+            &credentials,
             BATCH,
             |inbox, done, total| {
                 let _ = app.emit(
@@ -500,8 +502,8 @@ impl Engine {
         }
     }
 
-    async fn smtp_send(&self, raw: &[u8]) -> Result<()> {
-        let creds = imap_client::Credentials::Password(self.password()?);
+    async fn smtp_send(&mut self, raw: &[u8]) -> Result<()> {
+        let creds = self.credentials().await?;
         smtp::send(&self.account, &creds, raw).await
     }
 
@@ -689,6 +691,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
             db,
             account,
             data_dir,
+            oauth_token: None,
         };
         // Folders first, so a brand-new account has a sidebar before (and even
         // without) its first successful login.

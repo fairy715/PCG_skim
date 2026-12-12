@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ShibaThinking from "./ShibaThinking.svelte";
   // AI Recap: a catch-up digest of the folder's unread mail. Occupies the
   // reading pane while open, or the whole of its own window once popped out.
   // A view only — the session, the scan and any follow-up in flight live in the
@@ -110,7 +111,7 @@
   <div class="body" bind:this={bodyEl}>
     {#if scanning}
       <div class="progress">
-        <span class="spinner"></span>
+        <ShibaThinking size={20} gap={0} />
         {#if slowStart.slow && !isAlive(session)}
           {t("ai.loading_model")}
         {:else if session.reasoning}
@@ -209,7 +210,7 @@
             <div class="chat-answer">
               <div class="microlabel chat-label">✦ {t("ai.answer")}</div>
               {#if session.answer === ""}
-                <span class="thinking">{slowStart.slow && !isAlive(session) ? t("ai.loading_model") : t("ai.thinking")}</span>
+                <span class="thinking"><ShibaThinking />{slowStart.slow && !isAlive(session) ? t("ai.loading_model") : t("ai.thinking")}</span>
               {:else}
                 <div class="chat-text md-body" use:aiLinks>{@html mdLite(session.answer)}</div>
               {/if}
@@ -305,20 +306,6 @@
     gap: 10px;
     color: var(--accent);
     font-size: 13px;
-  }
-  .spinner {
-    width: 13px;
-    height: 13px;
-    border: 2px solid var(--accent-dim);
-    border-top-color: var(--accent);
-    border-radius: 50%;
-    animation: spin 0.8s linear infinite;
-    flex-shrink: 0;
-  }
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
   }
   .text {
     font-size: 14px;

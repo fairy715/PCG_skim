@@ -142,7 +142,7 @@
         {#if mail.loadFailed}
           <button class="retry" onclick={() => void mail.retryLoad()}>{t("list.load_failed")}</button>
         {:else}
-          <img class="mascot" src={shiba} alt="" />
+          <img class="mascot" class:busy={mail.syncState === "syncing"} src={shiba} alt="" />
           {mail.syncState === "syncing" ? t("sync.syncing") : t("list.empty")}
         {/if}
       </div>
@@ -280,6 +280,29 @@
     height: 99px;
     margin: 0 auto 12px;
     opacity: 0.9;
+    transform-origin: 50% 90%;
+  }
+  /* Same head tilt as ShibaThinking, while the first sync fills the list. */
+  .mascot.busy {
+    animation: ponder 1.6s ease-in-out infinite;
+  }
+  @keyframes ponder {
+    0%,
+    100% {
+      transform: rotate(-5deg);
+    }
+    25%,
+    75% {
+      transform: translateY(-3px) rotate(0deg);
+    }
+    50% {
+      transform: rotate(5deg);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .mascot.busy {
+      animation: none;
+    }
   }
   /* Reads as the same line of text the empty state shows, only clickable —
      the failure is the message, the retry is not a separate control. */

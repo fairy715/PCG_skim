@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ShibaThinking from "./ShibaThinking.svelte";
   // The compose/edit surface, decoupled from any window. Rendered both inside
   // its own native window (Composer.svelte, `chrome` on) and inline in the
   // reading pane for editing a draft from the Drafts folder (`chrome` off).
@@ -594,7 +595,7 @@
           <!-- Progress indicator: kept OUTSIDE the scrollable thread so a tall
                instruction can't push it below the fold — it must stay visible
                the whole time the draft is streaming. -->
-          <div class="ai-thinking">✦ {slowStart.slow ? t("ai.loading_model") : t("ai.thinking")}</div>
+          <div class="ai-thinking"><ShibaThinking />{slowStart.slow ? t("ai.loading_model") : t("ai.thinking")}</div>
         {/if}
         <form
           class="ai-input"
@@ -682,7 +683,7 @@
 
     <footer class="bar">
       <button class="send" onclick={send} disabled={sending || !draft.to.trim()}>
-        {sending ? t("compose.sending") : t("compose.send")}
+        {#if sending}<ShibaThinking size={14} />{t("compose.sending")}{:else}{t("compose.send")}{/if}
       </button>
       <button class="attach" onclick={() => fileInput?.click()} title={t("compose.attach")} aria-label={t("compose.attach")}>
         <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M12.5 7.5l-5 5a3 3 0 0 1-4.243-4.243l5.657-5.657a2 2 0 0 1 2.829 2.829l-5.657 5.657a1 1 0 0 1-1.415-1.415l4.95-4.95" /></svg>

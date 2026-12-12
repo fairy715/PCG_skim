@@ -13,7 +13,7 @@ Shiba Mail（原名 PCG Mail，1.0.41 起改名）是公司內部使用的郵件
 ### 收信
 
 - **POP3 收信**：新增帳號時可選 IMAP 或 POP3。POP3 會把郵件下載到這台電腦，**伺服器上的郵件不會刪除**；已讀、封存、刪除只記錄在本機。每 3 分鐘檢查一次新信。
-- **Office 365／Outlook.com**：新增帳號時按「用 Microsoft 登入」，在微軟頁面登入即可，收信走 IMAP、寄信走 SMTP（Microsoft 已關閉帳號密碼的 POP3／IMAP 登入，所以 Office 365 只能用這個方式）。應用程式註冊在 Microsoft Entra，識別碼放在 GitHub secret `SKIM_MICROSOFT_CLIENT_ID`，建置時寫入程式。公司若設定第三方程式需管理員核准，請 IT 在「企業應用程式」中對本程式（Entra 中註冊的名稱）授與管理員同意。
+- **Office 365／Outlook.com**：新增帳號時按「用 Microsoft 登入」，在微軟頁面登入即可，收信預設走 IMAP，在「進階」選 POP3 則走 POP3（公司信箱的 IMAP 被關閉時也會自動改走 POP3），寄信走 SMTP（Microsoft 已關閉帳號密碼的 POP3／IMAP 登入，所以 Office 365 只能用這個方式）。應用程式註冊在 Microsoft Entra，識別碼放在 GitHub secret `SKIM_MICROSOFT_CLIENT_ID`，建置時寫入程式。公司若設定第三方程式需管理員核准，請 IT 在登入畫面用管理員帳號登入並勾選「代表組織同意」，一次涵蓋 IMAP、POP 與 SMTP 權限（IMAP.AccessAsUser.All、POP.AccessAsUser.All、SMTP.Send）。
 - **一律加密連線**：POP3 使用 995 埠（TLS），或在其他埠先升級為 STLS；伺服器不支援加密就拒絕連線，密碼不會以明文送出。
 - **winmail.dat 自動拆開**：Outlook 寄出的 `winmail.dat`（TNEF 格式）會自動還原成裡面的原始附件與內文。只拆開確實標明為 winmail.dat 的附件。
 - **公司憑證**：所有連線（郵件伺服器、AI、自動更新）都信任 Windows 憑證存放區，公司自建的 CA 不需另外設定。

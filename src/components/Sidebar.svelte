@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ShibaThinking from "./ShibaThinking.svelte";
   import { api } from "../lib/api";
   import { folderIcon, folderLabel, folderTree, ownFoldersHeading } from "../lib/folders";
   import { t } from "../lib/i18n/index.svelte";
@@ -118,7 +119,7 @@
     {/if}
     {#if mail.syncState === "syncing"}
       <div class="sync microlabel">
-        <span class="spinner"></span>
+        <ShibaThinking size={14} gap={0} />
         <span class="name">
           {t("sync.syncing")}
           {#if mail.syncProgress}
@@ -153,7 +154,7 @@
       </div>
     {:else if updater.status === "downloading"}
       <div class="sync microlabel">
-        <span class="spinner"></span>
+        <ShibaThinking size={14} gap={0} />
         <span class="name">
           {t("update.downloading")}
           {#if updater.progress >= 0}
@@ -174,7 +175,7 @@
       </button>
     {:else if updater.status === "installing"}
       <div class="sync microlabel">
-        <span class="spinner"></span>
+        <ShibaThinking size={14} gap={0} />
         <span class="name">{t("update.installing")}</span>
       </div>
     {:else if updater.status === "error"}
@@ -533,18 +534,5 @@
   }
   .sidebar.collapsed .update-go {
     flex: none;
-  }
-  .spinner {
-    width: 10px;
-    height: 10px;
-    border: 1.5px solid var(--text-faint);
-    border-top-color: var(--text);
-    border-radius: 50%;
-    animation: spin 0.9s linear infinite;
-  }
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
   }
 </style>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ShibaThinking from "./ShibaThinking.svelte";
   // The mailbox-wide AI chat: a conversation whose answers cite real emails,
   // shown inside the command palette or as the whole of its own window. A view
   // only — the session and the request live in the main window's store.
@@ -137,7 +138,7 @@
       <div class="chat-answer">
         <div class="microlabel chat-label">✦ {t("ai.answer")}</div>
         {#if session.answer === ""}
-          <span class="thinking">{slowStart.slow && !isAlive(session) ? t("ai.loading_model") : t("ai.thinking")}</span>
+          <span class="thinking"><ShibaThinking />{slowStart.slow && !isAlive(session) ? t("ai.loading_model") : t("ai.thinking")}</span>
         {:else}
           <div class="chat-text md-body" use:aiLinks>{@html mdLite(session.answer)}</div>
         {/if}

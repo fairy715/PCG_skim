@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ShibaThinking from "./ShibaThinking.svelte";
   // The AI chat over one email, as a dock under the message or as the whole of
   // its own window. A view only: the session (and the request streaming into it)
   // is owned by the main window's store, so this can be mounted, unmounted and
@@ -184,7 +185,7 @@
             </div>
           {/if}
           {#if session.answer === ""}
-            <span class="thinking">{slowStart.slow && !isAlive(session) ? t("ai.loading_model") : t("ai.thinking")}</span>
+            <span class="thinking"><ShibaThinking />{slowStart.slow && !isAlive(session) ? t("ai.loading_model") : t("ai.thinking")}</span>
           {:else}
             <div class="ai-text md-body" use:aiLinks>{@html mdLite(session.answer)}</div>
           {/if}

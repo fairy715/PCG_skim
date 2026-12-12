@@ -11,6 +11,8 @@
 //! that can't is refused rather than handed credentials in the clear.
 
 use crate::error::{Result, SkimError};
+use crate::mail::imap_client::Credentials;
+use base64::Engine;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -261,6 +263,51 @@ impl<S: Stream> Pop3<S> {
         Ok(())
     }
 
+    /// SASL XOAUTH2 (Microsoft 365 / Exchange Online). The command and the
+    /// encoded token go in two steps, as Exchange expects for POP3. A refusal
+    /// may come as a `+` challenge carrying the JSON error first; the client
+    /// answers it with an empty line and then reads the final `-ERR`.
+    pub async fn authenticate_xoauth2(&mut self, user: &str, token: &str) -> Result<()> {
+        if user.contains(['\r', '\n']) || token.contains(['\r', '\n']) {
+            return Err(SkimError::other(
+                "auth",
+                "sign-in failed: invalid characters",
+            ));
+        }
+        self.send("AUTH XOAUTH2").await?;
+        let ready = self.read_reply().await?;
+        if !ready.starts_with('+') || ready.starts_with("+OK") {
+            return Err(oauth_login_error(&ready));
+        }
+        let auth = base64::engine::general_purpose::STANDARD
+            .encode(format!("user={user}\x01auth=Bearer {token}\x01\x01"));
+        self.send(&auth).await?;
+        let reply = self.read_reply().await?;
+        if reply.starts_with("+OK") {
+            return Ok(());
+        }
+        if reply.starts_with('+') {
+            // The error challenge; the server waits for an empty answer.
+            self.send("").await?;
+            let last = self.read_reply().await?;
+            if last.starts_with("+OK") {
+                return Ok(());
+            }
+            return Err(oauth_login_error(&format!("{reply} {last}")));
+        }
+        Err(oauth_login_error(&reply))
+    }
+
+    /// One reply line as text, whatever it starts with (`+OK`, `-ERR` or a
+    /// SASL `+` continuation).
+    async fn read_reply(&mut self) -> Result<String> {
+        let line = self.read_line(COMMAND_TIMEOUT, MAX_STATUS_LINE).await?;
+        if line.len() > MAX_STATUS_LINE {
+            return Err(proto("the server sent an oversized status line"));
+        }
+        Ok(String::from_utf8_lossy(&line).into_owned())
+    }
+
     /// The whole maildrop as `(message number, unique id)`.
     pub async fn uidl(&mut self) -> Result<Vec<Listing>> {
         self.command("UIDL").await.map_err(|e| match e.code() {
@@ -286,6 +333,34 @@ impl<S: Stream> Pop3<S> {
     /// End the session. Skim never issues DELE, so QUIT removes nothing.
     pub async fn quit(&mut self) {
         let _ = self.command("QUIT").await;
+    }
+}
+
+/// Turn a refused XOAUTH2 sign-in into a user-facing error. Exchange Online
+/// accepts the token but answers "not connected" when POP is switched off for
+/// the mailbox — that is IT's switch, so it gets its own `pop3_disabled` code.
+/// The base64 challenge, when there is one, is decoded so the message reads.
+fn oauth_login_error(reply: &str) -> SkimError {
+    let decoded: String = reply
+        .split_whitespace()
+        .map(|w| {
+            base64::engine::general_purpose::STANDARD
+                .decode(w)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_else(|| w.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if decoded.to_ascii_lowercase().contains("not connected") {
+        SkimError::other(
+            "pop3_disabled",
+            "POP is turned off for this mailbox. Ask IT to enable POP for it \
+             in the Exchange admin center.",
+        )
+    } else {
+        let detail = decoded.trim_start_matches("-ERR").trim();
+        SkimError::other("auth", format!("sign-in failed: {detail}"))
     }
 }
 
@@ -368,11 +443,28 @@ pub async fn connect(host: &str, port: u16) -> Result<Session> {
     Ok(Pop3::new(Box::new(tls)))
 }
 
-/// Connect and sign in.
+/// Connect and sign in with a password.
 pub async fn login(host: &str, port: u16, user: &str, password: &str) -> Result<Session> {
     let mut session = connect(host, port).await?;
     session.login(user, password).await?;
     Ok(session)
+}
+
+/// Connect and sign in with whichever credential the account holds.
+pub async fn login_with(
+    host: &str,
+    port: u16,
+    user: &str,
+    credentials: &Credentials,
+) -> Result<Session> {
+    match credentials {
+        Credentials::Password(password) => login(host, port, user, password).await,
+        Credentials::OauthToken(token) => {
+            let mut session = connect(host, port).await?;
+            session.authenticate_xoauth2(user, token).await?;
+            Ok(session)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -403,6 +495,58 @@ mod tests {
             }
         });
         Pop3::new(client)
+    }
+
+    #[tokio::test]
+    async fn signs_in_with_an_oauth_token() {
+        let mut pop = scripted(
+            "+OK ready\r\n",
+            vec![
+                ("AUTH XOAUTH2", "+ \r\n"),
+                (
+                    "dXNlcj1tZQFhdXRoPUJlYXJlciB0b2sBAQ==",
+                    "+OK User successfully authenticated.\r\n",
+                ),
+            ],
+        )
+        .await;
+        pop.read_greeting().await.unwrap();
+        pop.authenticate_xoauth2("me", "tok").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_oauth_refusal_challenge_is_answered_and_reported() {
+        let mut pop = scripted(
+            "+OK ready\r\n",
+            vec![
+                ("AUTH XOAUTH2", "+ \r\n"),
+                ("dXNlcj1tZQFhdXRoPUJlYXJlciB0b2sBAQ==", "+ eyJzdGF0dXMiOiI0MDEiLCJzY2hlbWVzIjoiQmVhcmVyIiwic2NvcGUiOiJodHRwczovL291dGxvb2sub2ZmaWNlLmNvbS9QT1AuQWNjZXNzQXNVc2VyLkFsbCJ9\r\n"),
+                ("", "-ERR Authentication failure: unknown user name or bad password.\r\n"),
+            ],
+        )
+        .await;
+        pop.read_greeting().await.unwrap();
+        let e = pop.authenticate_xoauth2("me", "tok").await.unwrap_err();
+        assert_eq!(e.code(), "auth");
+        assert!(e.to_string().contains("POP.AccessAsUser.All"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn pop_switched_off_for_the_mailbox_has_its_own_code() {
+        let mut pop = scripted(
+            "+OK ready\r\n",
+            vec![
+                ("AUTH XOAUTH2", "+ \r\n"),
+                (
+                    "dXNlcj1tZQFhdXRoPUJlYXJlciB0b2sBAQ==",
+                    "-ERR User is authenticated but not connected.\r\n",
+                ),
+            ],
+        )
+        .await;
+        pop.read_greeting().await.unwrap();
+        let e = pop.authenticate_xoauth2("me", "tok").await.unwrap_err();
+        assert_eq!(e.code(), "pop3_disabled");
     }
 
     #[tokio::test]

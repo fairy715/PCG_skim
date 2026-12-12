@@ -82,6 +82,7 @@
     else if (code === "basic_auth_disabled") error = t("onb.err_basic_auth_disabled");
     else if (code === "microsoft_personal_account") error = t("onb.err_microsoft_personal");
     else if (code === "imap_disabled_work") error = t("onb.err_imap_disabled_work");
+    else if (code === "pop3_disabled_work") error = t("onb.err_pop3_disabled_work");
     else error = errorMessage(e);
   }
 
@@ -160,7 +161,8 @@
     credStore = null;
     retryAttempt = connectMicrosoft;
     try {
-      const account = await api.startMicrosoftOauth(email.trim() || undefined);
+      // POP3 picked under Advanced: read the Microsoft 365 mailbox over POP3.
+      const account = await api.startMicrosoftOauth(email.trim() || undefined, protocol === "pop3");
       onconnected(account);
     } catch (e) {
       // Outlook.com mailbox with IMAP switched off: guide the user to the setting

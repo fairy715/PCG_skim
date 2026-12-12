@@ -586,7 +586,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
 }
 
 /// Shared credential resolution (worker + IDLE connection).
-async fn resolve_credentials(
+pub(crate) async fn resolve_credentials(
     account: &Account,
     oauth_cache: &mut Option<(String, i64)>,
 ) -> Result<imap_client::Credentials> {
@@ -624,8 +624,9 @@ async fn resolve_credentials(
 
 /// Which OAuth issuer backs this account, derived from its provider. `auth_kind`
 /// stays a plain "password"/"oauth" flag, so existing accounts need no migration.
+/// A POP3 account signs in with OAuth only as a Microsoft 365 mailbox.
 fn oauth_provider_for(account: &Account) -> oauth::OauthProvider {
-    if account.provider == "microsoft" {
+    if account.provider == "microsoft" || account.provider == crate::mail::local_store::POP3 {
         oauth::OauthProvider::Microsoft
     } else {
         oauth::OauthProvider::Google

@@ -213,15 +213,24 @@ pub async fn start_google_oauth(app: AppHandle, state: State<'_, AppState>) -> R
     finish_add_account(&app, &state, account, &outcome.refresh_token).await
 }
 
+/// Where a Microsoft 365 mailbox is read from.
+const OUTLOOK_HOST: &str = "outlook.office365.com";
+const OUTLOOK_POP3_PORT: u16 = 995;
+
 /// Full Microsoft OAuth flow (Exchange Online / Office 365): browser consent →
 /// tokens → account. Both work/school and personal Microsoft accounts sign in
 /// through the same button; a company address typed beforehand is limited to
 /// work and school accounts (see `OauthConfig::tenant`).
+///
+/// The mailbox is read over IMAP unless the user picked POP3. A company
+/// mailbox whose IT switched IMAP off but left POP on (a common policy) falls
+/// back to POP3 by itself: the user asked for their mail, not for a protocol.
 #[tauri::command]
 pub async fn start_microsoft_oauth(
     app: AppHandle,
     state: State<'_, AppState>,
     login_hint: Option<String>,
+    pop3: Option<bool>,
 ) -> Result<Account> {
     let mut config = oauth::baked_in_config(oauth::OauthProvider::Microsoft).ok_or_else(|| {
         SkimError::other(
@@ -255,33 +264,50 @@ pub async fn start_microsoft_oauth(
         ));
     }
 
-    // Verify the token actually works for IMAP before saving anything.
+    // Verify the token actually reads the mailbox before saving anything.
     let creds = imap_client::Credentials::OauthToken(outcome.access_token.clone());
-    let session = imap_client::login("outlook.office365.com", 993, &outcome.email, &creds)
-        .await
-        .map_err(|e| {
-            // A company mailbox with IMAP off is the IT department's switch,
-            // not a setting the user can reach.
-            if e.code() == "imap_disabled" && oauth::is_work_address(&outcome.email) {
-                SkimError::other(
-                    "imap_disabled_work",
-                    "Signed in, but IMAP is turned off for this mailbox. Ask IT to \
-                     enable IMAP for it in the Exchange admin center.",
-                )
-            } else {
-                e
+    let work = oauth::is_work_address(&outcome.email);
+    let use_pop3 = if pop3 == Some(true) {
+        check_pop3(&outcome.email, &creds).await?;
+        true
+    } else {
+        match imap_client::login(OUTLOOK_HOST, 993, &outcome.email, &creds).await {
+            Ok(session) => {
+                drop(session);
+                false
             }
-        })?;
-    drop(session);
+            // A company mailbox with IMAP off is the IT department's switch,
+            // not a setting the user can reach. Try POP before saying so.
+            Err(e) if e.code() == "imap_disabled" && work => {
+                match check_pop3(&outcome.email, &creds).await {
+                    Ok(()) => true,
+                    Err(_) => {
+                        return Err(SkimError::other(
+                            "imap_disabled_work",
+                            "Signed in, but IMAP and POP are turned off for this \
+                             mailbox. Ask IT to enable one of them in the Exchange \
+                             admin center.",
+                        ))
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    };
 
+    let (provider, port) = if use_pop3 {
+        (local_store::POP3, OUTLOOK_POP3_PORT)
+    } else {
+        ("microsoft", 993)
+    };
     let account = Account {
         id: uuid::Uuid::new_v4().to_string(),
         email: outcome.email.clone(),
         imap_user: None,
         display_name: outcome.display_name.clone(),
-        provider: "microsoft".into(),
-        imap_host: "outlook.office365.com".into(),
-        imap_port: 993,
+        provider: provider.into(),
+        imap_host: OUTLOOK_HOST.into(),
+        imap_port: port,
         smtp_host: "smtp.office365.com".into(),
         smtp_port: 587,
         smtp_security: "starttls".into(),
@@ -289,6 +315,25 @@ pub async fn start_microsoft_oauth(
         signature: None,
     };
     finish_add_account(&app, &state, account, &outcome.refresh_token).await
+}
+
+/// Sign in to the Microsoft 365 POP3 server with the token and leave.
+async fn check_pop3(email: &str, creds: &imap_client::Credentials) -> Result<()> {
+    let mut session = pop3_client::login_with(OUTLOOK_HOST, OUTLOOK_POP3_PORT, email, creds)
+        .await
+        .map_err(|e| {
+            if e.code() == "pop3_disabled" && oauth::is_work_address(email) {
+                SkimError::other(
+                    "pop3_disabled_work",
+                    "Signed in, but POP is turned off for this mailbox. Ask IT to \
+                     enable POP for it in the Exchange admin center.",
+                )
+            } else {
+                e
+            }
+        })?;
+    session.quit().await;
+    Ok(())
 }
 
 /// The two identity fields the user owns: the name recipients see on the From

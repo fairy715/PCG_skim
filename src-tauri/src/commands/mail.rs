@@ -779,6 +779,102 @@ pub async fn rename_folder(
     queue_folder_op(state.inner(), &account_id, "rename_folder", payload).await
 }
 
+/// Add an empty folder from the sidebar. The row appears at once; on an IMAP
+/// account the server's CREATE is queued like every other change, so it works
+/// offline. A mailbox kept on this computer (POP3, an imported archive) has no
+/// server to tell. Returns the folder's id.
+#[tauri::command]
+pub async fn create_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    name: String,
+) -> Result<i64> {
+    let account = account_id.clone();
+    let provider: String = state
+        .db
+        .call(move |conn| {
+            conn.query_row(
+                "SELECT provider FROM accounts WHERE id = ?1",
+                rusqlite::params![account],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .map_err(|_| SkimError::other("folder", "account not found"))?;
+    let (folder_id, imap_name, _) =
+        move_destination(&state.db, &account_id, None, Some(name)).await?;
+    let _ = app.emit("folders:updated", json!({}));
+    if !crate::mail::local_store::is_local_provider(&provider) {
+        queue_folder_op(
+            state.inner(),
+            &account_id,
+            "create_folder",
+            json!({ "folderId": folder_id, "imapName": imap_name }),
+        )
+        .await?;
+    }
+    Ok(folder_id)
+}
+
+/// What `export_mbox` wrote, for the confirmation line in Settings.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MboxExport {
+    pub path: String,
+    pub folders: usize,
+    pub messages: usize,
+}
+
+/// Write a downloaded (POP3) or archive account's mail out as one mbox file per
+/// folder, into a new directory under the one the user picks. Fork addition —
+/// the way mail leaves Skim for another client. IMAP accounts are left out: their
+/// mail already lives on the server, and Skim only caches part of it. `None`
+/// when the user cancels the picker.
+#[tauri::command]
+pub async fn export_mbox(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<Option<MboxExport>> {
+    use tauri_plugin_dialog::DialogExt;
+    let account = account_id.clone();
+    let provider: String = state
+        .db
+        .call(move |conn| {
+            conn.query_row(
+                "SELECT provider FROM accounts WHERE id = ?1",
+                rusqlite::params![account],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .map_err(|_| SkimError::other("export", "account not found"))?;
+    if !crate::mail::local_store::is_local_provider(&provider) {
+        return Err(SkimError::other(
+            "export",
+            "only downloaded and archive accounts can be exported",
+        ));
+    }
+    let dialog = app.dialog().file();
+    let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_folder())
+        .await
+        .map_err(|e| SkimError::other("internal", e.to_string()))?;
+    let Some(dest) = picked else {
+        return Ok(None);
+    };
+    let dest = dest
+        .into_path()
+        .map_err(|e| SkimError::other("io", e.to_string()))?;
+    let (root, summary) =
+        crate::mail::export::export_account(&state.db, &account_id, &dest).await?;
+    Ok(Some(MboxExport {
+        path: root.to_string_lossy().into_owned(),
+        folders: summary.folders,
+        messages: summary.messages,
+    }))
+}
+
 /// Delete one of the user's own folders — only while it is empty. IMAP DELETE
 /// takes the mail inside with it on everything but Gmail, and Skim has no undo,
 /// so this stays a way to undo a mistyped folder rather than a way to destroy
@@ -1179,6 +1275,7 @@ pub async fn sync_now(state: State<'_, AppState>, account_id: Option<String>) ->
     }
     Ok(())
 }
+
 /// Open one conversation in a window of its own (a double-click in the list).
 /// The same conversation asked for twice brings the open window forward.
 #[tauri::command]

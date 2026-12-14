@@ -57,6 +57,7 @@
       rows: [
         { label: t("nav.search"), keys: ["Ctrl K", "/"] },
         { label: t("nav.compose"), keys: ["Ctrl N"] },
+        { label: t("sync.send_receive"), keys: ["F9"] },
         // Only meaningful (and only active) with several mailboxes connected.
         ...(mail.accounts.length > 1
           ? [{ label: t("accounts.switch"), keys: ["Ctrl 1…9"] }]

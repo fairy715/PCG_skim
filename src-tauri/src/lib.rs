@@ -423,6 +423,8 @@ pub fn run() {
             commands::compose::send_draft,
             commands::compose::open_compose_window,
             commands::mail::open_message_window,
+            commands::mail::create_folder,
+            commands::mail::export_mbox,
             commands::compose::suggest_addresses,
             commands::compose::add_draft_attachment,
             commands::compose::list_draft_attachments,

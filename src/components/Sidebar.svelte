@@ -1,8 +1,8 @@
 <script lang="ts">
   import ShibaThinking from "./ShibaThinking.svelte";
-  import { api } from "../lib/api";
+  import { api, errorMessage } from "../lib/api";
   import { folderIcon, folderLabel, folderTree, ownFoldersHeading } from "../lib/folders";
-  import { t } from "../lib/i18n/index.svelte";
+  import { getLocale, t } from "../lib/i18n/index.svelte";
   import { ai } from "../lib/stores/ai.svelte";
   import { mail } from "../lib/stores/mail.svelte";
   import { palette } from "../lib/stores/palette.svelte";
@@ -44,6 +44,62 @@
     ),
   );
   const collapsed = $derived(ui.sidebarCollapsed);
+
+  // Send/receive is for mailboxes with a server behind them; an imported
+  // archive has nothing to fetch.
+  const canSync = $derived(
+    mail.unified ? mail.accounts.some((a) => !isArchive(a)) : !!mail.account && !isArchive(mail.account),
+  );
+  const checkedAt = $derived(
+    mail.lastChecked === null
+      ? null
+      : new Date(mail.lastChecked).toLocaleTimeString(getLocale(), { hour: "numeric", minute: "2-digit" }),
+  );
+
+  // A new folder, typed straight into the folder list. Only with one mailbox
+  // in view: in the unified view there is no telling which one it is for.
+  const canCreate = $derived(!mail.unified && mail.account !== null && !collapsed);
+  let creating = $state(false);
+  let newName = $state("");
+  let createError = $state("");
+  let createInput: HTMLInputElement | undefined = $state();
+
+  function startCreate() {
+    creating = true;
+    newName = "";
+    createError = "";
+    queueMicrotask(() => createInput?.focus());
+  }
+
+  async function finishCreate() {
+    const name = newName.trim();
+    const account = mail.account;
+    if (!name || !account) {
+      creating = false;
+      return;
+    }
+    try {
+      const id = await api.createFolder(account.id, name);
+      creating = false;
+      // The row is in the database already; read it before opening it, so
+      // the list is titled with the new name from the first frame.
+      await mail.refreshFolders();
+      await mail.selectFolder(id);
+    } catch (e) {
+      createError = errorMessage(e);
+    }
+  }
+
+  function onCreateKey(e: KeyboardEvent) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void finishCreate();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      creating = false;
+    }
+  }
 </script>
 
 <nav class="sidebar" class:collapsed={ui.sidebarCollapsed}>
@@ -82,9 +138,14 @@
       {/each}
     </div>
 
-    {#if labels.length > 0}
-      <div class="section">
-        <div class="microlabel heading">{ownHeading}</div>
+    {#if labels.length > 0 || canCreate}
+      <div class="section own">
+        <div class="microlabel heading">
+          {ownHeading}
+          {#if canCreate && !creating}
+            <button class="add-folder" onclick={startCreate} title={t("nav.new_folder")} aria-label={t("nav.new_folder")}>+</button>
+          {/if}
+        </div>
         {#each labels as { folder, depth, label } (folder.id)}
           {@const path = folderLabel(folder)}
           <button
@@ -102,6 +163,22 @@
             {/if}
           </button>
         {/each}
+        {#if creating}
+          <input
+            class="new-folder"
+            bind:this={createInput}
+            bind:value={newName}
+            onkeydown={onCreateKey}
+            onblur={() => {
+              if (!newName.trim()) creating = false;
+            }}
+            placeholder={t("nav.new_folder_ph")}
+            spellcheck="false"
+          />
+          {#if createError}
+            <div class="create-error">{createError}</div>
+          {/if}
+        {/if}
       </div>
     {/if}
   </div>
@@ -117,8 +194,8 @@
         <span class="name">{mail.opError}</span>
       </button>
     {/if}
-    {#if mail.syncState === "syncing"}
-      <div class="sync microlabel">
+    {#if mail.syncState === "syncing" || mail.syncRequested}
+      <div class="sync microlabel" role="status">
         <ShibaThinking size={14} gap={0} />
         <span class="name">
           {t("sync.syncing")}
@@ -131,6 +208,18 @@
       <button class="sync error microlabel" onclick={() => mail.syncNow()} title={mail.syncMessage}>
         <span class="warn-icon">⚠</span>
         <span class="name">{t("sync.error")}</span>
+      </button>
+    {:else if canSync}
+      <button
+        class="sync idle microlabel"
+        onclick={() => void mail.sendReceive()}
+        title={t("sync.send_receive_hint")}
+        aria-label={t("sync.send_receive_hint")}
+      >
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M13.5 8a5.5 5.5 0 0 1-9.8 3.4M2.5 8a5.5 5.5 0 0 1 9.8-3.4M12.5 2v2.8H9.7M3.5 14v-2.8h2.8" />
+        </svg>
+        <span class="name">{checkedAt ? t("sync.checked_at", { time: checkedAt }) : t("sync.send_receive")}</span>
       </button>
     {/if}
     {#if updater.status === "available"}
@@ -301,6 +390,38 @@
   }
   .heading {
     padding: 0 12px 6px;
+    display: flex;
+    align-items: center;
+  }
+  /* Shown while the pointer is over the folder list — or the button has focus —
+     so the sidebar stays quiet the rest of the time. */
+  .add-folder {
+    margin-left: auto;
+    width: 18px;
+    height: 18px;
+    line-height: 16px;
+    border-radius: 4px;
+    color: var(--text-dim);
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+  .own:hover .add-folder,
+  .add-folder:focus-visible {
+    opacity: 1;
+  }
+  .add-folder:hover {
+    color: var(--text);
+    background: var(--hover, rgba(127, 127, 127, 0.12));
+  }
+  .new-folder {
+    margin: 2px 12px 4px;
+    width: calc(100% - 24px);
+    font-size: 13px;
+  }
+  .create-error {
+    padding: 0 12px;
+    color: var(--danger);
+    font-size: 11.5px;
   }
 
   .item {
@@ -499,6 +620,17 @@
   }
   .sync.error {
     color: var(--danger);
+  }
+  /* Quiet until wanted: a timestamp that turns into a button under the pointer. */
+  .sync.idle {
+    color: var(--text-faint);
+    border-radius: var(--radius-m);
+    text-align: left;
+  }
+  .sync.idle:hover,
+  .sync.idle:focus-visible {
+    color: var(--text);
+    background: var(--hover);
   }
   .sync.update {
     color: var(--text-dim);

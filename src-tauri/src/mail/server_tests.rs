@@ -25,7 +25,7 @@
 
 use crate::db::models::Account;
 use crate::db::{accounts as db_accounts, Db};
-use crate::mail::{imap_client, local_store, pop3, pop3_client, smtp};
+use crate::mail::{export, imap_client, local_store, mail_files, pop3, pop3_client, smtp};
 
 struct Server {
     host: String,
@@ -237,6 +237,61 @@ async fn real_mail_server() {
     println!("    inbox unread: {unread}");
     assert_eq!(unread as usize, s.seeded);
 
+    step("export the downloaded mail as mbox and import it back into an archive");
+    let out = dir.join("export");
+    std::fs::create_dir_all(&out).unwrap();
+    let (root, summary) = export::export_account(&db, &acc.id, &out).await.unwrap();
+    assert_eq!(summary.messages, s.seeded);
+    assert_eq!(summary.folders, 1, "only the inbox holds mail");
+    let inbox_file = root.join("Inbox.mbox");
+    assert!(inbox_file.is_file(), "{} is missing", inbox_file.display());
+    println!(
+        "    wrote {} messages to {}",
+        summary.messages,
+        inbox_file.display()
+    );
+    let archive = Account {
+        id: "archive".into(),
+        email: "archive@pcg.test".into(),
+        provider: local_store::ARCHIVE.into(),
+        ..account(&s, 587, "starttls")
+    };
+    db.with(|conn| db_accounts::insert(conn, &archive)).unwrap();
+    let progress = mail_files::run_with(
+        &db,
+        &dir,
+        &archive.id,
+        &root,
+        &std::sync::atomic::AtomicBool::new(false),
+        100,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(progress.imported as usize, s.seeded, "{progress:?}");
+    assert_eq!(progress.failed, 0, "{progress:?}");
+    let same: i64 = query(
+        &db,
+        "SELECT count(*) FROM messages a JOIN messages b
+           ON a.subject IS b.subject AND a.date = b.date AND a.from_addr IS b.from_addr
+         WHERE a.account_id = 'pop' AND b.account_id = 'archive'",
+    );
+    assert_eq!(same as usize, s.seeded, "subject, date and sender survive");
+    let files = |account: &str| -> i64 {
+        query(
+            &db,
+            &format!(
+                "SELECT count(*) FROM attachments a JOIN messages m ON m.id = a.message_id
+                 WHERE m.account_id = '{account}'"
+            ),
+        )
+    };
+    assert_eq!(files("pop"), files("archive"), "attachments survive");
+    println!(
+        "    imported {} back, {} attachments each side",
+        progress.imported,
+        files("archive")
+    );
+
     step("SMTP submission over STARTTLS (587) and implicit TLS (465), delivered back over POP3");
     let sent = if s.skip_smtp {
         println!("    skipped (SKIM_TEST_SKIP_SMTP)");
@@ -271,6 +326,24 @@ async fn real_mail_server() {
         let _ = session.logout().await;
         println!("    {port}: logged in, INBOX holds {}", inbox.exists);
     }
+
+    step("a folder created from the sidebar reaches the server under its UTF-7 name");
+    let name = crate::mail::sync::encode_imap_utf7("客戶/2026");
+    let mut session = imap_client::login(
+        &s.host,
+        993,
+        &s.user,
+        &imap_client::Credentials::Password(s.pass.clone()),
+    )
+    .await
+    .unwrap();
+    session.create(&name).await.unwrap();
+    let created = session.select(&name).await.unwrap();
+    assert_eq!(created.exists, 0);
+    session.select("INBOX").await.unwrap();
+    session.delete(&name).await.unwrap();
+    let _ = session.logout().await;
+    println!("    created, opened and removed {name}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

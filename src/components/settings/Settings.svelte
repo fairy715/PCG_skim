@@ -14,7 +14,8 @@
   import { ui } from "../../lib/stores/ui.svelte";
   import type { Account, Lightness, Temperature } from "../../lib/types";
   import ConnectForm from "../onboarding/ConnectForm.svelte";
-  import { isArchive } from "../../lib/accounts";
+  import { isArchive, isLocalMailbox } from "../../lib/accounts";
+  import ShibaThinking from "../ShibaThinking.svelte";
 
   let { onclose }: { onclose: () => void } = $props();
 
@@ -606,6 +607,37 @@
     }
   }
 
+  // ---- Mail export: mbox (fork addition) ---------------------------------
+  // Downloaded (POP3) and archive mailboxes live only here, so they are the
+  // ones that need a way out; IMAP mail is already on the server.
+  let exportsState = $state<Record<string, { busy: boolean; line: string; error: boolean }>>({});
+
+  async function exportMbox(account: Account) {
+    exportsState[account.id] = { busy: true, line: t("settings.export_running"), error: false };
+    try {
+      const done = await api.exportMbox(account.id);
+      if (!done) {
+        delete exportsState[account.id];
+        return;
+      }
+      exportsState[account.id] = {
+        busy: false,
+        line: t("settings.export_done", {
+          count: done.messages.toLocaleString(),
+          folders: done.folders.toLocaleString(),
+          path: done.path,
+        }),
+        error: false,
+      };
+    } catch (e) {
+      exportsState[account.id] = {
+        busy: false,
+        line: t("settings.export_failed", { message: errorMessage(e) }),
+        error: true,
+      };
+    }
+  }
+
   // ---- Claude mail connector (fork addition) -----------------------------
   let mcp = $state<McpStatus | null>(null);
   let mcpBusy = $state(false);
@@ -769,6 +801,12 @@
                      becomes the identifying detail; the host moves into the
                      panel below, where it is still one click away. -->
                 <div class="dim">{account.displayName ? account.email : account.imapHost}</div>
+                {#if exportsState[account.id]}
+                  {@const ex = exportsState[account.id]}
+                  <div class="dim export-line" class:error-line={ex.error}>
+                    {#if ex.busy}<ShibaThinking size={13} />{/if}{ex.line}
+                  </div>
+                {/if}
                 {#if imports[account.id]}
                   <div class="dim">
                     {importLine(imports[account.id])}
@@ -786,6 +824,16 @@
                 </button>
                 <button class="ghost" onclick={() => (confirmingRemoveId = null)}>{t("settings.cancel")}</button>
               {:else}
+                {#if isLocalMailbox(account)}
+                  <button
+                    class="ghost"
+                    onclick={() => void exportMbox(account)}
+                    disabled={exportsState[account.id]?.busy || imports[account.id]?.phase === "running"}
+                    title={t("settings.export_mbox_hint")}
+                  >
+                    {t("settings.export_mbox")}
+                  </button>
+                {/if}
                 <button class="ghost" onclick={() => (confirmingRemoveId = account.id)}>
                   {archive ? t("settings.remove_archive") : t("settings.remove_account")}
                 </button>
@@ -1464,6 +1512,10 @@
   .error-line {
     color: var(--danger);
     font-size: 12px;
+  }
+  /* The export result names a whole path; let it wrap rather than widen the row. */
+  .export-line {
+    overflow-wrap: anywhere;
   }
   /* These fields borrow .writer-field's shape, but not its violet focus ring:
      the accent belongs to AI alone, and a name is ordinary UI. */

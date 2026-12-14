@@ -413,10 +413,19 @@
     color: var(--text);
     background: var(--hover, rgba(127, 127, 127, 0.12));
   }
+  /* Looks like a field, so it is plain that it is waiting for a name. Not the
+     violet focus ring: that colour is kept for AI. */
   .new-folder {
-    margin: 2px 12px 4px;
-    width: calc(100% - 24px);
+    margin: 2px 8px 4px;
+    width: calc(100% - 16px);
+    padding: 6px 10px;
     font-size: 13px;
+    background: var(--surface);
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-s);
+  }
+  .new-folder:focus {
+    border-color: var(--text-faint);
   }
   .create-error {
     padding: 0 12px;

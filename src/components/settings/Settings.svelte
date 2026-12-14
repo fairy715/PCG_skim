@@ -510,6 +510,62 @@
     }
   }
 
+  // Server settings of one password account, open only while being edited.
+  let serverEdit = $state<{
+    id: string;
+    imapUser: string;
+    imapHost: string;
+    imapPort: number;
+    smtpHost: string;
+    smtpPort: number;
+    password: string;
+    busy: boolean;
+    error: string;
+  } | null>(null);
+
+  function editServers(a: Account) {
+    serverEdit = {
+      id: a.id,
+      imapUser: a.imapUser ?? "",
+      imapHost: a.imapHost,
+      imapPort: a.imapPort,
+      smtpHost: a.smtpHost,
+      smtpPort: a.smtpPort,
+      password: "",
+      busy: false,
+      error: "",
+    };
+  }
+
+  /** Sign in with the edited settings; only a working set is saved. */
+  async function saveServers(ev: SubmitEvent) {
+    ev.preventDefault();
+    const s = serverEdit;
+    if (!s || s.busy) return;
+    s.busy = true;
+    s.error = "";
+    try {
+      const updated = await api.updateAccountServer(
+        s.id,
+        {
+          imapUser: s.imapUser.trim() || null,
+          imapHost: s.imapHost.trim(),
+          imapPort: Number(s.imapPort),
+          smtpHost: s.smtpHost.trim(),
+          smtpPort: Number(s.smtpPort),
+          // Port 465 speaks TLS from the first byte; the others upgrade.
+          smtpSecurity: Number(s.smtpPort) === 465 ? "tls" : "starttls",
+        },
+        s.password || null,
+      );
+      mail.accountUpdated(updated);
+      serverEdit = null;
+    } catch (e) {
+      s.error = errorMessage(e);
+      s.busy = false;
+    }
+  }
+
   async function accountConnected(account: Account) {
     addingAccount = false;
     await mail.accountAdded(account);
@@ -772,7 +828,61 @@
                   ></textarea>
                   <span class="dim hint">{t("settings.signature_hint")}</span>
                 </label>
-                <div class="dim host">{account.imapHost}</div>
+                {#if account.authKind === "password" && serverEdit?.id === account.id}
+                  <form class="servers" onsubmit={saveServers}>
+                    <label class="wide">
+                      <span class="microlabel">{t("onb.username")}</span>
+                      <input bind:value={serverEdit.imapUser} placeholder={account.email} spellcheck="false" autocomplete="off" />
+                    </label>
+                    <label>
+                      <span class="microlabel">
+                        {t(account.provider === "pop3" ? "onb.pop3_host" : "onb.imap_host")}
+                      </span>
+                      <input bind:value={serverEdit.imapHost} spellcheck="false" required />
+                    </label>
+                    <label class="narrow">
+                      <span class="microlabel">{t("onb.port")}</span>
+                      <input type="number" bind:value={serverEdit.imapPort} required />
+                    </label>
+                    <label>
+                      <span class="microlabel">{t("onb.smtp_host")}</span>
+                      <input bind:value={serverEdit.smtpHost} spellcheck="false" required />
+                    </label>
+                    <label class="narrow">
+                      <span class="microlabel">{t("onb.port")}</span>
+                      <input type="number" bind:value={serverEdit.smtpPort} required />
+                    </label>
+                    <label class="wide">
+                      <span class="microlabel">{t("onb.password")}</span>
+                      <input
+                        type="password"
+                        bind:value={serverEdit.password}
+                        placeholder={t("settings.server_password_keep")}
+                        autocomplete="off"
+                      />
+                    </label>
+                    {#if serverEdit.error}
+                      <div class="wide error-line">{serverEdit.error}</div>
+                    {/if}
+                    <div class="wide server-actions">
+                      <button type="submit" disabled={serverEdit.busy}>
+                        {serverEdit.busy ? t("onb.connecting") : t("settings.server_save")}
+                      </button>
+                      <button type="button" class="ghost" onclick={() => (serverEdit = null)}>
+                        {t("settings.cancel")}
+                      </button>
+                    </div>
+                  </form>
+                {:else}
+                  <div class="dim host">
+                    {account.imapHost}
+                    {#if account.authKind === "password"}
+                      <button class="linkish" onclick={() => editServers(account)}>
+                        {t("settings.server_edit")}
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
               </div>
             {/if}
           {/each}
@@ -1310,6 +1420,50 @@
   .identity .host {
     font-family: var(--font-mono);
     font-size: 11px;
+  }
+  .identity .host .linkish {
+    font-family: var(--font-sans, inherit);
+    margin-left: 8px;
+  }
+  .linkish {
+    background: none;
+    border: none;
+    padding: 0;
+    color: var(--text-dim);
+    text-decoration: underline;
+    cursor: pointer;
+    font-size: 11px;
+  }
+  .linkish:hover {
+    color: var(--text);
+  }
+  .servers {
+    display: grid;
+    grid-template-columns: 1fr 88px;
+    gap: 10px;
+  }
+  .servers label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .servers .wide {
+    grid-column: 1 / -1;
+  }
+  .servers input {
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  .servers input:focus {
+    border-color: var(--text-faint);
+  }
+  .server-actions {
+    display: flex;
+    gap: 8px;
+  }
+  .error-line {
+    color: var(--danger);
+    font-size: 12px;
   }
   /* These fields borrow .writer-field's shape, but not its violet focus ring:
      the accent belongs to AI alone, and a name is ordinary UI. */

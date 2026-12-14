@@ -9,12 +9,15 @@
     checked = false,
     onselect,
     ontoggle,
+    onopen,
   }: {
     thread: ThreadRow;
     selected?: boolean;
     checked?: boolean;
     onselect?: (id: number) => void;
     ontoggle?: (extend: boolean) => void;
+    /** Double-click: the conversation in a window of its own. */
+    onopen?: () => void;
   } = $props();
 
   // Which mailbox this row came from — shown only in the unified view, where
@@ -50,7 +53,7 @@
       <path d="M1.5 5.2l2.4 2.4L8.5 2.6" />
     </svg>
   </button>
-  <button class="row" onclick={() => onselect?.(thread.id)}>
+  <button class="row" onclick={() => onselect?.(thread.id)} ondblclick={() => onopen?.()}>
     <div class="line1">
       <span class="from">
         {#if !thread.isRead}<span class="unread-dot"></span>{/if}

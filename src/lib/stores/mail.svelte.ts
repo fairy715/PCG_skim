@@ -717,6 +717,40 @@ export const mail = {
   },
 
   /** Optimistically patch a thread row in the visible list. */
+  /** Boot a message window: one conversation, no list, no listeners. Every
+   *  connected address counts as "mine", whichever list it was opened from. The
+   *  one row stands in for the list so star/read state has somewhere to live,
+   *  and archiving it clears the selection — the window's cue to close. */
+  async openStandalone(folderId: number, threadId: number, messageId: number | null, grouped: boolean) {
+    state.accounts = await api.listAccounts();
+    state.activeAccountId = state.accounts.length > 1 ? UNIFIED : (state.accounts[0]?.id ?? null);
+    state.groupThreads = grouped;
+    state.selectedFolderId = folderId;
+    const detail = await api.getThread(threadId);
+    const last = detail.messages[detail.messages.length - 1];
+    if (last) {
+      state.threads = [
+        {
+          id: threadId,
+          messageId: grouped ? null : messageId,
+          accountId: state.activeAccountId ?? "",
+          fromName: last.from.name ?? last.from.addr,
+          fromAddr: last.from.addr,
+          subject: detail.subject,
+          snippet: "",
+          date: last.date,
+          isRead: detail.messages.every((m) => m.isRead),
+          isStarred: detail.messages.some((m) => m.isStarred),
+          hasAttachments: false,
+          messageCount: detail.messages.length,
+        },
+      ];
+    }
+    state.selectedThreadId = threadId;
+    state.selectedMessageId = grouped ? null : messageId;
+    state.booted = true;
+  },
+
   patchThreadRow(threadId: number, patch: Partial<ThreadRow>) {
     state.threads = state.threads.map((t) => (t.id === threadId ? { ...t, ...patch } : t));
   },

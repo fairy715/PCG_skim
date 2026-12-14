@@ -13,6 +13,11 @@
   import HtmlViewer from "./HtmlViewer.svelte";
   import InviteCard from "./InviteCard.svelte";
 
+  // `standalone`: the pane is a message window of its own (double-click in the
+  // list). It then answers the keyboard itself — there is no App around it —
+  // and the AI chat stays docked: no full view to grow into, no second window.
+  let { standalone = false }: { standalone?: boolean } = $props();
+
   let detail = $state<ThreadDetail | null>(null);
   // "loading" = already in the local cache, back in milliseconds; "fetching" =
   // still has to be pulled off the server, which can take seconds.
@@ -469,7 +474,71 @@
     const draft = await api.getReplyTemplate(target.id, mode);
     await api.openComposeWindow(draft.id);
   }
+
+  /** The main window's message keys, for a message window. Same keys, same
+   *  meaning; the list-only ones (J/K/X) have nothing to act on here. */
+  function onStandaloneKey(e: KeyboardEvent) {
+    if (!standalone || !detail) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const el = e.target;
+    if (
+      el instanceof HTMLInputElement ||
+      el instanceof HTMLTextAreaElement ||
+      (el instanceof HTMLElement && el.isContentEditable)
+    )
+      return;
+    switch (e.code) {
+      case "KeyR":
+        void reply("reply");
+        return;
+      case "KeyA":
+        if (canReplyAll) void reply("reply_all");
+        return;
+      case "KeyF":
+        void reply("forward");
+        return;
+      case "KeyE":
+        archive();
+        return;
+      case "KeyS":
+        toggleStar();
+        return;
+      case "KeyU":
+        toggleRead();
+        return;
+      case "KeyV":
+        openMove();
+        return;
+      case "KeyQ":
+        if (ai.keyPresent) {
+          e.preventDefault();
+          openAsk();
+        }
+        return;
+      case "KeyT":
+        if (ai.keyPresent && replyTarget) {
+          e.preventDefault();
+          toggleTranslation(replyTarget.id);
+        }
+        return;
+    }
+    switch (e.key) {
+      case "#":
+      case "Delete":
+        remove();
+        return;
+      case "!":
+        reportSpam();
+        return;
+      case "Escape":
+        if (askSession?.open) aiSessions.close(askSession);
+        else void import("@tauri-apps/api/window").then((w) => w.getCurrentWindow().close());
+        return;
+    }
+  }
 </script>
+
+<svelte:window onkeydown={onStandaloneKey} />
 
 <section class="pane">
   {#if !detail}
@@ -608,8 +677,8 @@
         session={askSession}
         onsend={(q) => aiSessions.send(askSession, q)}
         onclose={() => aiSessions.close(askSession)}
-        onpopout={() => void aiSessions.detach(askSession)}
-        ontoggleexpand={() => aiSessions.toggleExpand(askSession)}
+        onpopout={standalone ? undefined : () => void aiSessions.detach(askSession)}
+        ontoggleexpand={standalone ? undefined : () => aiSessions.toggleExpand(askSession)}
       />
     {/if}
 

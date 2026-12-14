@@ -9,6 +9,7 @@ import type {
   RenderedBody,
   SearchHit,
   ServerPreset,
+  ServerSettingsInput,
   ThreadDetail,
   ThreadRow,
 } from "./types";
@@ -122,6 +123,10 @@ export const api = {
     signature: string | null,
   ) =>
     invoke<Account>("update_account_identity", { accountId, displayName, signature }),
+  /** Corrected servers or a new password, checked by signing in before
+   *  anything is saved. A blank password keeps the stored one. */
+  updateAccountServer: (accountId: string, input: ServerSettingsInput, password: string | null) =>
+    invoke<Account>("update_account_server", { accountId, input, password }),
   removeAccount: (accountId: string) => invoke<void>("remove_account", { accountId }),
   inboxUnreadCounts: () => invoke<Record<string, number>>("inbox_unread_counts"),
 
@@ -223,6 +228,10 @@ export const api = {
   removeDraftAttachment: (attachmentId: number) =>
     invoke<void>("remove_draft_attachment", { attachmentId }),
   openComposeWindow: (draftId: number) => invoke<void>("open_compose_window", { draftId }),
+  /** One conversation in a window of its own. `messageId` only for a row of
+   *  the flat (ungrouped) list, which opens that one message. */
+  openMessageWindow: (folderId: number, threadId: number, messageId: number | null) =>
+    invoke<void>("open_message_window", { folderId, threadId, messageId }),
   /** Open a cited email in the main window (from a popped-out AI chat, which
    *  has no mail UI of its own). Raises the main window too. */
   openThreadInMain: (folderId: number, threadId: number | null, messageId: number) =>

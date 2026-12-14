@@ -1179,3 +1179,35 @@ pub async fn sync_now(state: State<'_, AppState>, account_id: Option<String>) ->
     }
     Ok(())
 }
+/// Open one conversation in a window of its own (a double-click in the list).
+/// The same conversation asked for twice brings the open window forward.
+#[tauri::command]
+pub async fn open_message_window(
+    app: AppHandle,
+    folder_id: i64,
+    thread_id: i64,
+    message_id: Option<i64>,
+) -> Result<()> {
+    let label = match message_id {
+        Some(m) => format!("message-{thread_id}-{m}"),
+        None => format!("message-{thread_id}"),
+    };
+    if let Some(existing) = tauri::Manager::get_webview_window(&app, &label) {
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let route = match message_id {
+        Some(m) => format!("index.html#/message/{folder_id}/{thread_id}/{m}"),
+        None => format!("index.html#/message/{folder_id}/{thread_id}"),
+    };
+    tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::App(route.into()))
+        .title(crate::brand::NAME)
+        .inner_size(820.0, 760.0)
+        .min_inner_size(520.0, 420.0)
+        .decorations(false)
+        .center()
+        .build()
+        .map_err(|e| SkimError::other("window", e.to_string()))?;
+    Ok(())
+}

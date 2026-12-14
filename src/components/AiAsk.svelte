@@ -136,12 +136,17 @@
       {#if view === "window"}
         <ChatViewToggle mode="in" keys="Esc" onclick={() => onreturn?.()} />
       {:else}
-        <ChatViewToggle
-          mode={view === "full" ? "collapse" : "expand"}
-          keys="Ctrl E"
-          onclick={() => ontoggleexpand?.()}
-        />
-        <ChatViewToggle mode="out" keys="Ctrl Shift E" onclick={() => onpopout?.()} />
+        <!-- A message window has no full view and is a window already. -->
+        {#if ontoggleexpand}
+          <ChatViewToggle
+            mode={view === "full" ? "collapse" : "expand"}
+            keys="Ctrl E"
+            onclick={() => ontoggleexpand?.()}
+          />
+        {/if}
+        {#if onpopout}
+          <ChatViewToggle mode="out" keys="Ctrl Shift E" onclick={() => onpopout?.()} />
+        {/if}
         <button
           class="dock-btn"
           onclick={() => onclose?.()}

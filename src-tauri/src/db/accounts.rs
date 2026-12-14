@@ -105,6 +105,25 @@ pub fn adopt_display_name(conn: &Connection, id: &str, name: &str) -> rusqlite::
 ///
 /// Blank input is stored as NULL, so every caller downstream only has to ask
 /// whether the value is there, never whether it is there but empty.
+/// The server half of an account: where it reads and sends mail, and as whom.
+pub fn update_servers(conn: &Connection, a: &Account) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE accounts SET imap_user = ?2, imap_host = ?3, imap_port = ?4,
+                             smtp_host = ?5, smtp_port = ?6, smtp_security = ?7
+         WHERE id = ?1",
+        params![
+            a.id,
+            a.imap_user,
+            a.imap_host,
+            a.imap_port,
+            a.smtp_host,
+            a.smtp_port,
+            a.smtp_security,
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn update_identity(
     conn: &Connection,
     id: &str,
@@ -152,6 +171,39 @@ mod tests {
             [],
         )?;
         Ok(())
+    }
+
+    #[test]
+    fn editing_servers_leaves_identity_and_sign_in_kind_alone() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            seed(conn)?;
+            super::update_identity(conn, "acc1", Some("Jane"), Some("Jane, Acme"))?;
+            let mut a = super::get(conn, "acc1")?.expect("account");
+            a.imap_host = "mail.example.com".into();
+            a.imap_port = 143;
+            a.imap_user = Some("jane".into());
+            a.smtp_host = "out.example.com".into();
+            a.smtp_port = 465;
+            a.smtp_security = "tls".into();
+            // Fields the edit must not reach, even when the struct carries them.
+            a.provider = "pop3".into();
+            a.display_name = Some("Someone".into());
+            super::update_servers(conn, &a)?;
+
+            let b = super::get(conn, "acc1")?.expect("account");
+            assert_eq!(b.imap_host, "mail.example.com");
+            assert_eq!(b.imap_port, 143);
+            assert_eq!(b.imap_user.as_deref(), Some("jane"));
+            assert_eq!(b.smtp_host, "out.example.com");
+            assert_eq!(b.smtp_port, 465);
+            assert_eq!(b.smtp_security, "tls");
+            assert_eq!(b.provider, "custom");
+            assert_eq!(b.display_name.as_deref(), Some("Jane"));
+            assert_eq!(b.signature.as_deref(), Some("Jane, Acme"));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

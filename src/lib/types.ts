@@ -17,6 +17,16 @@ export interface Account {
   signature: string | null;
 }
 
+/** The server half of a password account, as Settings edits it. */
+export interface ServerSettingsInput {
+  imapUser: string | null;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecurity: string;
+}
+
 export interface ServerPreset {
   provider: string;
   imapHost: string;

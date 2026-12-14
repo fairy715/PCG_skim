@@ -336,6 +336,124 @@ async fn check_pop3(email: &str, creds: &imap_client::Credentials) -> Result<()>
     Ok(())
 }
 
+/// Server settings of a password account that the user can correct after the
+/// fact: a mistyped host, a port the provider moved, a new password. The
+/// receiving protocol stays as it is — IMAP and POP3 keep mail in different
+/// places, so switching is a new account, not an edit.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSettingsInput {
+    #[serde(default)]
+    pub imap_user: Option<String>,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_security: String,
+}
+
+/// Apply edited server settings: sign in with them first, and only when that
+/// works save them and restart the account's sync with them. A failed check
+/// leaves the account exactly as it was. A blank `password` keeps the stored
+/// one.
+#[tauri::command]
+pub async fn update_account_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    input: ServerSettingsInput,
+    password: Option<String>,
+) -> Result<Account> {
+    let id = account_id.clone();
+    let current = state
+        .db
+        .call(move |conn| db_accounts::get(conn, &id))
+        .await?
+        .ok_or_else(|| SkimError::other("account", "account not found"))?;
+    if current.auth_kind != "password" {
+        return Err(SkimError::other(
+            "account_not_editable",
+            "this account signs in with its provider; its servers are fixed",
+        ));
+    }
+    let new_password = password.filter(|p| !p.is_empty());
+    let secret = match &new_password {
+        Some(p) => p.clone(),
+        None => secrets::get(&secrets::mail_key(&account_id))?
+            .ok_or_else(|| SkimError::other("auth", "no stored credentials for this account"))?,
+    };
+
+    let mut updated = current.clone();
+    updated.imap_user = input
+        .imap_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != current.email)
+        .map(str::to_string);
+    updated.imap_host = input.imap_host.trim().to_string();
+    updated.imap_port = input.imap_port;
+    updated.smtp_host = input.smtp_host.trim().to_string();
+    updated.smtp_port = input.smtp_port;
+    updated.smtp_security = input.smtp_security;
+    if updated.imap_host.is_empty() || updated.smtp_host.is_empty() {
+        return Err(SkimError::other("account", "server address is empty"));
+    }
+
+    // Same check as adding the account: the receiving side must sign in.
+    if updated.provider == local_store::POP3 {
+        let mut session = pop3_client::login(
+            &updated.imap_host,
+            updated.imap_port,
+            updated.login_user(),
+            &secret,
+        )
+        .await?;
+        session.quit().await;
+    } else {
+        let creds = imap_client::Credentials::Password(secret.clone());
+        let session = imap_client::login(
+            &updated.imap_host,
+            updated.imap_port,
+            updated.login_user(),
+            &creds,
+        )
+        .await?;
+        drop(session);
+    }
+
+    // Verified: swap the running engine for one on the new settings.
+    if let Some(handle) = state.engines.lock().await.remove(&account_id) {
+        handle.stop();
+    }
+    if let Some(p) = &new_password {
+        secrets::set(&secrets::mail_key(&account_id), p)?;
+    }
+    let row = updated.clone();
+    let saved = state
+        .db
+        .call(move |conn| db_accounts::update_servers(conn, &row))
+        .await;
+    // A failed write leaves the old row, so the engine comes back on it.
+    let running = if saved.is_ok() {
+        updated.clone()
+    } else {
+        current
+    };
+    let handle = crate::mail::spawn_engine(
+        app.clone(),
+        state.db.clone(),
+        running,
+        state.data_dir.clone(),
+    );
+    state
+        .engines
+        .lock()
+        .await
+        .insert(account_id.clone(), handle);
+    saved?;
+    Ok(updated)
+}
+
 /// The two identity fields the user owns: the name recipients see on the From
 /// header, and the sign-off appended to mail written from this mailbox.
 ///

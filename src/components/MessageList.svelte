@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { api } from "../lib/api";
   import { folderLabel } from "../lib/folders";
   import { t } from "../lib/i18n/index.svelte";
   import { ai } from "../lib/stores/ai.svelte";
@@ -160,6 +161,12 @@
             mail.selectedMessageId = thread.messageId ?? null;
           }}
           ontoggle={(extend) => mail.toggleRow(rowKey(thread), extend)}
+          onopen={() => {
+            const folder = mail.selectedFolderId;
+            if (folder !== null) {
+              void api.openMessageWindow(folder, thread.id, mail.groupThreads ? null : (thread.messageId ?? null));
+            }
+          }}
         />
       {/each}
       <div class="spacer" style="height: {(mail.threads.length - end) * rowH}px"></div>

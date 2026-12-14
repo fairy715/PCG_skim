@@ -315,6 +315,12 @@
       palette.show();
       return;
     }
+    // F9 is Outlook's "send/receive all", the key mail users already know.
+    if (e.code === "F9" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+      e.preventDefault();
+      void mail.sendReceive();
+      return;
+    }
     if ((e.ctrlKey || e.metaKey) && e.code === "KeyN") {
       e.preventDefault();
       void composeNew();

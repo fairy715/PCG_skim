@@ -2156,6 +2156,8 @@ impl Engine {
                                     && parsed["createDest"].as_bool().unwrap_or(false)
                                 {
                                     parsed["destFolderId"].as_i64()
+                                } else if kind == "create_folder" {
+                                    parsed["folderId"].as_i64()
                                 } else {
                                     None
                                 };
@@ -2285,6 +2287,9 @@ impl Engine {
         if kind == "delete_folder" {
             return self.execute_delete_folder(payload).await;
         }
+        if kind == "create_folder" {
+            return self.execute_create_folder(payload).await;
+        }
         let imap_name = payload["imapName"].as_str().unwrap_or_default().to_string();
         let folder_id = payload["folderId"].as_i64();
         let uids: Vec<u32> = payload["uids"]
@@ -2412,6 +2417,22 @@ impl Engine {
         }
         let session = self.session().await?;
         session.rename(&from, &to).await.map_err(imap_err)?;
+        Ok(folder_id)
+    }
+
+    /// Create a mailbox the user added from the sidebar. Already there — a
+    /// retry after a lost reply, or another client — counts as done.
+    async fn execute_create_folder(&mut self, payload: &serde_json::Value) -> Result<Vec<i64>> {
+        let name = payload["imapName"].as_str().unwrap_or_default().to_string();
+        let folder_id: Vec<i64> = payload["folderId"].as_i64().into_iter().collect();
+        if name.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.mailbox_exists(&name).await {
+            return Ok(folder_id);
+        }
+        let session = self.session().await?;
+        session.create(&name).await.map_err(imap_err)?;
         Ok(folder_id)
     }
 

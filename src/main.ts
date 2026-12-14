@@ -8,6 +8,7 @@ import { mount } from "svelte";
 import AiChatRoot from "./AiChatRoot.svelte";
 import App from "./App.svelte";
 import ComposeRoot from "./ComposeRoot.svelte";
+import MessageRoot from "./MessageRoot.svelte";
 import { reportError } from "./lib/api";
 
 // A windowed release build has no stderr and no devtools, so a script error or
@@ -31,12 +32,22 @@ document.addEventListener("contextmenu", (e) => {
 
 const composeMatch = window.location.hash.match(/^#\/compose\/(\d+)$/);
 const chatMatch = window.location.hash.match(/^#\/chat\/(\d+)$/);
+const messageMatch = window.location.hash.match(/^#\/message\/(-?\d+)\/(\d+)(?:\/(\d+))?$/);
 
 const target = document.getElementById("app")!;
 const app = composeMatch
   ? mount(ComposeRoot, { target, props: { draftId: Number(composeMatch[1]) } })
   : chatMatch
     ? mount(AiChatRoot, { target, props: { sessionId: Number(chatMatch[1]) } })
-    : mount(App, { target });
+    : messageMatch
+      ? mount(MessageRoot, {
+          target,
+          props: {
+            folderId: Number(messageMatch[1]),
+            threadId: Number(messageMatch[2]),
+            messageId: messageMatch[3] ? Number(messageMatch[3]) : null,
+          },
+        })
+      : mount(App, { target });
 
 export default app;

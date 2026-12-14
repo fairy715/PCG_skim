@@ -24,6 +24,12 @@ const state = $state({
   syncState: "idle" as SyncState,
   syncMessage: null as string | null,
   syncProgress: null as { done: number; total: number } | null,
+  // When the mailbox in view last finished a pass (ms), for the "checked at"
+  // line under the folders. Null until one finishes in this session.
+  lastChecked: null as number | null,
+  // The user asked for a send/receive and no engine has answered yet: the
+  // indicator shows the mascot at once instead of waiting for the engine.
+  syncRequested: false,
   threadsLoading: false,
   // How many rows have been FETCHED for the current folder — the paging offset.
   // Deliberately not `threads.length`: an optimistic archive/delete shrinks the
@@ -66,6 +72,28 @@ let opErrorTimer: ReturnType<typeof setTimeout> | null = null;
 // Last reported engine state per account — the unified view's indicator
 // aggregates these instead of following one mailbox.
 const syncByAccount = new Map<string, { state: SyncState; message: string | null }>();
+// When each engine last finished a pass, so switching mailboxes shows its own time.
+const checkedByAccount = new Map<string, number>();
+let syncRequestTimer: ReturnType<typeof setTimeout> | null = null;
+
+function endSyncRequest() {
+  state.syncRequested = false;
+  if (syncRequestTimer) clearTimeout(syncRequestTimer);
+  syncRequestTimer = null;
+}
+
+/** The "checked at" time for what is in view: the newest of every mailbox in
+ *  the unified view, else the active one's. */
+function applyLastChecked() {
+  if (isUnified()) {
+    const times = [...checkedByAccount.values()];
+    state.lastChecked = times.length > 0 ? Math.max(...times) : null;
+  } else {
+    state.lastChecked = state.activeAccountId
+      ? (checkedByAccount.get(state.activeAccountId) ?? null)
+      : null;
+  }
+}
 
 function isUnified(): boolean {
   return state.activeAccountId === UNIFIED && state.accounts.length > 1;
@@ -133,12 +161,17 @@ async function attachListeners() {
           state: e.payload.state,
           message: e.payload.message ?? null,
         });
+        if (e.payload.state === "idle") checkedByAccount.set(e.payload.accountId, Date.now());
       }
       if (isUnified()) {
+        endSyncRequest();
         applyAggregateSyncState();
+        applyLastChecked();
         return;
       }
       if (e.payload.accountId && e.payload.accountId !== state.activeAccountId) return;
+      endSyncRequest();
+      applyLastChecked();
       state.syncState = e.payload.state;
       state.syncMessage = e.payload.message ?? null;
       if (e.payload.state !== "syncing") state.syncProgress = null;
@@ -255,7 +288,9 @@ async function switchAccount(id: string) {
   state.syncState = "idle";
   state.syncMessage = null;
   state.syncProgress = null;
+  endSyncRequest();
   if (id === UNIFIED) applyAggregateSyncState();
+  applyLastChecked();
   void api.setSetting("active_account", id);
   await refreshFolders();
 }
@@ -544,6 +579,12 @@ export const mail = {
   get syncProgress() {
     return state.syncProgress;
   },
+  get lastChecked() {
+    return state.lastChecked;
+  },
+  get syncRequested() {
+    return state.syncRequested;
+  },
   get opError() {
     return state.opError;
   },
@@ -673,6 +714,7 @@ export const mail = {
   },
 
   selectFolder,
+  refreshFolders,
   loadMoreThreads,
   refreshThreads,
   setGroupThreads,
@@ -680,6 +722,21 @@ export const mail = {
   openLocation,
   // In the unified view the active account is null, so this syncs every engine.
   syncNow: () => api.syncNow(activeAccount()?.id),
+
+  /** The send/receive button and F9: send what is waiting and check for new
+   *  mail now. The mascot shows at once; the engine's own status takes over as
+   *  soon as it answers, and a silent engine cannot leave it spinning. */
+  async sendReceive() {
+    if (state.syncState === "syncing") return;
+    state.syncRequested = true;
+    if (syncRequestTimer) clearTimeout(syncRequestTimer);
+    syncRequestTimer = setTimeout(endSyncRequest, 15_000);
+    try {
+      await api.syncNow(activeAccount()?.id);
+    } catch {
+      endSyncRequest();
+    }
+  },
 
   /** Optimistically drop a thread from the visible list (archive/delete).
    *  Every row of the thread goes: the callers all act on the whole thread. */
@@ -717,6 +774,40 @@ export const mail = {
   },
 
   /** Optimistically patch a thread row in the visible list. */
+  /** Boot a message window: one conversation, no list, no listeners. Every
+   *  connected address counts as "mine", whichever list it was opened from. The
+   *  one row stands in for the list so star/read state has somewhere to live,
+   *  and archiving it clears the selection — the window's cue to close. */
+  async openStandalone(folderId: number, threadId: number, messageId: number | null, grouped: boolean) {
+    state.accounts = await api.listAccounts();
+    state.activeAccountId = state.accounts.length > 1 ? UNIFIED : (state.accounts[0]?.id ?? null);
+    state.groupThreads = grouped;
+    state.selectedFolderId = folderId;
+    const detail = await api.getThread(threadId);
+    const last = detail.messages[detail.messages.length - 1];
+    if (last) {
+      state.threads = [
+        {
+          id: threadId,
+          messageId: grouped ? null : messageId,
+          accountId: state.activeAccountId ?? "",
+          fromName: last.from.name ?? last.from.addr,
+          fromAddr: last.from.addr,
+          subject: detail.subject,
+          snippet: "",
+          date: last.date,
+          isRead: detail.messages.every((m) => m.isRead),
+          isStarred: detail.messages.some((m) => m.isStarred),
+          hasAttachments: false,
+          messageCount: detail.messages.length,
+        },
+      ];
+    }
+    state.selectedThreadId = threadId;
+    state.selectedMessageId = grouped ? null : messageId;
+    state.booted = true;
+  },
+
   patchThreadRow(threadId: number, patch: Partial<ThreadRow>) {
     state.threads = state.threads.map((t) => (t.id === threadId ? { ...t, ...patch } : t));
   },

@@ -779,42 +779,117 @@ pub async fn rename_folder(
     queue_folder_op(state.inner(), &account_id, "rename_folder", payload).await
 }
 
-/// Add an empty folder from the sidebar. The row appears at once; on an IMAP
-/// account the server's CREATE is queued like every other change, so it works
-/// offline. A mailbox kept on this computer (POP3, an imported archive) has no
-/// server to tell. Returns the folder's id.
+/// Every level of a new folder's path, outermost first, as the user would type
+/// them ("/" between levels): the parent's own path (split on the account's
+/// separator) plus what was typed. Blank levels — "a//b", a stray "/" — drop out.
+fn folder_levels(parent: Option<&str>, delimiter: &str, typed: &str) -> Vec<String> {
+    let mut segments: Vec<&str> = parent
+        .map(|p| {
+            p.split(delimiter)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    segments.extend(typed.split('/').map(str::trim).filter(|s| !s.is_empty()));
+    (1..=segments.len())
+        .map(|n| segments[..n].join("/"))
+        .collect()
+}
+
+/// Add an empty folder from the sidebar, under `parent_id` when given. Levels of
+/// the path that don't exist yet are added too, so "Clients/2026" nests at once
+/// instead of waiting for a server to report a parent — which a mailbox kept on
+/// this computer (POP3, an imported archive) never would. The rows appear at
+/// once; on an IMAP account each server CREATE is queued like every other
+/// change, so it works offline. Returns the innermost folder's id.
 #[tauri::command]
 pub async fn create_folder(
     app: AppHandle,
     state: State<'_, AppState>,
     account_id: String,
     name: String,
+    parent_id: Option<i64>,
 ) -> Result<i64> {
     let account = account_id.clone();
-    let provider: String = state
+    let created = state
         .db
         .call(move |conn| {
-            conn.query_row(
-                "SELECT provider FROM accounts WHERE id = ?1",
+            use rusqlite::OptionalExtension;
+            let (provider, delimiter): (String, Option<String>) = conn.query_row(
+                "SELECT provider, folder_delimiter FROM accounts WHERE id = ?1",
                 rusqlite::params![account],
-                |r| r.get(0),
-            )
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let delimiter = delimiter
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "/".into());
+            // Matching on the account too keeps a folder from another
+            // mailbox from becoming the parent.
+            let parent: Option<String> = match parent_id {
+                Some(id) => Some(
+                    conn.query_row(
+                        "SELECT display_name FROM folders WHERE id = ?1 AND account_id = ?2",
+                        rusqlite::params![id, account],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                ),
+                None => None,
+            };
+            let mut levels = Vec::new();
+            for path in folder_levels(parent.as_deref(), &delimiter, &name) {
+                let (imap_name, display_name) = wire_folder_name(conn, &account, &path)?;
+                let existing: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM folders WHERE account_id = ?1 AND imap_name = ?2",
+                        rusqlite::params![account, imap_name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let (id, new) = match existing {
+                    Some(id) => (id, false),
+                    None => {
+                        conn.execute(
+                            "INSERT INTO folders
+                               (account_id, imap_name, role, display_name, sort_order)
+                             VALUES (?1, ?2, NULL, ?3, 100)",
+                            rusqlite::params![account, imap_name, display_name],
+                        )?;
+                        (conn.last_insert_rowid(), true)
+                    }
+                };
+                levels.push((id, imap_name, new));
+            }
+            Ok((provider, levels))
         })
-        .await
-        .map_err(|_| SkimError::other("folder", "account not found"))?;
-    let (folder_id, imap_name, _) =
-        move_destination(&state.db, &account_id, None, Some(name)).await?;
+        .await;
+    let (provider, levels) = match created {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "create folder failed");
+            return Err(SkimError::other("folder", "could not create the folder"));
+        }
+    };
+    let Some(&(leaf, _, _)) = levels.last() else {
+        return Err(SkimError::other("mail", "folder name is empty"));
+    };
     let _ = app.emit("folders:updated", json!({}));
     if !crate::mail::local_store::is_local_provider(&provider) {
-        queue_folder_op(
-            state.inner(),
-            &account_id,
-            "create_folder",
-            json!({ "folderId": folder_id, "imapName": imap_name }),
-        )
-        .await?;
+        // Outermost first: the queue runs in order, and some servers refuse
+        // a child whose parent isn't there yet.
+        for (folder_id, imap_name, _) in levels.into_iter().filter(|l| l.2) {
+            queue_folder_op(
+                state.inner(),
+                &account_id,
+                "create_folder",
+                json!({ "folderId": folder_id, "imapName": imap_name }),
+            )
+            .await?;
+        }
     }
-    Ok(folder_id)
+    Ok(leaf)
 }
 
 /// What `export_mbox` wrote, for the confirmation line in Settings.
@@ -1307,4 +1382,31 @@ pub async fn open_message_window(
         .build()
         .map_err(|e| SkimError::other("window", e.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod folder_level_tests {
+    use super::folder_levels;
+
+    #[test]
+    fn a_typed_path_lists_every_level() {
+        assert_eq!(
+            folder_levels(None, "/", "客戶/2026/報價"),
+            ["客戶", "客戶/2026", "客戶/2026/報價"]
+        );
+    }
+
+    #[test]
+    fn a_parent_on_a_dot_server_is_split_on_its_own_separator() {
+        assert_eq!(
+            folder_levels(Some("Clients.Acme"), ".", "2026"),
+            ["Clients", "Clients/Acme", "Clients/Acme/2026"]
+        );
+    }
+
+    #[test]
+    fn blank_levels_and_padding_drop_out() {
+        assert_eq!(folder_levels(None, "/", " a // b /"), ["a", "a/b"]);
+        assert!(folder_levels(None, "/", " / ").is_empty());
+    }
 }

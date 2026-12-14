@@ -60,6 +60,8 @@
   "nav.compose": "写邮件",
   "nav.new_folder": "新建文件夹",
   "nav.new_folder_ph": "输入名称后按 Enter",
+  "nav.new_subfolder": "在“{parent}”里新建文件夹",
+  "nav.new_subfolder_ph": "“{parent}”里的新文件夹名称",
   "nav.search": "搜索",
   "nav.inbox": "收件箱",
   "nav.starred": "星标",

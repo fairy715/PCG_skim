@@ -68,6 +68,8 @@
   "nav.compose": "Tulis",
   "nav.new_folder": "Folder baru",
   "nav.new_folder_ph": "Nama folder, lalu Enter",
+  "nav.new_subfolder": "Folder baru di dalam {parent}",
+  "nav.new_subfolder_ph": "Nama folder di dalam {parent}, lalu Enter",
   "nav.search": "Cari",
   "nav.inbox": "Kotak Masuk",
   "nav.starred": "Berbintang",

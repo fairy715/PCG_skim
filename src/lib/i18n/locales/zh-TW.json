@@ -68,6 +68,8 @@
   "nav.compose": "撰寫",
   "nav.new_folder": "新增資料夾",
   "nav.new_folder_ph": "輸入名稱後按 Enter",
+  "nav.new_subfolder": "在「{parent}」裡新增資料夾",
+  "nav.new_subfolder_ph": "「{parent}」裡的新資料夾名稱",
   "nav.search": "搜尋",
   "nav.inbox": "收件匣",
   "nav.starred": "已加星號",

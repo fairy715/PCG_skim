@@ -68,6 +68,8 @@
   "nav.compose": "Compose",
   "nav.new_folder": "New folder",
   "nav.new_folder_ph": "Folder name, then Enter",
+  "nav.new_subfolder": "New folder inside {parent}",
+  "nav.new_subfolder_ph": "Folder inside {parent}, then Enter",
   "nav.search": "Search",
   "nav.inbox": "Inbox",
   "nav.starred": "Starred",

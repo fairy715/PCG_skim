@@ -231,8 +231,9 @@ export const api = {
   /** An empty folder in one mailbox; resolves to its id. */
   exportMbox: (accountId: string) =>
     invoke<{ path: string; folders: number; messages: number } | null>("export_mbox", { accountId }),
-  createFolder: (accountId: string, name: string) =>
-    invoke<number>("create_folder", { accountId, name }),
+  /** A folder at the top level, or inside `parentId`. "/" in `name` nests further. */
+  createFolder: (accountId: string, name: string, parentId: number | null = null) =>
+    invoke<number>("create_folder", { accountId, name, parentId }),
   /** One conversation in a window of its own. `messageId` only for a row of
    *  the flat (ungrouped) list, which opens that one message. */
   openMessageWindow: (folderId: number, threadId: number, messageId: number | null) =>

@@ -60,11 +60,14 @@
   // in view: in the unified view there is no telling which one it is for.
   const canCreate = $derived(!mail.unified && mail.account !== null && !collapsed);
   let creating = $state(false);
+  // The folder the new one goes inside; null for the top level.
+  let creatingUnder = $state<{ id: number; label: string; depth: number } | null>(null);
   let newName = $state("");
   let createError = $state("");
   let createInput: HTMLInputElement | undefined = $state();
 
-  function startCreate() {
+  function startCreate(under: { id: number; label: string; depth: number } | null = null) {
+    creatingUnder = under;
     creating = true;
     newName = "";
     createError = "";
@@ -79,7 +82,7 @@
       return;
     }
     try {
-      const id = await api.createFolder(account.id, name);
+      const id = await api.createFolder(account.id, name, creatingUnder?.id ?? null);
       creating = false;
       // The row is in the database already; read it before opening it, so
       // the list is titled with the new name from the first frame.
@@ -101,6 +104,24 @@
     }
   }
 </script>
+
+{#snippet newFolderInput(depth: number)}
+  <input
+    class="new-folder"
+    style="--depth: {depth}"
+    bind:this={createInput}
+    bind:value={newName}
+    onkeydown={onCreateKey}
+    onblur={() => {
+      if (!newName.trim()) creating = false;
+    }}
+    placeholder={creatingUnder ? t("nav.new_subfolder_ph", { parent: creatingUnder.label }) : t("nav.new_folder_ph")}
+    spellcheck="false"
+  />
+  {#if createError}
+    <div class="create-error">{createError}</div>
+  {/if}
+{/snippet}
 
 <nav class="sidebar" class:collapsed={ui.sidebarCollapsed}>
   <div class="scroll">
@@ -143,41 +164,42 @@
         <div class="microlabel heading">
           {ownHeading}
           {#if canCreate && !creating}
-            <button class="add-folder" onclick={startCreate} title={t("nav.new_folder")} aria-label={t("nav.new_folder")}>+</button>
+            <button class="add-folder" onclick={() => startCreate()} title={t("nav.new_folder")} aria-label={t("nav.new_folder")}>+</button>
           {/if}
         </div>
         {#each labels as { folder, depth, label } (folder.id)}
           {@const path = folderLabel(folder)}
-          <button
-            class="item"
-            class:selected={mail.selectedFolderId === folder.id}
-            onclick={() => mail.selectFolder(folder.id)}
-            style="--depth: {Math.min(depth, 3)}"
-            title={collapsed || path !== label ? path : undefined}
-          >
-            <span class="dot"></span>
-            <span class="initial" aria-hidden="true">{(Array.from(label)[0] ?? "").toUpperCase()}</span>
-            <span class="name">{label}</span>
-            {#if folder.unreadCount > 0}
-              <span class="count">{folder.unreadCount}</span>
+          <div class="folder-row">
+            <button
+              class="item"
+              class:selected={mail.selectedFolderId === folder.id}
+              onclick={() => mail.selectFolder(folder.id)}
+              style="--depth: {Math.min(depth, 3)}"
+              title={collapsed || path !== label ? path : undefined}
+            >
+              <span class="dot"></span>
+              <span class="initial" aria-hidden="true">{(Array.from(label)[0] ?? "").toUpperCase()}</span>
+              <span class="name">{label}</span>
+              {#if folder.unreadCount > 0}
+                <span class="count">{folder.unreadCount}</span>
+              {/if}
+            </button>
+            {#if canCreate}
+              <!-- Outlook's "New Folder" on a folder: the new one goes inside it. -->
+              <button
+                class="add-sub"
+                onclick={() => startCreate({ id: folder.id, label: path, depth })}
+                title={t("nav.new_subfolder", { parent: path })}
+                aria-label={t("nav.new_subfolder", { parent: path })}
+              >+</button>
             {/if}
-          </button>
-        {/each}
-        {#if creating}
-          <input
-            class="new-folder"
-            bind:this={createInput}
-            bind:value={newName}
-            onkeydown={onCreateKey}
-            onblur={() => {
-              if (!newName.trim()) creating = false;
-            }}
-            placeholder={t("nav.new_folder_ph")}
-            spellcheck="false"
-          />
-          {#if createError}
-            <div class="create-error">{createError}</div>
+          </div>
+          {#if creating && creatingUnder?.id === folder.id}
+            {@render newFolderInput(Math.min(depth + 1, 3))}
           {/if}
+        {/each}
+        {#if creating && creatingUnder === null}
+          {@render newFolderInput(0)}
         {/if}
       </div>
     {/if}
@@ -405,7 +427,8 @@
     opacity: 0;
     transition: opacity 0.12s ease;
   }
-  .own:hover .add-folder,
+  /* Over a folder row, that row's own "+" is the one on offer. */
+  .own:hover:not(:has(.folder-row:hover)) .add-folder,
   .add-folder:focus-visible {
     opacity: 1;
   }
@@ -416,8 +439,8 @@
   /* Looks like a field, so it is plain that it is waiting for a name. Not the
      violet focus ring: that colour is kept for AI. */
   .new-folder {
-    margin: 2px 8px 4px;
-    width: calc(100% - 16px);
+    margin: 2px 8px 4px calc(8px + var(--depth, 0) * 12px);
+    width: calc(100% - 16px - var(--depth, 0) * 12px);
     padding: 6px 10px;
     font-size: 13px;
     background: var(--surface);
@@ -426,6 +449,35 @@
   }
   .new-folder:focus {
     border-color: var(--text-faint);
+  }
+  /* Each folder offers a "+" for a folder inside it, only under the pointer;
+     it takes the unread count's place while shown. */
+  .folder-row {
+    position: relative;
+  }
+  .add-sub {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 18px;
+    height: 18px;
+    line-height: 16px;
+    border-radius: 4px;
+    color: var(--text-dim);
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+  .folder-row:hover .add-sub,
+  .add-sub:focus-visible {
+    opacity: 1;
+  }
+  .folder-row:hover .count {
+    visibility: hidden;
+  }
+  .add-sub:hover {
+    color: var(--text);
+    background: var(--active);
   }
   .create-error {
     padding: 0 12px;

@@ -1,5 +1,5 @@
 > [!NOTE]
-> **這是 Shiba Mail（柴柴信，原名 PCG Mail）**：以 Skim 為基礎、供公司內部使用的版本。新增了 POP3 收信、winmail.dat 自動拆開、Outlook PST 匯入、通訊錄、繁體中文與印尼文，並信任 Windows 憑證存放區。
+> **這是 Shiba Mail（柴柴信，原名 PCG Mail）**：以 Skim 為基礎、供公司內部使用的版本。新增了 POP3 收信、winmail.dat 自動拆開、Outlook PST 匯入、mbox 匯出、通訊錄、繁體中文與印尼文，並信任 Windows 憑證存放區。
 >
 > - 功能說明與截圖：[pcg/README.md](pcg/README.md)
 > - 各版本變更：[pcg/CHANGELOG.md](pcg/CHANGELOG.md)

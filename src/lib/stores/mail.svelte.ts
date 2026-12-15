@@ -723,6 +723,26 @@ export const mail = {
   // In the unified view the active account is null, so this syncs every engine.
   syncNow: () => api.syncNow(activeAccount()?.id),
 
+  /** Mark everything unread in the folder in view as read — the header's
+   *  unread count and Shift+C. The list and the count clear at once; the
+   *  backend queues the same flag change as marking one message. */
+  async markFolderRead() {
+    const folder = state.folders.find((f) => f.id === state.selectedFolderId);
+    if (!folder || folder.unreadCount === 0) return;
+    const unified = isUnified();
+    if (unified && !folder.role) return;
+    const threads = state.threads;
+    state.threads = threads.map((t) => (t.isRead ? t : { ...t, isRead: true }));
+    folder.unreadCount = 0;
+    try {
+      await api.markFolderRead(unified ? null : folder.id, unified ? folder.role : null);
+    } catch (e) {
+      state.threads = threads;
+      void refreshFolders();
+      showOpError(String((e as { message?: string })?.message ?? e));
+    }
+  },
+
   /** The send/receive button and F9: send what is waiting and check for new
    *  mail now. The mascot shows at once; the engine's own status takes over as
    *  soon as it answers, and a silent engine cannot leave it spinning. */

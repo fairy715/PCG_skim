@@ -10,6 +10,9 @@
   import { updater } from "../lib/stores/update.svelte";
   import Settings from "./settings/Settings.svelte";
   import { isArchive } from "../lib/accounts";
+  import { moveRowsTo } from "../lib/bulk";
+  import { drag } from "../lib/stores/drag.svelte";
+  import type { Folder } from "../lib/types";
   import Contacts from "./Contacts.svelte";
 
   // The settings button shows the user's own initial. An imported archive is
@@ -45,6 +48,46 @@
   );
   const collapsed = $derived(ui.sidebarCollapsed);
 
+  // Messages dragged from the list file into the folder they are dropped on.
+  // Only folders mail can be moved into light up: not the one it is in, not
+  // the views (Starred, Drafts, All mail), not another mailbox's.
+  const NO_DROP = new Set(["starred", "drafts", "all"]);
+  let dropId = $state<number | null>(null);
+
+  function canDrop(folder: Folder): boolean {
+    const rows = drag.rows;
+    return (
+      !!rows &&
+      !mail.unified &&
+      folder.id !== mail.selectedFolderId &&
+      !NO_DROP.has(folder.role ?? "") &&
+      rows.every((r) => r.accountId === folder.accountId)
+    );
+  }
+
+  function onDragOver(e: DragEvent, folder: Folder) {
+    if (!canDrop(folder)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    dropId = folder.id;
+  }
+
+  function onDragLeave(e: DragEvent, folder: Folder) {
+    // Moving over the row's own label or count is not leaving it.
+    const to = e.relatedTarget;
+    if (to instanceof Node && (e.currentTarget as Node).contains(to)) return;
+    if (dropId === folder.id) dropId = null;
+  }
+
+  function onDrop(e: DragEvent, folder: Folder) {
+    e.preventDefault();
+    const rows = drag.rows;
+    const ok = canDrop(folder);
+    dropId = null;
+    drag.end();
+    if (rows && ok) void moveRowsTo(rows, folder.id);
+  }
+
   // Send/receive is for mailboxes with a server behind them; an imported
   // archive has nothing to fetch.
   const canSync = $derived(
@@ -60,11 +103,14 @@
   // in view: in the unified view there is no telling which one it is for.
   const canCreate = $derived(!mail.unified && mail.account !== null && !collapsed);
   let creating = $state(false);
+  // The folder the new one goes inside; null for the top level.
+  let creatingUnder = $state<{ id: number; label: string; depth: number } | null>(null);
   let newName = $state("");
   let createError = $state("");
   let createInput: HTMLInputElement | undefined = $state();
 
-  function startCreate() {
+  function startCreate(under: { id: number; label: string; depth: number } | null = null) {
+    creatingUnder = under;
     creating = true;
     newName = "";
     createError = "";
@@ -79,7 +125,7 @@
       return;
     }
     try {
-      const id = await api.createFolder(account.id, name);
+      const id = await api.createFolder(account.id, name, creatingUnder?.id ?? null);
       creating = false;
       // The row is in the database already; read it before opening it, so
       // the list is titled with the new name from the first frame.
@@ -101,6 +147,24 @@
     }
   }
 </script>
+
+{#snippet newFolderInput(depth: number)}
+  <input
+    class="new-folder"
+    style="--depth: {depth}"
+    bind:this={createInput}
+    bind:value={newName}
+    onkeydown={onCreateKey}
+    onblur={() => {
+      if (!newName.trim()) creating = false;
+    }}
+    placeholder={creatingUnder ? t("nav.new_subfolder_ph", { parent: creatingUnder.label }) : t("nav.new_folder_ph")}
+    spellcheck="false"
+  />
+  {#if createError}
+    <div class="create-error">{createError}</div>
+  {/if}
+{/snippet}
 
 <nav class="sidebar" class:collapsed={ui.sidebarCollapsed}>
   <div class="scroll">
@@ -124,7 +188,11 @@
         <button
           class="item"
           class:selected={mail.selectedFolderId === folder.id}
+          class:drop-target={dropId === folder.id}
           onclick={() => mail.selectFolder(folder.id)}
+          ondragover={(e) => onDragOver(e, folder)}
+          ondragleave={(e) => onDragLeave(e, folder)}
+          ondrop={(e) => onDrop(e, folder)}
           title={collapsed ? name : undefined}
         >
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round">
@@ -143,41 +211,46 @@
         <div class="microlabel heading">
           {ownHeading}
           {#if canCreate && !creating}
-            <button class="add-folder" onclick={startCreate} title={t("nav.new_folder")} aria-label={t("nav.new_folder")}>+</button>
+            <button class="add-folder" onclick={() => startCreate()} title={t("nav.new_folder")} aria-label={t("nav.new_folder")}>+</button>
           {/if}
         </div>
         {#each labels as { folder, depth, label } (folder.id)}
           {@const path = folderLabel(folder)}
-          <button
-            class="item"
-            class:selected={mail.selectedFolderId === folder.id}
-            onclick={() => mail.selectFolder(folder.id)}
-            style="--depth: {Math.min(depth, 3)}"
-            title={collapsed || path !== label ? path : undefined}
-          >
-            <span class="dot"></span>
-            <span class="initial" aria-hidden="true">{(Array.from(label)[0] ?? "").toUpperCase()}</span>
-            <span class="name">{label}</span>
-            {#if folder.unreadCount > 0}
-              <span class="count">{folder.unreadCount}</span>
+          <div class="folder-row">
+            <button
+              class="item"
+              class:selected={mail.selectedFolderId === folder.id}
+              class:drop-target={dropId === folder.id}
+              onclick={() => mail.selectFolder(folder.id)}
+              ondragover={(e) => onDragOver(e, folder)}
+              ondragleave={(e) => onDragLeave(e, folder)}
+              ondrop={(e) => onDrop(e, folder)}
+              style="--depth: {Math.min(depth, 3)}"
+              title={collapsed || path !== label ? path : undefined}
+            >
+              <span class="dot"></span>
+              <span class="initial" aria-hidden="true">{(Array.from(label)[0] ?? "").toUpperCase()}</span>
+              <span class="name">{label}</span>
+              {#if folder.unreadCount > 0}
+                <span class="count">{folder.unreadCount}</span>
+              {/if}
+            </button>
+            {#if canCreate}
+              <!-- Outlook's "New Folder" on a folder: the new one goes inside it. -->
+              <button
+                class="add-sub"
+                onclick={() => startCreate({ id: folder.id, label: path, depth })}
+                title={t("nav.new_subfolder", { parent: path })}
+                aria-label={t("nav.new_subfolder", { parent: path })}
+              >+</button>
             {/if}
-          </button>
-        {/each}
-        {#if creating}
-          <input
-            class="new-folder"
-            bind:this={createInput}
-            bind:value={newName}
-            onkeydown={onCreateKey}
-            onblur={() => {
-              if (!newName.trim()) creating = false;
-            }}
-            placeholder={t("nav.new_folder_ph")}
-            spellcheck="false"
-          />
-          {#if createError}
-            <div class="create-error">{createError}</div>
+          </div>
+          {#if creating && creatingUnder?.id === folder.id}
+            {@render newFolderInput(Math.min(depth + 1, 3))}
           {/if}
+        {/each}
+        {#if creating && creatingUnder === null}
+          {@render newFolderInput(0)}
         {/if}
       </div>
     {/if}
@@ -405,7 +478,8 @@
     opacity: 0;
     transition: opacity 0.12s ease;
   }
-  .own:hover .add-folder,
+  /* Over a folder row, that row's own "+" is the one on offer. */
+  .own:hover:not(:has(.folder-row:hover)) .add-folder,
   .add-folder:focus-visible {
     opacity: 1;
   }
@@ -413,10 +487,48 @@
     color: var(--text);
     background: var(--hover, rgba(127, 127, 127, 0.12));
   }
+  /* Looks like a field, so it is plain that it is waiting for a name. Not the
+     violet focus ring: that colour is kept for AI. */
   .new-folder {
-    margin: 2px 12px 4px;
-    width: calc(100% - 24px);
+    margin: 2px 8px 4px calc(8px + var(--depth, 0) * 12px);
+    width: calc(100% - 16px - var(--depth, 0) * 12px);
+    padding: 6px 10px;
     font-size: 13px;
+    background: var(--surface);
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-s);
+  }
+  .new-folder:focus {
+    border-color: var(--text-faint);
+  }
+  /* Each folder offers a "+" for a folder inside it, only under the pointer;
+     it takes the unread count's place while shown. */
+  .folder-row {
+    position: relative;
+  }
+  .add-sub {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 18px;
+    height: 18px;
+    line-height: 16px;
+    border-radius: 4px;
+    color: var(--text-dim);
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+  .folder-row:hover .add-sub,
+  .add-sub:focus-visible {
+    opacity: 1;
+  }
+  .folder-row:hover .count {
+    visibility: hidden;
+  }
+  .add-sub:hover {
+    color: var(--text);
+    background: var(--active);
   }
   .create-error {
     padding: 0 12px;
@@ -438,6 +550,12 @@
     font-size: 13.5px;
     text-align: left;
     width: 100%;
+  }
+  /* Where a dragged message would land. Not the AI violet. */
+  .item.drop-target {
+    background: var(--selected);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1.5px var(--text-faint);
   }
   .item:hover {
     background: var(--hover);

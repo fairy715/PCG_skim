@@ -402,6 +402,10 @@
       case "KeyU":
         void actOnSelected("unread");
         return;
+      // Shift+C: Thunderbird's "mark folder read", for people coming from it.
+      case "KeyC":
+        if (e.shiftKey) void mail.markFolderRead();
+        return;
       case "KeyV":
         void openMoveForSelected();
         return;

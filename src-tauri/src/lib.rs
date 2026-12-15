@@ -2,8 +2,10 @@ pub mod ai;
 pub mod badge;
 pub mod brand;
 pub mod commands;
+pub mod company;
 pub mod contacts;
 pub mod db;
+pub mod directory;
 pub mod error;
 pub mod mail;
 pub mod mcp;
@@ -367,6 +369,8 @@ pub fn run() {
             commands::accounts::start_microsoft_oauth,
             commands::accounts::update_account_identity,
             commands::accounts::update_account_server,
+            commands::accounts::pop3_keep_days,
+            commands::accounts::set_pop3_keep_days,
             commands::accounts::remove_account,
             commands::accounts::inbox_unread_counts,
             commands::contacts::list_contacts,
@@ -425,7 +429,12 @@ pub fn run() {
             commands::mail::open_message_window,
             commands::mail::create_folder,
             commands::mail::export_mbox,
+            commands::mail::mark_folder_read,
             commands::compose::suggest_addresses,
+            commands::directory::search_directory,
+            commands::directory::directory_settings,
+            commands::directory::save_directory,
+            commands::directory::turn_off_directory,
             commands::compose::add_draft_attachment,
             commands::compose::list_draft_attachments,
             commands::compose::remove_draft_attachment,

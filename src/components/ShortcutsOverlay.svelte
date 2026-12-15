@@ -35,6 +35,8 @@
         { label: t("reading.move"), keys: ["V"] },
         { label: t("reading.star"), keys: ["S"] },
         { label: t("reading.toggle_read"), keys: ["U"] },
+        { label: t("list.mark_all_read"), keys: ["Shift C"] },
+        { label: t("reading.print"), keys: ["Ctrl P"] },
         { label: t("reading.reply"), keys: ["R"] },
         { label: t("reading.reply_all"), keys: ["A"] },
         { label: t("reading.forward"), keys: ["F"] },

@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod ai;
 pub mod compose;
 pub mod contacts;
+pub mod directory;
 pub mod invites;
 pub mod mail;
 pub mod mcp;

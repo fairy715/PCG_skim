@@ -3,8 +3,8 @@
   import { listen } from "@tauri-apps/api/event";
   import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { aiApi, aiStream, api, credentialStoreError, errorMessage } from "../../lib/api";
-  import type { AiModel, AiProvider, ImportProgress, McpStatus } from "../../lib/api";
+  import { aiApi, aiStream, api, credentialStoreError, errorCode, errorMessage } from "../../lib/api";
+  import type { AiModel, AiProvider, DirectoryView, ImportProgress, McpStatus } from "../../lib/api";
   import { copyText } from "../../lib/clipboard";
   import { backdropClose } from "../../lib/backdrop";
   import { LOCALES, getLocale, setLocale, t, type Locale } from "../../lib/i18n/index.svelte";
@@ -607,6 +607,119 @@
     }
   }
 
+  // ---- POP3: how long downloaded mail stays on the server (fork addition) --
+  // Undefined until read; null means "keep for good" (also the default), 0
+  // means "don't keep": gone from the server once downloaded.
+  let keepDays = $state<Record<string, number | null>>({});
+  const KEEP_CHOICES: (number | null)[] = [0, 7, 14, 30, 90, null];
+
+  function keepLabel(days: number | null): string {
+    if (days === null) return t("settings.pop3_keep_forever");
+    if (days === 0) return t("settings.pop3_keep_none");
+    return t("settings.pop3_keep_days", { n: days });
+  }
+
+  function loadKeepDays(accountId: string) {
+    if (accountId in keepDays) return;
+    void api
+      .pop3KeepDays(accountId)
+      .then((d) => (keepDays[accountId] = d))
+      .catch(() => {});
+  }
+
+  $effect(() => {
+    for (const a of mail.accounts) if (a.provider === "pop3") loadKeepDays(a.id);
+  });
+
+  async function chooseKeepDays(accountId: string, days: number | null) {
+    const before = keepDays[accountId] ?? null;
+    keepDays[accountId] = days;
+    try {
+      await api.setPop3KeepDays(accountId, days);
+    } catch {
+      keepDays[accountId] = before;
+    }
+  }
+
+  // ---- Company address book (fork addition) -------------------------------
+  // Company addresses come with their directory; any account can be pointed
+  // at one. Saving signs in and looks the account up before keeping it.
+  let directories = $state<Record<string, DirectoryView>>({});
+  let dirDone = $state<Record<string, string>>({});
+  let dirEdit = $state<{
+    id: string;
+    host: string;
+    port: number;
+    bindUser: string;
+    password: string;
+    busy: boolean;
+    error: string;
+  } | null>(null);
+
+  $effect(() => {
+    for (const a of mail.accounts) {
+      if (isArchive(a) || a.id in directories) continue;
+      void api
+        .directorySettings(a.id)
+        .then((v) => (directories[a.id] = v))
+        .catch(() => {});
+    }
+  });
+
+  function editDirectory(a: Account) {
+    const s = directories[a.id]?.settings;
+    const domain = a.email.split("@")[1] ?? "";
+    dirEdit = {
+      id: a.id,
+      host: s?.host ?? `ldap.${domain}`,
+      port: s?.port ?? 389,
+      bindUser: s?.bindUser ?? "",
+      password: "",
+      busy: false,
+      error: "",
+    };
+  }
+
+  function directoryError(e: unknown): string {
+    const code = errorCode(e);
+    if (code === "directory_auth") return t("settings.directory_err_auth");
+    if (code === "network" || code === "tls") return t("settings.directory_err_network");
+    return errorMessage(e);
+  }
+
+  async function saveDirectory(ev: SubmitEvent) {
+    ev.preventDefault();
+    const d = dirEdit;
+    if (!d || d.busy) return;
+    d.busy = true;
+    d.error = "";
+    const settings = { host: d.host.trim(), port: Number(d.port), bindUser: d.bindUser.trim() };
+    try {
+      const found = await api.saveDirectory(d.id, settings, d.password);
+      directories[d.id] = {
+        settings,
+        preset: false,
+        ownPassword: directories[d.id]?.ownPassword || d.password !== "",
+      };
+      dirDone[d.id] = found.encrypted ? t("settings.directory_ok") : t("settings.directory_ok_plain");
+      dirEdit = null;
+    } catch (e) {
+      d.error = directoryError(e);
+      d.busy = false;
+    }
+  }
+
+  async function turnOffDirectory(accountId: string) {
+    try {
+      await api.turnOffDirectory(accountId);
+      directories[accountId] = { settings: null, preset: false, ownPassword: false };
+      delete dirDone[accountId];
+      dirEdit = null;
+    } catch (e) {
+      if (dirEdit) dirEdit.error = errorMessage(e);
+    }
+  }
+
   // ---- Mail export: mbox (fork addition) ---------------------------------
   // Downloaded (POP3) and archive mailboxes live only here, so they are the
   // ones that need a way out; IMAP mail is already on the server.
@@ -928,6 +1041,96 @@
                       <button class="linkish" onclick={() => editServers(account)}>
                         {t("settings.server_edit")}
                       </button>
+                    {/if}
+                  </div>
+                {/if}
+                {#if account.provider === "pop3"}
+                  <div class="writer-field keep">
+                    <span class="microlabel">{t("settings.pop3_keep")}</span>
+                    <div class="chips">
+                      {#each KEEP_CHOICES as days (String(days))}
+                        <button
+                          class="chip"
+                          class:active={(keepDays[account.id] ?? null) === days}
+                          aria-pressed={(keepDays[account.id] ?? null) === days}
+                          onclick={() => void chooseKeepDays(account.id, days)}
+                        >
+                          {keepLabel(days)}
+                        </button>
+                      {/each}
+                    </div>
+                    <span class="dim hint">{t("settings.pop3_keep_hint")}</span>
+                  </div>
+                {/if}
+                {#if directories[account.id]}
+                  {@const dir = directories[account.id]}
+                  <div class="writer-field directory">
+                    <span class="microlabel">{t("settings.directory")}</span>
+                    {#if dirEdit?.id === account.id}
+                      <form class="servers" onsubmit={saveDirectory}>
+                        <label>
+                          <span class="microlabel">{t("settings.directory_host")}</span>
+                          <input bind:value={dirEdit.host} spellcheck="false" required />
+                        </label>
+                        <label class="narrow">
+                          <span class="microlabel">{t("onb.port")}</span>
+                          <input type="number" bind:value={dirEdit.port} required />
+                        </label>
+                        <label class="wide">
+                          <span class="microlabel">{t("settings.directory_user")}</span>
+                          <input
+                            bind:value={dirEdit.bindUser}
+                            placeholder={t("settings.directory_user_ph")}
+                            spellcheck="false"
+                            autocomplete="off"
+                            required
+                          />
+                        </label>
+                        <label class="wide">
+                          <span class="microlabel">{t("onb.password")}</span>
+                          <input
+                            type="password"
+                            bind:value={dirEdit.password}
+                            placeholder={dir.ownPassword
+                              ? t("settings.server_password_keep")
+                              : account.authKind === "password"
+                                ? t("settings.directory_password_mail")
+                                : ""}
+                            required={!dir.ownPassword && account.authKind !== "password"}
+                            autocomplete="off"
+                          />
+                        </label>
+                        {#if dirEdit.error}
+                          <div class="wide error-line">{dirEdit.error}</div>
+                        {/if}
+                        <div class="wide server-actions">
+                          <button type="submit" disabled={dirEdit.busy}>
+                            {dirEdit.busy ? t("onb.connecting") : t("settings.server_save")}
+                          </button>
+                          <button type="button" class="ghost" onclick={() => (dirEdit = null)}>
+                            {t("settings.cancel")}
+                          </button>
+                          {#if dir.settings}
+                            <button type="button" class="ghost push" onclick={() => void turnOffDirectory(account.id)}>
+                              {t("settings.directory_off")}
+                            </button>
+                          {/if}
+                        </div>
+                      </form>
+                    {:else if dir.settings}
+                      <div class="dim host">
+                        {dir.settings.host} · {dir.settings.bindUser}
+                        <button class="linkish" onclick={() => editDirectory(account)}>
+                          {t("settings.directory_edit")}
+                        </button>
+                      </div>
+                      <span class="dim hint">{dirDone[account.id] ?? t("settings.directory_hint")}</span>
+                    {:else}
+                      <div class="dim host">
+                        <button class="linkish" onclick={() => editDirectory(account)}>
+                          {t("settings.directory_add")}
+                        </button>
+                      </div>
                     {/if}
                   </div>
                 {/if}
@@ -1512,6 +1715,12 @@
   .error-line {
     color: var(--danger);
     font-size: 12px;
+  }
+  .server-actions .push {
+    margin-left: auto;
+  }
+  .keep .chips {
+    margin-top: 2px;
   }
   /* The export result names a whole path; let it wrap rather than widen the row. */
   .export-line {

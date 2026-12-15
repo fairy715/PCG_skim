@@ -292,6 +292,17 @@ async fn real_mail_server() {
         files("archive")
     );
 
+    // What the test found in the mailbox; anything after it is the test's own.
+    let seeded_ids: Vec<String> = db
+        .with(|conn| {
+            let mut stmt = conn.prepare("SELECT uidl FROM pop3_seen")?;
+            let ids = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids)
+        })
+        .unwrap();
+
     step("SMTP submission over STARTTLS (587) and implicit TLS (465), delivered back over POP3");
     let sent = if s.skip_smtp {
         println!("    skipped (SKIM_TEST_SKIP_SMTP)");
@@ -325,6 +336,122 @@ async fn real_mail_server() {
         assert_eq!(inbox.exists as usize, s.seeded + sent, "port {port}");
         let _ = session.logout().await;
         println!("    {port}: logged in, INBOX holds {}", inbox.exists);
+    }
+
+    if sent > 0 {
+        step("mail kept past its days leaves the server, and only the server");
+        // Only the messages this test sent are aged; the seeded ones stay for
+        // the next run.
+        let seed = seeded_ids.clone();
+        let account_id = acc.id.clone();
+        db.with(move |conn| {
+            let ids: Vec<String> = {
+                let mut stmt = conn.prepare("SELECT uidl FROM pop3_seen")?;
+                let v = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                v
+            };
+            for id in ids.iter().filter(|id| !seed.contains(id)) {
+                conn.execute(
+                    "UPDATE pop3_seen SET seen_at = seen_at - 30 * 86400 WHERE uidl = ?1",
+                    rusqlite::params![id],
+                )?;
+            }
+            pop3::set_keep_days(conn, &account_id, Some(14))
+        })
+        .unwrap();
+        let p = pass(&db, &dir, &acc, &s.pass, 50).await;
+        assert_eq!(p.removed, sent, "the two sent messages are past 14 days");
+        let mut session = pop3_client::login(&s.host, 995, &s.user, &s.pass)
+            .await
+            .unwrap();
+        let left = session.uidl().await.unwrap();
+        session.quit().await;
+        assert_eq!(
+            left.len(),
+            s.seeded,
+            "the server keeps only the seeded mail"
+        );
+        let local: i64 = query(
+            &db,
+            "SELECT count(*) FROM messages WHERE account_id = 'pop'",
+        );
+        assert_eq!(local as usize, s.seeded + sent, "nothing local is touched");
+        let again = pass(&db, &dir, &acc, &s.pass, 50).await;
+        assert_eq!(again.removed, 0);
+        assert!(
+            again.stored.is_empty(),
+            "removed mail is not downloaded again"
+        );
+        println!(
+            "    removed {} from the server, {} left there, {} still here",
+            p.removed,
+            left.len(),
+            local
+        );
+
+        step("kept for no days: new mail leaves the server in the pass that downloads it");
+        // Not kept means everything downloaded goes, the seeded mail too; it
+        // is marked as downloaded tomorrow so the next run still finds it.
+        let seeded_ids = seeded_ids.clone();
+        let account_id = acc.id.clone();
+        db.with(move |conn| {
+            for id in &seeded_ids {
+                conn.execute(
+                    "UPDATE pop3_seen SET seen_at = strftime('%s','now') + 86400 WHERE uidl = ?1",
+                    rusqlite::params![id],
+                )?;
+            }
+            pop3::set_keep_days(conn, &account_id, Some(0))
+        })
+        .unwrap();
+        let smtp_acc = account(&s, 587, "starttls");
+        let raw = format!(
+            "From: PCG Test <{0}>\r\nTo: {0}\r\nSubject: 不保留測試\r\n\
+             Message-ID: <keep-none.{1}@pcg.test>\r\nMIME-Version: 1.0\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\r\n下載後就從伺服器刪除\r\n",
+            smtp_acc.email,
+            uuid::Uuid::new_v4()
+        );
+        smtp::send(
+            &smtp_acc,
+            &imap_client::Credentials::Password(s.pass.clone()),
+            raw.as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut got = None;
+        for _ in 0..20 {
+            let p = pass(&db, &dir, &acc, &s.pass, 50).await;
+            if !p.stored.is_empty() {
+                got = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let p = got.expect("the message never arrived");
+        assert_eq!(p.stored.len(), 1);
+        assert_eq!(p.removed, 1, "downloaded and removed in one pass");
+        let mut session = pop3_client::login(&s.host, 995, &s.user, &s.pass)
+            .await
+            .unwrap();
+        let left = session.uidl().await.unwrap();
+        session.quit().await;
+        assert_eq!(
+            left.len(),
+            s.seeded,
+            "the server is back to the seeded mail"
+        );
+        let kept: i64 = query(
+            &db,
+            "SELECT count(*) FROM messages WHERE subject = '不保留測試'",
+        );
+        assert_eq!(kept, 1, "and the message is here");
+        println!("    downloaded 1, removed it from the server in the same pass");
+        let account_id = acc.id.clone();
+        db.with(move |conn| pop3::set_keep_days(conn, &account_id, None))
+            .unwrap();
     }
 
     step("a folder created from the sidebar reaches the server under its UTF-7 name");

@@ -229,10 +229,18 @@ export const api = {
     invoke<void>("remove_draft_attachment", { attachmentId }),
   openComposeWindow: (draftId: number) => invoke<void>("open_compose_window", { draftId }),
   /** An empty folder in one mailbox; resolves to its id. */
+  /** Days a POP3 account keeps downloaded mail on the server; null = for good. */
+  pop3KeepDays: (accountId: string) => invoke<number | null>("pop3_keep_days", { accountId }),
+  setPop3KeepDays: (accountId: string, days: number | null) =>
+    invoke<void>("set_pop3_keep_days", { accountId, days }),
+  /** Everything unread in a folder (or, by role, the unified view's folder) read. */
+  markFolderRead: (folderId: number | null, role: string | null) =>
+    invoke<number>("mark_folder_read", { folderId, role }),
   exportMbox: (accountId: string) =>
     invoke<{ path: string; folders: number; messages: number } | null>("export_mbox", { accountId }),
-  createFolder: (accountId: string, name: string) =>
-    invoke<number>("create_folder", { accountId, name }),
+  /** A folder at the top level, or inside `parentId`. "/" in `name` nests further. */
+  createFolder: (accountId: string, name: string, parentId: number | null = null) =>
+    invoke<number>("create_folder", { accountId, name, parentId }),
   /** One conversation in a window of its own. `messageId` only for a row of
    *  the flat (ungrouped) list, which opens that one message. */
   openMessageWindow: (folderId: number, threadId: number, messageId: number | null) =>
@@ -243,6 +251,18 @@ export const api = {
     invoke<void>("open_thread_in_main", { folderId, threadId, messageId }),
   suggestAddresses: (query: string) =>
     invoke<AddressSuggestion[]>("suggest_addresses", { query }),
+  /** Colleagues from the company directory matching what is being typed. */
+  searchDirectory: (query: string) => invoke<AddressSuggestion[]>("search_directory", { query }),
+  directorySettings: (accountId: string) =>
+    invoke<DirectoryView>("directory_settings", { accountId }),
+  /** Sign in to the directory and look the account up; saved only if that works. */
+  saveDirectory: (accountId: string, settings: DirectorySettings, password: string) =>
+    invoke<{ people: AddressSuggestion[]; encrypted: boolean }>("save_directory", {
+      accountId,
+      settings,
+      password,
+    }),
+  turnOffDirectory: (accountId: string) => invoke<void>("turn_off_directory", { accountId }),
 
   // settings
   getSettings: () => invoke<Record<string, string>>("get_settings"),
@@ -267,6 +287,21 @@ export function reportError(where: string, e: unknown): void {
 export interface AddressSuggestion {
   name: string | null;
   addr: string;
+  /** From the company directory: department and job title. */
+  detail?: string | null;
+}
+
+export interface DirectorySettings {
+  host: string;
+  port: number;
+  bindUser: string;
+}
+
+export interface DirectoryView {
+  settings: DirectorySettings | null;
+  /** Known from the company's own setup, not saved by the user. */
+  preset: boolean;
+  ownPassword: boolean;
 }
 
 export function errorMessage(e: unknown): string {

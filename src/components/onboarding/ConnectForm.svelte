@@ -38,6 +38,7 @@
   // Fork addition: POP3 as a second way to receive. The host/port fields below
   // then carry the POP3 server, and the account is created as provider "pop3".
   let protocol = $state<"imap" | "pop3">("imap");
+  let pop3FromPreset = false;
   let imapUser = $state("");
   let imapHost = $state("");
   let imapPort = $state(993);
@@ -99,6 +100,15 @@
     if (seq !== lookupSeq) return; // a newer address is already being looked up
     detecting = false;
     preset = found;
+    // A company mailbox IT runs over POP3 (fork addition); back to IMAP if
+    // the address changes to one that isn't.
+    if (found?.provider === "pop3") {
+      protocol = "pop3";
+      pop3FromPreset = true;
+    } else if (pop3FromPreset) {
+      protocol = "imap";
+      pop3FromPreset = false;
+    }
     if (found) {
       imapHost = found.imapHost;
       imapPort = found.imapPort;

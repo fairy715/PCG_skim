@@ -63,3 +63,16 @@ export async function bulkMove(): Promise<void> {
   if (ids.length === 0) return;
   ui.openMove({ rowKeys: rows.map(rowKey), messageIds: ids });
 }
+
+/** Drop rows on a folder of the same mailbox: the same optimistic move as the
+ *  folder picker, without the picker. A cross-account set never moves (IMAP
+ *  has no such MOVE), and neither does a drop on the folder it came from. */
+export async function moveRowsTo(rows: ThreadRow[], folderId: number): Promise<void> {
+  if (rows.length === 0 || folderId === mail.selectedFolderId) return;
+  if (rows.some((r) => r.accountId !== rows[0].accountId)) return;
+  const ids = await messageIdsFor(rows);
+  if (ids.length === 0) return;
+  mail.removeRowsFromList(rows.map(rowKey));
+  if (rows.some((r) => mail.isSelected(rowKey(r)))) mail.clearSelection();
+  void api.moveMessages(ids, folderId);
+}

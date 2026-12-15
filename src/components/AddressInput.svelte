@@ -2,7 +2,8 @@
   // Address field with autocomplete over every address in the mailbox.
   // Addresses are comma-separated; only the segment being typed (after the
   // last comma) drives the suggestions, so picking one and typing again
-  // keeps adding recipients.
+  // keeps adding recipients. Fork addition: colleagues from the company
+  // directory join the list a moment later, below what the mailbox knows.
   import { api, type AddressSuggestion } from "../lib/api";
 
   let {
@@ -11,11 +12,20 @@
   }: { value: string; onchange?: () => void } = $props();
 
   let inputEl: HTMLInputElement | undefined = $state();
-  let items = $state<AddressSuggestion[]>([]);
+  let local = $state<AddressSuggestion[]>([]);
+  let directory = $state<AddressSuggestion[]>([]);
+  const items = $derived([
+    ...local,
+    ...directory.filter((d) => !local.some((l) => l.addr.toLowerCase() === d.addr.toLowerCase())),
+  ]);
   let open = $state(false);
   let active = $state(0);
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let dirTimer: ReturnType<typeof setTimeout> | null = null;
   let seq = 0;
+  // The directory is a network round trip: asked once typing pauses, and
+  // only for two characters or more.
+  const DIRECTORY_DELAY = 300;
 
   function split(): { head: string; tail: string } {
     const i = value.lastIndexOf(",");
@@ -28,19 +38,31 @@
     onchange?.();
     const q = split().tail.trim();
     if (timer) clearTimeout(timer);
+    if (dirTimer) clearTimeout(dirTimer);
+    const request = ++seq;
     if (q.length === 0) {
       open = false;
       return;
     }
-    const request = ++seq;
+    const notYetAdded = (list: AddressSuggestion[]) => {
+      const already = split().head.toLowerCase();
+      return list.filter((s) => !already.includes(s.addr.toLowerCase()));
+    };
     timer = setTimeout(async () => {
       const res = await api.suggestAddresses(q).catch(() => []);
       if (request !== seq) return; // a newer keystroke superseded this one
-      const already = split().head.toLowerCase();
-      items = res.filter((s) => !already.includes(s.addr.toLowerCase()));
+      local = notYetAdded(res);
+      directory = [];
       active = 0;
       open = items.length > 0;
     }, 120);
+    if (Array.from(q).length < 2) return;
+    dirTimer = setTimeout(async () => {
+      const res = await api.searchDirectory(q).catch(() => []);
+      if (request !== seq) return;
+      directory = notYetAdded(res);
+      open = items.length > 0;
+    }, DIRECTORY_DELAY);
   }
 
   function pick(s: AddressSuggestion) {
@@ -98,6 +120,7 @@
         >
           <span class="name">{s.name || s.addr}</span>
           {#if s.name}<span class="addr">{s.addr}</span>{/if}
+          {#if s.detail}<span class="addr detail">{s.detail}</span>{/if}
         </button>
       {/each}
     </div>
@@ -157,5 +180,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
     flex-shrink: 1;
+  }
+  .detail {
+    margin-left: auto;
+    flex-shrink: 2;
   }
 </style>

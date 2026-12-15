@@ -117,7 +117,16 @@
           <button class="recap-chip" onclick={openRecap}>✦ {t("ai.recap")}</button>
         {/if}
         {#if unread > 0}
-          <span class="microlabel">{t("list.unread", { n: unread })}</span>
+          <!-- The count is also the way to clear it: it is only there when
+               there is something to mark. -->
+          <button
+            class="unread-btn microlabel"
+            onclick={() => void mail.markFolderRead()}
+            title={t("list.mark_all_read_hint")}
+          >
+            <span class="count-text">{t("list.unread", { n: unread })}</span>
+            <span class="clear-text">{t("list.mark_all_read")}</span>
+          </button>
         {/if}
         {#if mail.threads.length > 0}
           <span class="nav-hint" title="{t('shortcuts.next')} · {t('shortcuts.prev')}">
@@ -175,6 +184,29 @@
 </section>
 
 <style>
+  /* Reads as the plain count; under the pointer it says what a click does. */
+  .unread-btn {
+    color: inherit;
+    padding: 2px 6px;
+    margin: -2px -6px;
+    border-radius: var(--radius-s);
+  }
+  .unread-btn .clear-text {
+    display: none;
+  }
+  .unread-btn:hover,
+  .unread-btn:focus-visible {
+    color: var(--text);
+    background: var(--hover);
+  }
+  .unread-btn:hover .count-text,
+  .unread-btn:focus-visible .count-text {
+    display: none;
+  }
+  .unread-btn:hover .clear-text,
+  .unread-btn:focus-visible .clear-text {
+    display: inline;
+  }
   .list {
     width: var(--list-w);
     flex-shrink: 0;

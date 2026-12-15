@@ -607,43 +607,58 @@
     {/if}
   {:else}
     <header class="toolbar">
+      <!-- Answering is what a message is opened for most: first, and named. -->
+      <button class="tool answer" onclick={() => reply("reply")} title="{t('reading.reply')} (R)">
+        <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 4L2.5 8l4 4" /><path d="M2.5 8h6.5a4.5 4.5 0 0 1 4.5 4.5" /></svg>
+        <span class="label">{t("reading.reply")}</span>
+      </button>
+      {#if canReplyAll}
+        <button class="tool answer" onclick={() => reply("reply_all")} title="{t('reading.reply_all')} (A)">
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 4L3.5 8l4 4" /><path d="M4.5 4L.5 8l4 4" /><path d="M3.5 8h6a4.5 4.5 0 0 1 4.5 4.5" /></svg>
+          <span class="label">{t("reading.reply_all")}</span>
+        </button>
+      {/if}
+      <button class="tool answer" onclick={() => reply("forward")} title="{t('reading.forward')} (F)">
+        <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 4l4 4-4 4" /><path d="M13.5 8H7a4.5 4.5 0 0 0-4.5 4.5" /></svg>
+        <span class="label">{t("reading.forward")}</span>
+      </button>
       <div class="spacer"></div>
-      <button class="tool" onclick={archive} title={t("reading.archive")}>
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 3h12v3H2V3zm1 3v7h10V6M6.5 9h3" /></svg>
-        <kbd>E</kbd>
+      <button class="tool" onclick={archive} title="{t('reading.archive')} (E)">
+        <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 3h12v3H2V3zm1 3v7h10V6M6.5 9h3" /></svg>
+        <span class="label">{t("reading.archive")}</span>
       </button>
-      <button class="tool" onclick={remove} title={t("reading.delete")}>
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3 4h10M6.5 4V2.5h3V4M4.5 4l.5 9.5h6l.5-9.5M6.7 6.5v5M9.3 6.5v5" /></svg>
-        <kbd>Del</kbd>
+      <button class="tool" onclick={remove} title="{t('reading.delete')} (Del)">
+        <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3 4h10M6.5 4V2.5h3V4M4.5 4l.5 9.5h6l.5-9.5M6.7 6.5v5M9.3 6.5v5" /></svg>
+        <span class="label">{t("reading.delete")}</span>
       </button>
-      <button class="tool" onclick={reportSpam} title={t("reading.spam")}>
+      <button class="tool" onclick={reportSpam} title="{t('reading.spam')} (!)">
         <!-- Warning octagon: junk / report spam. -->
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M5.4 1.8h5.2l3.6 3.6v5.2l-3.6 3.6H5.4L1.8 10.6V5.4L5.4 1.8z" /><path d="M8 4.6v4M8 11.1v.1" /></svg>
-        <kbd>!</kbd>
+        <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M5.4 1.8h5.2l3.6 3.6v5.2l-3.6 3.6H5.4L1.8 10.6V5.4L5.4 1.8z" /><path d="M8 4.6v4M8 11.1v.1" /></svg>
+        <span class="label">{t("reading.tool_spam")}</span>
       </button>
-      <button class="tool" onclick={openMove} title={t("reading.move")}>
+      <button class="tool" onclick={openMove} title="{t('reading.move')} (V)">
         <!-- Folder with an arrow going in: file this somewhere. -->
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M1.5 3.5h4l1.5 2h7.5v7h-13v-9z" /><path d="M8 7.5v3.5M6.4 9.4L8 11l1.6-1.6" /></svg>
-        <kbd>V</kbd>
+        <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M1.5 3.5h4l1.5 2h7.5v7h-13v-9z" /><path d="M8 7.5v3.5M6.4 9.4L8 11l1.6-1.6" /></svg>
+        <span class="label">{t("reading.tool_move")}</span>
       </button>
-      <button class="tool" class:starred={anyStarred} onclick={toggleStar} title={anyStarred ? t("reading.unstar") : t("reading.star")}>
-        <svg width="15" height="15" viewBox="0 0 16 16" fill={anyStarred ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.2"><path d="M8 1.5l2 4.1 4.5.6-3.3 3.2.8 4.5L8 11.8l-4 2.1.8-4.5L1.5 6.2 6 5.6 8 1.5z" /></svg>
-        <kbd>S</kbd>
+      <button class="tool" class:starred={anyStarred} onclick={toggleStar} title="{anyStarred ? t('reading.unstar') : t('reading.star')} (S)">
+        <svg width="17" height="17" viewBox="0 0 16 16" fill={anyStarred ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.2"><path d="M8 1.5l2 4.1 4.5.6-3.3 3.2.8 4.5L8 11.8l-4 2.1.8-4.5L1.5 6.2 6 5.6 8 1.5z" /></svg>
+        <span class="label">{anyStarred ? t("reading.tool_unstar") : t("reading.tool_star")}</span>
       </button>
-      <button class="tool" onclick={toggleRead} title={isRead ? t("reading.mark_unread") : t("reading.mark_read")}>
+      <button class="tool" onclick={toggleRead} title="{isRead ? t('reading.mark_unread') : t('reading.mark_read')} (U)">
         {#if isRead}
           <!-- Sealed envelope: click to mark unread. -->
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="3.5" width="12" height="9" rx="1" /><path d="M2 5l6 4.5L14 5" /></svg>
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2" y="3.5" width="12" height="9" rx="1" /><path d="M2 5l6 4.5L14 5" /></svg>
         {:else}
           <!-- Open envelope: click to mark read. -->
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 6.5l6-4 6 4v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-6z" /><path d="M2 6.5l6 4.5 6-4.5" /></svg>
+          <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 6.5l6-4 6 4v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-6z" /><path d="M2 6.5l6 4.5 6-4.5" /></svg>
         {/if}
-        <kbd>U</kbd>
+        <span class="label">{isRead ? t("reading.tool_unread") : t("reading.tool_read")}</span>
       </button>
-      <button class="tool" onclick={printFocused} title={t("reading.print")}>
+      <button class="tool" onclick={printFocused} title="{t('reading.print')} (Ctrl P)">
         <!-- Printer. -->
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M4.5 6V2h7v4M4.5 11.5H2.5v-5.5h11v5.5h-2" /><path d="M4.5 9.5h7v5h-7z" /></svg>
-        <kbd>Ctrl P</kbd>
+        <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M4.5 6V2h7v4M4.5 11.5H2.5v-5.5h11v5.5h-2" /><path d="M4.5 9.5h7v5h-7z" /></svg>
+        <span class="label">{t("reading.print")}</span>
       </button>
     </header>
 
@@ -716,16 +731,11 @@
       />
     {/if}
 
-    <footer class="actions">
-      {#if ai.keyPresent}
+    {#if ai.keyPresent}
+      <footer class="actions">
         <button class="ai-btn" onclick={openAsk}>✦ {t("ai.ask")}<kbd>Q</kbd></button>
-      {/if}
-      <button class="btn" onclick={() => reply("reply")}>{t("reading.reply")}<kbd>R</kbd></button>
-      {#if canReplyAll}
-        <button class="btn" onclick={() => reply("reply_all")}>{t("reading.reply_all")}<kbd>A</kbd></button>
-      {/if}
-      <button class="btn" onclick={() => reply("forward")}>{t("reading.forward")}<kbd>F</kbd></button>
-    </footer>
+      </footer>
+    {/if}
 
     {#if hoverUrl}
       <!-- Browser-style status bar: the real destination of the hovered link. -->
@@ -1069,21 +1079,44 @@
     }
   }
 
+  /* Labels while the pane has room for them (a message window always does);
+     a narrow reading pane keeps the icons, named on hover. */
+  .pane {
+    container-type: inline-size;
+  }
   .toolbar {
     display: flex;
     align-items: center;
     gap: 2px;
-    padding: 8px 20px 0;
+    padding: 8px 20px 0 28px;
+  }
+  .tool .label {
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .tool.answer {
+    color: var(--text);
+    font-weight: 600;
+  }
+  @container (max-width: 860px) {
+    .tool:not(.answer) .label {
+      display: none;
+    }
+  }
+  @container (max-width: 560px) {
+    .tool .label {
+      display: none;
+    }
   }
   .spacer {
     flex: 1;
   }
   .tool {
     height: 32px;
-    padding: 0 8px;
+    padding: 0 9px;
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     border-radius: var(--radius-s);
     color: var(--text-dim);
   }
@@ -1099,7 +1132,6 @@
     font-size: 10px;
     color: var(--text-faint);
   }
-  .btn kbd,
   .ai-btn kbd {
     margin-left: 6px;
   }
@@ -1483,19 +1515,6 @@
   }
   .ai-btn:hover {
     background: var(--accent-soft);
-  }
-  .btn {
-    padding: 7px 16px;
-    border-radius: var(--radius-m);
-    border: 1px solid var(--hairline-strong);
-    color: var(--text);
-    font-size: 13px;
-    font-weight: 600;
-    white-space: nowrap;
-  }
-  .btn:hover {
-    background: var(--hover);
-    border-color: var(--text-faint);
   }
 
   .sep {

@@ -1,7 +1,7 @@
 // Mail data store: the frontend's mirror of the Rust cache. Refreshed on
 // backend events, mutated optimistically by UI actions later.
 import { listen } from "@tauri-apps/api/event";
-import { api, reportError } from "../api";
+import { api, reportError, type ListSort } from "../api";
 import { t } from "../i18n/index.svelte";
 import type { Account, Folder, SyncState, ThreadRow } from "../types";
 
@@ -21,6 +21,7 @@ const state = $state({
   selectedThreadId: null as number | null,
   selectedMessageId: null as number | null,
   groupThreads: true,
+  listSort: "newest" as ListSort,
   syncState: "idle" as SyncState,
   syncMessage: null as string | null,
   syncProgress: null as { done: number; total: number } | null,
@@ -343,12 +344,12 @@ function fetchPage(folderId: number, offset: number, limit = PAGE): Promise<Thre
     if (!virtual) return Promise.resolve([]);
     const label = virtual.role === null ? virtual.displayName : null;
     return state.groupThreads
-      ? api.listUnifiedThreads(virtual.role, label, offset, limit)
-      : api.listUnifiedMessages(virtual.role, label, offset, limit);
+      ? api.listUnifiedThreads(virtual.role, label, offset, limit, state.listSort)
+      : api.listUnifiedMessages(virtual.role, label, offset, limit, state.listSort);
   }
   return state.groupThreads
-    ? api.listThreads(folderId, offset, limit)
-    : api.listMessages(folderId, offset, limit);
+    ? api.listThreads(folderId, offset, limit, state.listSort)
+    : api.listMessages(folderId, offset, limit, state.listSort);
 }
 
 /** Deepest a refresh will re-read. A list scrolled thousands of rows down does
@@ -403,12 +404,18 @@ async function loadMoreThreads() {
   if (state.selectedFolderId === null || loadingMore) return;
   const folderId = state.selectedFolderId;
   const grouped = state.groupThreads;
+  const sort = state.listSort;
   loadingMore = true;
   try {
     const more = await fetchPage(folderId, state.fetched);
-    // The user may have switched folders (or grouping) mid-fetch — these rows
-    // belong to the previous view, don't append them to the new one.
-    if (state.selectedFolderId !== folderId || state.groupThreads !== grouped) return;
+    // The user may have switched folders (or grouping, or order) mid-fetch —
+    // these rows belong to the previous view, don't append them to the new one.
+    if (
+      state.selectedFolderId !== folderId ||
+      state.groupThreads !== grouped ||
+      state.listSort !== sort
+    )
+      return;
     state.fetched += more.length;
     // A concurrent refresh can shift the offset; drop rows we already show.
     const seen = new Set(state.threads.map(rowKey));
@@ -486,6 +493,26 @@ async function setGroupThreads(on: boolean) {
   }
 }
 
+/** Order the list differently, remembered for every folder (fork addition). */
+async function setListSort(sort: ListSort) {
+  if (state.listSort === sort) return;
+  state.listSort = sort;
+  void api.setSetting("list_sort", sort).catch(() => {});
+  if (state.selectedFolderId !== null) {
+    state.threadsLoading = true;
+    try {
+      const rows = await guard(() => fetchPage(state.selectedFolderId!, 0));
+      if (rows !== null && state.listSort === sort) shown(rows);
+    } finally {
+      state.threadsLoading = false;
+    }
+  }
+}
+
+function asListSort(value: string | undefined): ListSort {
+  return value === "oldest" || value === "sender" ? value : "newest";
+}
+
 export const mail = {
   get booted() {
     return state.booted;
@@ -531,6 +558,9 @@ export const mail = {
   },
   get groupThreads() {
     return state.groupThreads;
+  },
+  get listSort() {
+    return state.listSort;
   },
   get selectedFolder() {
     return state.folders.find((f) => f.id === state.selectedFolderId) ?? null;
@@ -617,6 +647,7 @@ export const mail = {
     // Thread grouping preference (default on when the key is absent).
     const settings = await api.getSettings();
     state.groupThreads = settings.group_threads !== "off";
+    state.listSort = asListSort(settings.list_sort);
     state.accounts = await api.listAccounts();
     // Restore the last scope; self-heal a stale id. With 2+ mailboxes the
     // unified view is the default — a concrete saved choice is respected,
@@ -718,6 +749,7 @@ export const mail = {
   loadMoreThreads,
   refreshThreads,
   setGroupThreads,
+  setListSort,
   switchAccount,
   openLocation,
   // In the unified view the active account is null, so this syncs every engine.

@@ -232,10 +232,47 @@ pub fn list_folders(conn: &Connection, account_id: &str) -> rusqlite::Result<Vec
     Ok(rows)
 }
 
+/// How a folder's list is ordered (fork addition): newest first (the
+/// default), oldest first, or by sender, A to Z with each sender's newest on
+/// top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListSort {
+    #[default]
+    Newest,
+    Oldest,
+    Sender,
+}
+
+/// Who a row shows as the sender, the way `ThreadRow::from_name` reads.
+const SENDER_KEY: &str = "COALESCE(NULLIF(m.from_name, ''), m.from_addr) COLLATE NOCASE";
+
+impl ListSort {
+    /// `ORDER BY` for a list of threads.
+    fn threads(self) -> String {
+        match self {
+            ListSort::Newest => "t.last_date DESC".into(),
+            ListSort::Oldest => "t.last_date ASC, t.id ASC".into(),
+            ListSort::Sender => format!("{SENDER_KEY}, t.last_date DESC, t.id DESC"),
+        }
+    }
+
+    /// `ORDER BY` for a list of single messages.
+    fn messages(self) -> String {
+        match self {
+            ListSort::Newest => "m.date DESC, m.id DESC".into(),
+            ListSort::Oldest => "m.date ASC, m.id ASC".into(),
+            ListSort::Sender => format!("{SENDER_KEY}, m.date DESC, m.id DESC"),
+        }
+    }
+}
+
 /// The grouped folder list. Its `m2` subquery runs once per message in the
 /// folder, so it must seek `idx_messages_thread_folder` — see migration 0014
 /// and `list_threads_seeks_the_thread_index`.
-const LIST_THREADS_SQL: &str = "SELECT t.id,
+fn list_threads_sql(sort: ListSort) -> String {
+    format!(
+        "SELECT t.id,
         m.from_name, m.from_addr, m.subject, m.snippet, t.last_date,
         (NOT EXISTS (SELECT 1 FROM messages m3
                      WHERE m3.thread_id = t.id AND m3.folder_id = ?1
@@ -248,8 +285,11 @@ const LIST_THREADS_SQL: &str = "SELECT t.id,
    AND m.date = (SELECT max(m2.date) FROM messages m2
                  WHERE m2.thread_id = t.id AND m2.folder_id = ?1)
  GROUP BY t.id
- ORDER BY t.last_date DESC
- LIMIT ?2 OFFSET ?3";
+ ORDER BY {}
+ LIMIT ?2 OFFSET ?3",
+        sort.threads()
+    )
+}
 
 /// Threads visible in a folder, newest first, shaped by each thread's latest
 /// message in that folder.
@@ -258,8 +298,9 @@ pub fn list_threads(
     folder_id: i64,
     offset: i64,
     limit: i64,
+    sort: ListSort,
 ) -> rusqlite::Result<Vec<ThreadRow>> {
-    let mut stmt = conn.prepare_cached(LIST_THREADS_SQL)?;
+    let mut stmt = conn.prepare_cached(&list_threads_sql(sort))?;
     let rows = stmt
         .query_map(params![folder_id, limit, offset], |r| {
             let from_name: Option<String> = r.get(1)?;
@@ -295,16 +336,18 @@ pub fn list_messages(
     folder_id: i64,
     offset: i64,
     limit: i64,
+    sort: ListSort,
 ) -> rusqlite::Result<Vec<ThreadRow>> {
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT m.thread_id, m.id,
                 m.from_name, m.from_addr, m.subject, m.snippet, m.date,
                 m.is_read, m.is_starred, m.has_attachments, m.account_id
          FROM messages m
          WHERE m.folder_id = ?1
-         ORDER BY m.date DESC, m.id DESC
+         ORDER BY {}
          LIMIT ?2 OFFSET ?3",
-    )?;
+        sort.messages()
+    ))?;
     let rows = stmt
         .query_map(params![folder_id, limit, offset], |r| {
             let from_name: Option<String> = r.get(2)?;
@@ -406,6 +449,7 @@ pub fn list_unified_threads(
     label: Option<&str>,
     offset: i64,
     limit: i64,
+    sort: ListSort,
 ) -> rusqlite::Result<Vec<ThreadRow>> {
     let sql = format!(
         "WITH sel(id) AS ({UNIFIED_SEL})
@@ -424,8 +468,9 @@ pub fn list_unified_threads(
                          WHERE m2.thread_id = t.id
                            AND m2.folder_id IN (SELECT id FROM sel))
          GROUP BY t.id
-         ORDER BY t.last_date DESC
-         LIMIT ?3 OFFSET ?4"
+         ORDER BY {order}
+         LIMIT ?3 OFFSET ?4",
+        order = sort.threads()
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt
@@ -462,6 +507,7 @@ pub fn list_unified_messages(
     label: Option<&str>,
     offset: i64,
     limit: i64,
+    sort: ListSort,
 ) -> rusqlite::Result<Vec<ThreadRow>> {
     let sql = format!(
         "WITH sel(id) AS ({UNIFIED_SEL})
@@ -470,8 +516,9 @@ pub fn list_unified_messages(
                 m.is_read, m.is_starred, m.has_attachments, m.account_id
          FROM messages m
          WHERE m.folder_id IN (SELECT id FROM sel)
-         ORDER BY m.date DESC, m.id DESC
-         LIMIT ?3 OFFSET ?4"
+         ORDER BY {order}
+         LIMIT ?3 OFFSET ?4",
+        order = sort.messages()
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt
@@ -584,6 +631,64 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn a_folder_lists_newest_oldest_or_by_sender() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            seed(conn)?;
+            let inbox = folder_id(conn, "a1", "INBOX");
+            for (uid, name, addr, date) in [
+                (1, "bob", "bob@x.test", 100),
+                (2, "", "carol@x.test", 300),
+                (3, "Alice", "alice@x.test", 200),
+                (4, "Bob", "bob@x.test", 400),
+            ] {
+                insert_message(
+                    conn,
+                    &NewMessage {
+                        account_id: "a1".into(),
+                        folder_id: inbox,
+                        uid,
+                        message_id: Some(format!("<s{uid}@x.test>")),
+                        subject: Some(format!("m{uid}")),
+                        from_name: Some(name.into()),
+                        from_addr: Some(addr.into()),
+                        date,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            let subjects = |rows: Vec<ThreadRow>| -> Vec<String> {
+                rows.into_iter().map(|r| r.subject).collect()
+            };
+            let order = |sort| list_messages(conn, inbox, 0, 10, sort).map(subjects);
+            assert_eq!(order(ListSort::Newest)?, ["m4", "m2", "m3", "m1"]);
+            assert_eq!(order(ListSort::Oldest)?, ["m1", "m3", "m2", "m4"]);
+            // By the name shown, case aside (an empty name shows the address);
+            // one sender's newest first.
+            assert_eq!(order(ListSort::Sender)?, ["m3", "m4", "m1", "m2"]);
+            // Paging keeps the order.
+            let page = list_messages(conn, inbox, 2, 2, ListSort::Sender).map(subjects)?;
+            assert_eq!(page, ["m1", "m2"]);
+            let threads = |sort| list_threads(conn, inbox, 0, 10, sort).map(subjects);
+            assert_eq!(threads(ListSort::Newest)?.len(), 4);
+            assert_eq!(
+                threads(ListSort::Oldest)?.first().map(String::as_str),
+                Some("m1")
+            );
+            assert_eq!(
+                threads(ListSort::Sender)?.first().map(String::as_str),
+                Some("m3")
+            );
+            let unified = list_unified_messages(conn, Some("inbox"), None, 0, 10, ListSort::Oldest)
+                .map(subjects)?;
+            assert_eq!(unified, ["m1", "m3", "m2", "m4"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     /// The `m2` subquery runs once per message in the folder. Planned over the
     /// folder index it walked the whole folder each time — quadratic, over a
     /// minute for a 15k-message inbox. Checked on the bundled SQLite, which is
@@ -593,9 +698,12 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let plan: Vec<String> = db
             .with(|conn| {
-                conn.prepare(&format!("EXPLAIN QUERY PLAN {LIST_THREADS_SQL}"))?
-                    .query_map(params![1, 100, 0], |r| r.get::<_, String>(3))?
-                    .collect()
+                conn.prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    list_threads_sql(ListSort::Newest)
+                ))?
+                .query_map(params![1, 100, 0], |r| r.get::<_, String>(3))?
+                .collect()
             })
             .unwrap();
         let m2 = plan
@@ -665,7 +773,7 @@ mod tests {
             add_message(conn, "a1", inbox1, 2, "three", 300, false);
             add_message(conn, "a2", inbox2, 2, "four", 400, true);
 
-            let rows = list_unified_messages(conn, Some("inbox"), None, 0, 10)?;
+            let rows = list_unified_messages(conn, Some("inbox"), None, 0, 10, ListSort::Newest)?;
             assert_eq!(
                 rows.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(),
                 ["four", "three", "two", "one"]
@@ -678,7 +786,7 @@ mod tests {
             );
 
             // Offset pagination continues the same global order.
-            let page2 = list_unified_messages(conn, Some("inbox"), None, 2, 2)?;
+            let page2 = list_unified_messages(conn, Some("inbox"), None, 2, 2, ListSort::Newest)?;
             assert_eq!(
                 page2.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(),
                 ["two", "one"]
@@ -703,7 +811,7 @@ mod tests {
             add_message(conn, "a2", inbox2, 1, "Gamma", 200, false);
             add_message(conn, "a1", inbox1, 2, "Beta", 300, true);
 
-            let rows = list_unified_threads(conn, Some("inbox"), None, 0, 10)?;
+            let rows = list_unified_threads(conn, Some("inbox"), None, 0, 10, ListSort::Newest)?;
             assert_eq!(
                 rows.iter().map(|r| r.subject.as_str()).collect::<Vec<_>>(),
                 ["Beta", "Gamma", "Alpha"]
@@ -740,7 +848,8 @@ mod tests {
             add_message(conn, "a2", solo, 1, "s-one", 300, false);
 
             // The case-variant labels merge into one virtual folder…
-            let receipts = list_unified_messages(conn, None, Some("Receipts"), 0, 10)?;
+            let receipts =
+                list_unified_messages(conn, None, Some("Receipts"), 0, 10, ListSort::Newest)?;
             assert_eq!(
                 receipts
                     .iter()
@@ -749,7 +858,8 @@ mod tests {
                 ["r-two", "r-one"]
             );
             // …while a single-account label lists only its owner's mail.
-            let solo_rows = list_unified_messages(conn, None, Some("Solo"), 0, 10)?;
+            let solo_rows =
+                list_unified_messages(conn, None, Some("Solo"), 0, 10, ListSort::Newest)?;
             assert_eq!(solo_rows.len(), 1);
             assert_eq!(solo_rows[0].subject, "s-one");
             assert_eq!(solo_rows[0].account_id, "a2");

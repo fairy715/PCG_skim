@@ -952,6 +952,9 @@
     flex-direction: column;
     background: var(--surface);
     min-width: 0;
+    /* Without it a flex child grows to its content: in a message window a
+       long mail ran past the bottom with nothing to scroll. */
+    min-height: 0;
     /* Anchors the link-destination status bar. */
     position: relative;
   }

@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { api } from "../lib/api";
+  import { api, type ListSort } from "../lib/api";
   import { folderLabel } from "../lib/folders";
+  import { groupOf } from "../lib/listGroups";
   import { t } from "../lib/i18n/index.svelte";
   import { ai } from "../lib/stores/ai.svelte";
   import { aiSessions } from "../lib/stores/aiSession.svelte";
@@ -52,18 +53,72 @@
 
   // Windowed rendering: only the rows near the viewport get live components,
   // so a folder with thousands of messages doesn't hold thousands of DOM
-  // nodes. Rows are fixed-height (three nowrap lines), which keeps the
-  // arithmetic exact; the real height is measured off the first rendered row.
+  // nodes. Rows are fixed-height (three nowrap lines) and so are the group
+  // headings between them (fork addition), which keeps the arithmetic exact;
+  // the real row height is measured off the first rendered row.
   const OVERSCAN = 8;
+  const HEAD_H = 30;
   let scrollTop = $state(0);
   let viewH = $state(0);
   let rowH = $state(76);
 
-  const start = $derived(Math.max(0, Math.floor(scrollTop / rowH) - OVERSCAN));
-  const end = $derived(
-    Math.min(mail.threads.length, Math.ceil((scrollTop + viewH) / rowH) + OVERSCAN),
-  );
-  const visible = $derived(mail.threads.slice(start, end));
+  type Item =
+    | { kind: "head"; key: string; label: string }
+    | { kind: "row"; key: string; thread: (typeof mail.threads)[number] };
+
+  // Rows with a heading wherever the group changes. Recomputed against the
+  // clock of the moment the rows came in: "today" means today.
+  const items = $derived.by<Item[]>(() => {
+    const out: Item[] = [];
+    const now = new Date();
+    let last: string | null = null;
+    for (const thread of mail.threads) {
+      const g = groupOf(thread, mail.listSort, now);
+      if (g.key !== last) {
+        out.push({ kind: "head", key: `h:${g.key}:${out.length}`, label: g.label });
+        last = g.key;
+      }
+      out.push({ kind: "row", key: `r:${thread.messageId ?? thread.id}`, thread });
+    }
+    return out;
+  });
+
+  // Top of each item, and the total height at the end.
+  const tops = $derived.by(() => {
+    const out = new Array<number>(items.length + 1);
+    let y = 0;
+    for (let i = 0; i < items.length; i++) {
+      out[i] = y;
+      y += items[i].kind === "head" ? HEAD_H : rowH;
+    }
+    out[items.length] = y;
+    return out;
+  });
+
+  /** The first item whose bottom is below `y`. */
+  function itemAt(y: number): number {
+    let lo = 0;
+    let hi = items.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (tops[mid + 1] <= y) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  const start = $derived(Math.max(0, itemAt(scrollTop) - OVERSCAN));
+  const end = $derived(Math.min(items.length, itemAt(scrollTop + viewH) + 1 + OVERSCAN));
+  const visible = $derived(items.slice(start, end));
+
+  // ---- sort order (fork addition) ----------------------------------------
+  const SORTS: ListSort[] = ["newest", "oldest", "sender"];
+  let sortOpen = $state(false);
+
+  function chooseSort(sort: ListSort) {
+    sortOpen = false;
+    void mail.setListSort(sort);
+  }
 
   // Measure the row height for the windowing arithmetic. Rows are NOT perfectly
   // uniform — one with an empty snippet is a line shorter — so as different rows
@@ -80,10 +135,11 @@
     if (el && el.offsetHeight > rowH) rowH = el.offsetHeight;
   });
 
-  // A new folder (or grouping mode) is a new list — start it at the top.
+  // A new folder (or grouping mode, or order) is a new list — start it at the top.
   $effect(() => {
     void mail.selectedFolderId;
     void mail.groupThreads;
+    void mail.listSort;
     if (rowsEl) rowsEl.scrollTop = 0;
     scrollTop = 0;
   });
@@ -96,6 +152,15 @@
     }
   }
 </script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (sortOpen && e.key === "Escape") {
+      sortOpen = false;
+      e.stopPropagation();
+    }
+  }}
+/>
 
 <section class="list">
   <header class="head">
@@ -128,6 +193,37 @@
             <span class="clear-text">{t("list.mark_all_read")}</span>
           </button>
         {/if}
+        <div class="sort">
+          <button
+            class="sort-btn"
+            class:open={sortOpen}
+            onclick={() => (sortOpen = !sortOpen)}
+            title={t("list.sort")}
+            aria-label={t("list.sort")}
+            aria-expanded={sortOpen}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round">
+              <path d="M2.5 4h11M4.5 8h7M6.5 12h3" />
+            </svg>
+          </button>
+          {#if sortOpen}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div class="sort-scrim" onclick={() => (sortOpen = false)} onkeydown={() => {}}></div>
+            <div class="sort-menu" role="menu">
+              {#each SORTS as sort (sort)}
+                <button
+                  role="menuitemradio"
+                  aria-checked={mail.listSort === sort}
+                  class:active={mail.listSort === sort}
+                  onclick={() => chooseSort(sort)}
+                >
+                  <span class="tick">{mail.listSort === sort ? "✓" : ""}</span>
+                  {t(`list.sort_${sort}`)}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
         {#if mail.threads.length > 0}
           <span class="nav-hint" title="{t('shortcuts.next')} · {t('shortcuts.prev')}">
             <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3">
@@ -157,8 +253,12 @@
         {/if}
       </div>
     {:else}
-      <div class="spacer" style="height: {start * rowH}px"></div>
-      {#each visible as thread (thread.messageId ?? thread.id)}
+      <div class="spacer" style="height: {tops[start]}px"></div>
+      {#each visible as item (item.key)}
+        {#if item.kind === "head"}
+          <div class="group-head" style="height: {HEAD_H}px">{item.label}</div>
+        {:else}
+        {@const thread = item.thread}
         <MessageRow
           {thread}
           selected={mail.groupThreads
@@ -177,13 +277,85 @@
             }
           }}
         />
+        {/if}
       {/each}
-      <div class="spacer" style="height: {(mail.threads.length - end) * rowH}px"></div>
+      <div class="spacer" style="height: {tops[items.length] - tops[end]}px"></div>
     {/if}
   </div>
 </section>
 
 <style>
+  .group-head {
+    display: flex;
+    align-items: flex-end;
+    padding: 0 16px 5px;
+    box-sizing: border-box;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-faint);
+    border-bottom: 1px solid var(--hairline);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .sort {
+    position: relative;
+    display: flex;
+  }
+  .sort-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius-s);
+    color: var(--text-faint);
+  }
+  .sort-btn:hover,
+  .sort-btn.open {
+    color: var(--text);
+    background: var(--hover);
+  }
+  .sort-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+  }
+  .sort-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 41;
+    min-width: 150px;
+    padding: 4px;
+    background: var(--surface-raised);
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-m);
+    box-shadow: var(--shadow-pop);
+    display: flex;
+    flex-direction: column;
+  }
+  .sort-menu button {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px 6px 6px;
+    border-radius: var(--radius-s);
+    font-size: 13px;
+    text-align: left;
+    white-space: nowrap;
+  }
+  .sort-menu button:hover {
+    background: var(--hover);
+  }
+  .sort-menu .tick {
+    width: 14px;
+    text-align: center;
+    color: var(--text-faint);
+  }
+  .sort-menu button.active {
+    font-weight: 600;
+  }
   /* Reads as the plain count; under the pointer it says what a click does. */
   .unread-btn {
     color: inherit;

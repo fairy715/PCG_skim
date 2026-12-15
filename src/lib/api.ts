@@ -229,6 +229,13 @@ export const api = {
     invoke<void>("remove_draft_attachment", { attachmentId }),
   openComposeWindow: (draftId: number) => invoke<void>("open_compose_window", { draftId }),
   /** An empty folder in one mailbox; resolves to its id. */
+  /** Days a POP3 account keeps downloaded mail on the server; null = for good. */
+  pop3KeepDays: (accountId: string) => invoke<number | null>("pop3_keep_days", { accountId }),
+  setPop3KeepDays: (accountId: string, days: number | null) =>
+    invoke<void>("set_pop3_keep_days", { accountId, days }),
+  /** Everything unread in a folder (or, by role, the unified view's folder) read. */
+  markFolderRead: (folderId: number | null, role: string | null) =>
+    invoke<number>("mark_folder_read", { folderId, role }),
   exportMbox: (accountId: string) =>
     invoke<{ path: string; folders: number; messages: number } | null>("export_mbox", { accountId }),
   /** A folder at the top level, or inside `parentId`. "/" in `name` nests further. */

@@ -330,7 +330,15 @@ impl<S: Stream> Pop3<S> {
         self.read_multiline(MAX_MESSAGE_BYTES, RETR_DEADLINE).await
     }
 
-    /// End the session. Skim never issues DELE, so QUIT removes nothing.
+    /// Mark one message for removal. The server removes it only at a clean
+    /// QUIT, so a dropped connection deletes nothing. Used only for mail that
+    /// is already stored locally and was kept on the server for the days the
+    /// user chose (fork addition).
+    pub async fn dele(&mut self, number: u32) -> Result<()> {
+        self.command(&format!("DELE {number}")).await.map(|_| ())
+    }
+
+    /// End the session; this is when the server removes what DELE marked.
     pub async fn quit(&mut self) {
         let _ = self.command("QUIT").await;
     }

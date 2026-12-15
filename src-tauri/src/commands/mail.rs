@@ -568,6 +568,62 @@ pub async fn mark_read(
     .await
 }
 
+/// The unread messages in one folder, or in every folder with `role` (the
+/// unified view's folder). Neither given: nothing.
+fn unread_ids(
+    conn: &rusqlite::Connection,
+    folder_id: Option<i64>,
+    role: Option<&str>,
+) -> rusqlite::Result<Vec<i64>> {
+    let (sql, arg) = match (folder_id, role) {
+        (Some(id), _) => (
+            "SELECT id FROM messages WHERE folder_id = ?1 AND is_read = 0",
+            rusqlite::types::Value::Integer(id),
+        ),
+        (None, Some(role)) => (
+            "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE f.role = ?1 AND m.is_read = 0",
+            rusqlite::types::Value::Text(role.to_string()),
+        ),
+        (None, None) => return Ok(Vec::new()),
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let ids = stmt
+        .query_map([arg], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(ids)
+}
+
+/// Mark every unread message in a folder as read — Thunderbird's "mark folder
+/// read" (fork addition). `role` instead of `folder_id` is the unified view's
+/// folder: that role in every mailbox. Goes through the same queued flag op as
+/// marking one message, so it is instant here and the servers catch up.
+#[tauri::command]
+pub async fn mark_folder_read(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: Option<i64>,
+    role: Option<String>,
+) -> Result<usize> {
+    let ids = state
+        .db
+        .call(move |conn| unread_ids(conn, folder_id, role.as_deref()))
+        .await?;
+    let n = ids.len();
+    if n > 0 {
+        queue_op(
+            &app,
+            state.inner(),
+            ids,
+            "set_flag",
+            json!({ "flag": "seen", "on": true }),
+            |conn, ids| bodies::set_flag_local(conn, ids, "seen", true),
+        )
+        .await?;
+    }
+    Ok(n)
+}
+
 #[tauri::command]
 pub async fn set_starred(
     app: AppHandle,
@@ -1386,7 +1442,44 @@ pub async fn open_message_window(
 
 #[cfg(test)]
 mod folder_level_tests {
-    use super::folder_levels;
+    use super::{folder_levels, unread_ids};
+    use crate::db::Db;
+
+    #[test]
+    fn mark_folder_read_finds_only_that_folders_unread_mail() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            for (acc, inbox, sent) in [("a", 1, 2), ("b", 3, 4)] {
+                conn.execute(
+                    "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                     VALUES (?1, ?1 || '@x.test', 'generic', 'h', 'h', 0)",
+                    [acc],
+                )?;
+                for (id, role) in [(inbox, "inbox"), (sent, "sent")] {
+                    conn.execute(
+                        "INSERT INTO folders (id, account_id, imap_name, role, display_name)
+                         VALUES (?1, ?2, ?3, ?3, ?3)",
+                        rusqlite::params![id, acc, role],
+                    )?;
+                }
+            }
+            // (message id, folder, read)
+            for (id, folder, read) in [(10, 1, 0), (11, 1, 1), (12, 2, 0), (13, 3, 0)] {
+                conn.execute(
+                    "INSERT INTO messages (id, account_id, folder_id, uid, date, is_read)
+                     VALUES (?1, (SELECT account_id FROM folders WHERE id = ?2), ?2, ?1, 0, ?3)",
+                    rusqlite::params![id, folder, read],
+                )?;
+            }
+            assert_eq!(unread_ids(conn, Some(1), None)?, [10]);
+            let mut both = unread_ids(conn, None, Some("inbox"))?;
+            both.sort();
+            assert_eq!(both, [10, 13], "the unified inbox spans both mailboxes");
+            assert!(unread_ids(conn, None, None)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn a_typed_path_lists_every_level() {

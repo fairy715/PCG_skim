@@ -10,6 +10,9 @@
   import { updater } from "../lib/stores/update.svelte";
   import Settings from "./settings/Settings.svelte";
   import { isArchive } from "../lib/accounts";
+  import { moveRowsTo } from "../lib/bulk";
+  import { drag } from "../lib/stores/drag.svelte";
+  import type { Folder } from "../lib/types";
   import Contacts from "./Contacts.svelte";
 
   // The settings button shows the user's own initial. An imported archive is
@@ -44,6 +47,46 @@
     ),
   );
   const collapsed = $derived(ui.sidebarCollapsed);
+
+  // Messages dragged from the list file into the folder they are dropped on.
+  // Only folders mail can be moved into light up: not the one it is in, not
+  // the views (Starred, Drafts, All mail), not another mailbox's.
+  const NO_DROP = new Set(["starred", "drafts", "all"]);
+  let dropId = $state<number | null>(null);
+
+  function canDrop(folder: Folder): boolean {
+    const rows = drag.rows;
+    return (
+      !!rows &&
+      !mail.unified &&
+      folder.id !== mail.selectedFolderId &&
+      !NO_DROP.has(folder.role ?? "") &&
+      rows.every((r) => r.accountId === folder.accountId)
+    );
+  }
+
+  function onDragOver(e: DragEvent, folder: Folder) {
+    if (!canDrop(folder)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    dropId = folder.id;
+  }
+
+  function onDragLeave(e: DragEvent, folder: Folder) {
+    // Moving over the row's own label or count is not leaving it.
+    const to = e.relatedTarget;
+    if (to instanceof Node && (e.currentTarget as Node).contains(to)) return;
+    if (dropId === folder.id) dropId = null;
+  }
+
+  function onDrop(e: DragEvent, folder: Folder) {
+    e.preventDefault();
+    const rows = drag.rows;
+    const ok = canDrop(folder);
+    dropId = null;
+    drag.end();
+    if (rows && ok) void moveRowsTo(rows, folder.id);
+  }
 
   // Send/receive is for mailboxes with a server behind them; an imported
   // archive has nothing to fetch.
@@ -145,7 +188,11 @@
         <button
           class="item"
           class:selected={mail.selectedFolderId === folder.id}
+          class:drop-target={dropId === folder.id}
           onclick={() => mail.selectFolder(folder.id)}
+          ondragover={(e) => onDragOver(e, folder)}
+          ondragleave={(e) => onDragLeave(e, folder)}
+          ondrop={(e) => onDrop(e, folder)}
           title={collapsed ? name : undefined}
         >
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round">
@@ -173,7 +220,11 @@
             <button
               class="item"
               class:selected={mail.selectedFolderId === folder.id}
+              class:drop-target={dropId === folder.id}
               onclick={() => mail.selectFolder(folder.id)}
+              ondragover={(e) => onDragOver(e, folder)}
+              ondragleave={(e) => onDragLeave(e, folder)}
+              ondrop={(e) => onDrop(e, folder)}
               style="--depth: {Math.min(depth, 3)}"
               title={collapsed || path !== label ? path : undefined}
             >
@@ -499,6 +550,12 @@
     font-size: 13.5px;
     text-align: left;
     width: 100%;
+  }
+  /* Where a dragged message would land. Not the AI violet. */
+  .item.drop-target {
+    background: var(--selected);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1.5px var(--text-faint);
   }
   .item:hover {
     background: var(--hover);

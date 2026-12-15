@@ -494,3 +494,31 @@ pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> R
         .call(move |conn| db_accounts::delete(conn, &id))
         .await
 }
+
+/// How many days a POP3 account keeps downloaded mail on the server; `None`
+/// keeps it there for good (fork addition).
+#[tauri::command]
+pub async fn pop3_keep_days(state: State<'_, AppState>, account_id: String) -> Result<Option<u32>> {
+    state
+        .db
+        .call(move |conn| crate::mail::pop3::keep_days(conn, &account_id))
+        .await
+}
+
+/// Choose how long a POP3 account leaves downloaded mail on the server, so a
+/// mailbox with a quota doesn't fill up. Mail on this computer is never
+/// touched. `None` keeps server mail for good.
+#[tauri::command]
+pub async fn set_pop3_keep_days(
+    state: State<'_, AppState>,
+    account_id: String,
+    days: Option<u32>,
+) -> Result<()> {
+    if days.is_some_and(|d| d == 0 || d > 3650) {
+        return Err(SkimError::other("settings", "keep days must be 1 to 3650"));
+    }
+    state
+        .db
+        .call(move |conn| crate::mail::pop3::set_keep_days(conn, &account_id, days))
+        .await
+}

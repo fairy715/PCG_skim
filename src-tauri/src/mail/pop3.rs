@@ -48,8 +48,66 @@ pub fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
            uidl       TEXT NOT NULL,
            tries      INTEGER NOT NULL,
            PRIMARY KEY (account_id, uidl)
-         ) WITHOUT ROWID;",
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS pop3_options (
+           account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+           keep_days  INTEGER NOT NULL
+         );",
+    )?;
+    // When each entry was downloaded, so the server copy can be removed after
+    // the days the user chose. Entries from before this column existed count
+    // from now: an upgrade never deletes anything on the spot.
+    let has_seen_at = conn
+        .prepare("SELECT 1 FROM pragma_table_info('pop3_seen') WHERE name = 'seen_at'")?
+        .exists([])?;
+    if !has_seen_at {
+        conn.execute_batch(&format!(
+            "ALTER TABLE pop3_seen ADD COLUMN seen_at INTEGER NOT NULL DEFAULT {}",
+            now_unix()
+        ))?;
+    }
+    Ok(())
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// How many days a downloaded message stays on the server; `None` keeps it
+/// there for good, which is also what an account never set up for this gets.
+pub fn keep_days(conn: &rusqlite::Connection, account_id: &str) -> rusqlite::Result<Option<u32>> {
+    use rusqlite::OptionalExtension;
+    ensure_schema(conn)?;
+    conn.query_row(
+        "SELECT keep_days FROM pop3_options WHERE account_id = ?1",
+        rusqlite::params![account_id],
+        |r| r.get(0),
     )
+    .optional()
+}
+
+/// Set (or with `None` clear) how long downloaded mail stays on the server.
+pub fn set_keep_days(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    days: Option<u32>,
+) -> rusqlite::Result<()> {
+    ensure_schema(conn)?;
+    match days {
+        Some(d) => conn.execute(
+            "INSERT INTO pop3_options (account_id, keep_days) VALUES (?1, ?2)
+             ON CONFLICT(account_id) DO UPDATE SET keep_days = excluded.keep_days",
+            rusqlite::params![account_id, d],
+        )?,
+        None => conn.execute(
+            "DELETE FROM pop3_options WHERE account_id = ?1",
+            rusqlite::params![account_id],
+        )?,
+    };
+    Ok(())
 }
 
 /// Passes a message may fail in before it is given up on. One message that
@@ -76,8 +134,8 @@ fn note_failure(
         return Ok(false);
     }
     conn.execute(
-        "INSERT OR IGNORE INTO pop3_seen (account_id, uidl) VALUES (?1, ?2)",
-        rusqlite::params![account_id, uidl],
+        "INSERT OR IGNORE INTO pop3_seen (account_id, uidl, seen_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![account_id, uidl, now_unix()],
     )?;
     conn.execute(
         "DELETE FROM pop3_failed WHERE account_id = ?1 AND uidl = ?2",
@@ -115,6 +173,16 @@ fn stale_ids(listing: &[pop3_client::Listing], seen: &HashSet<String>) -> Vec<St
         .collect()
 }
 
+/// Message numbers to remove from the server this pass: ones downloaded long
+/// enough ago (`expired`, already safely stored here).
+fn expired_numbers(listing: &[pop3_client::Listing], expired: &HashSet<String>) -> Vec<u32> {
+    listing
+        .iter()
+        .filter(|l| expired.contains(&l.uidl))
+        .map(|l| l.number)
+        .collect()
+}
+
 struct Engine {
     app: AppHandle,
     db: Db,
@@ -137,6 +205,8 @@ pub struct Pass {
     /// The first full download had already happened before this pass, so
     /// what it stored is new mail rather than history.
     pub initial_done: bool,
+    /// Messages removed from the server because their kept days were up.
+    pub removed: usize,
 }
 
 /// A pass that failed part-way. What it stored before the failure is kept.
@@ -170,9 +240,21 @@ async fn give_up_later(db: &Db, account_id: &str, uidl: &str) {
     }
 }
 
+/// What a pass needs to know before it starts.
+struct LocalState {
+    /// The local inbox the mail goes to.
+    inbox: i64,
+    /// The first full download is done.
+    initial_done: bool,
+    /// Maildrop ids already downloaded.
+    seen: HashSet<String>,
+    /// Of those, the ones kept on the server for as long as the user asked.
+    expired: HashSet<String>,
+}
+
 /// Where the account's mail goes locally, whether its first full download is
-/// done, and the maildrop ids it already has.
-async fn local_state(db: &Db, account_id: &str) -> Result<(i64, bool, HashSet<String>)> {
+/// done, the maildrop ids it already has, and which of them are due to go.
+async fn local_state(db: &Db, account_id: &str) -> Result<LocalState> {
     let account_id = account_id.to_string();
     db.call(move |conn| {
         ensure_schema(conn)?;
@@ -183,11 +265,25 @@ async fn local_state(db: &Db, account_id: &str) -> Result<(i64, bool, HashSet<St
             rusqlite::params![account_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let mut stmt = conn.prepare("SELECT uidl FROM pop3_seen WHERE account_id = ?1")?;
-        let seen = stmt
-            .query_map(rusqlite::params![account_id], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<HashSet<_>>>()?;
-        Ok((inbox, done, seen))
+        let mut stmt = conn.prepare("SELECT uidl, seen_at FROM pop3_seen WHERE account_id = ?1")?;
+        let rows = stmt
+            .query_map(rusqlite::params![account_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let cutoff = keep_days(conn, &account_id)?.map(|d| now_unix() - i64::from(d) * 86_400);
+        let expired = rows
+            .iter()
+            .filter(|(_, at)| cutoff.is_some_and(|c| *at <= c))
+            .map(|(uidl, _)| uidl.clone())
+            .collect();
+        let seen = rows.into_iter().map(|(uidl, _)| uidl).collect();
+        Ok(LocalState {
+            inbox,
+            initial_done: done,
+            seen,
+            expired,
+        })
     })
     .await
 }
@@ -204,7 +300,12 @@ pub async fn download_pass(
     batch: usize,
     mut progress: impl FnMut(i64, usize, usize),
 ) -> std::result::Result<Pass, PartialPass> {
-    let (inbox, initial_done, seen) = local_state(db, &account.id).await?;
+    let LocalState {
+        inbox,
+        initial_done,
+        seen,
+        expired,
+    } = local_state(db, &account.id).await?;
     let partial = |stored: Vec<i64>, error| PartialPass {
         inbox,
         stored,
@@ -264,8 +365,8 @@ pub async fn download_pass(
                 // Recorded only once the message is safely stored: a crash
                 // in between costs one duplicate, never a lost message.
                 conn.execute(
-                    "INSERT OR IGNORE INTO pop3_seen (account_id, uidl) VALUES (?1, ?2)",
-                    rusqlite::params![account_id, uidl],
+                    "INSERT OR IGNORE INTO pop3_seen (account_id, uidl, seen_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![account_id, uidl, now_unix()],
                 )?;
                 conn.execute(
                     "DELETE FROM pop3_failed WHERE account_id = ?1 AND uidl = ?2",
@@ -288,6 +389,19 @@ pub async fn download_pass(
             }
         }
         progress(inbox, done + 1, total);
+    }
+    // Mail kept on the server for the days the user chose goes now. Only
+    // after a clean pass: after a failure the connection may be out of step.
+    // The server removes it at QUIT, and the next pass forgets its id as stale.
+    let mut removed = 0;
+    if failure.is_none() {
+        for number in expired_numbers(&listing, &expired) {
+            if let Err(e) = session.dele(number).await {
+                tracing::warn!(error = %e, "POP3 server refused to delete a message");
+                break;
+            }
+            removed += 1;
+        }
     }
     session.quit().await;
     if let Some(e) = failure {
@@ -322,6 +436,7 @@ pub async fn download_pass(
         stored,
         more,
         initial_done,
+        removed,
     })
 }
 
@@ -817,6 +932,89 @@ mod tests {
             let pending: i64 =
                 conn.query_row("SELECT count(*) FROM pop3_failed", [], |r| r.get(0))?;
             assert_eq!(pending, 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn only_mail_past_its_kept_days_leaves_the_server() {
+        let numbers = expired_numbers(
+            &listing(&[(1, "old"), (2, "new"), (3, "fresh")]),
+            &seen(&["old"]),
+        );
+        assert_eq!(numbers, [1]);
+        assert!(expired_numbers(&listing(&[(1, "a")]), &seen(&[])).is_empty());
+    }
+
+    #[test]
+    fn kept_days_decide_which_downloads_are_due() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            ensure_schema(conn)?;
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('acc', 'me@example.com', 'pop3', 'pop.example.com', 'smtp.example.com', 0)",
+                [],
+            )?;
+            local_store::ensure_folders(conn, "acc")?;
+            let day = 86_400;
+            for (uidl, age) in [("old", 20 * day), ("week", 7 * day), ("today", 0)] {
+                conn.execute(
+                    "INSERT INTO pop3_seen (account_id, uidl, seen_at) VALUES ('acc', ?1, ?2)",
+                    rusqlite::params![uidl, now_unix() - age],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let due = |db: &Db| {
+            let mut v: Vec<String> = rt
+                .block_on(local_state(db, "acc"))
+                .unwrap()
+                .expired
+                .into_iter()
+                .collect();
+            v.sort();
+            v
+        };
+        // Never set: everything stays, as before this setting existed.
+        assert!(due(&db).is_empty());
+        db.with(|conn| set_keep_days(conn, "acc", Some(14)))
+            .unwrap();
+        assert_eq!(db.with(|conn| keep_days(conn, "acc")).unwrap(), Some(14));
+        assert_eq!(due(&db), ["old"]);
+        db.with(|conn| set_keep_days(conn, "acc", Some(7))).unwrap();
+        assert_eq!(due(&db), ["old", "week"]);
+        db.with(|conn| set_keep_days(conn, "acc", None)).unwrap();
+        assert!(due(&db).is_empty());
+    }
+
+    #[test]
+    fn an_upgrade_counts_old_downloads_from_now() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            // The table as it was before seen_at.
+            conn.execute_batch(
+                "CREATE TABLE pop3_seen (
+                   account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                   uidl       TEXT NOT NULL,
+                   PRIMARY KEY (account_id, uidl)
+                 ) WITHOUT ROWID;",
+            )?;
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('acc', 'me@example.com', 'pop3', 'pop.example.com', 'smtp.example.com', 0)",
+                [],
+            )?;
+            conn.execute("INSERT INTO pop3_seen (account_id, uidl) VALUES ('acc', 'x')", [])?;
+            ensure_schema(conn)?;
+            let at: i64 = conn.query_row("SELECT seen_at FROM pop3_seen", [], |r| r.get(0))?;
+            assert!(now_unix() - at < 60, "counted from the upgrade, not from 1970");
             Ok(())
         })
         .unwrap();

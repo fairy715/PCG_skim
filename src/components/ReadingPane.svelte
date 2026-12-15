@@ -4,6 +4,7 @@
   import { ai } from "../lib/stores/ai.svelte";
   import { aiSessions } from "../lib/stores/aiSession.svelte";
   import { mail } from "../lib/stores/mail.svelte";
+  import { printDocument, printMessage } from "../lib/print";
   import { ui } from "../lib/stores/ui.svelte";
   import type { MessageMeta, RenderedBody, ThreadDetail } from "../lib/types";
   import AiAsk from "./AiAsk.svelte";
@@ -475,9 +476,37 @@
     await api.openComposeWindow(draft.id);
   }
 
+  /** Print the message in view, as it is shown (translated, if it is). */
+  function printFocused() {
+    const message = focused;
+    const body = message ? bodies[message.id] : undefined;
+    if (!message || typeof body !== "object") return;
+    printMessage(
+      printDocument(
+        message,
+        body.html,
+        body.attachments,
+        {
+          from: t("compose.from"),
+          to: t("compose.to"),
+          cc: t("compose.cc"),
+          date: t("reading.print_date"),
+          attachments: t("reading.attachments"),
+        },
+        getLocale(),
+      ),
+    );
+  }
+
   /** The main window's message keys, for a message window. Same keys, same
-   *  meaning; the list-only ones (J/K/X) have nothing to act on here. */
+   *  meaning; the list-only ones (J/K/X) have nothing to act on here. Ctrl+P
+   *  prints in either window. */
   function onStandaloneKey(e: KeyboardEvent) {
+    if (detail && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.code === "KeyP") {
+      e.preventDefault();
+      printFocused();
+      return;
+    }
     if (!standalone || !detail) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const el = e.target;
@@ -610,6 +639,11 @@
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 6.5l6-4 6 4v6a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-6z" /><path d="M2 6.5l6 4.5 6-4.5" /></svg>
         {/if}
         <kbd>U</kbd>
+      </button>
+      <button class="tool" onclick={printFocused} title={t("reading.print")}>
+        <!-- Printer. -->
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M4.5 6V2h7v4M4.5 11.5H2.5v-5.5h11v5.5h-2" /><path d="M4.5 9.5h7v5h-7z" /></svg>
+        <kbd>Ctrl P</kbd>
       </button>
     </header>
 

@@ -607,6 +607,33 @@
     }
   }
 
+  // ---- POP3: how long downloaded mail stays on the server (fork addition) --
+  // Undefined until read; null means "keep for good" (also the default).
+  let keepDays = $state<Record<string, number | null>>({});
+  const KEEP_CHOICES: (number | null)[] = [null, 7, 14, 30, 90];
+
+  function loadKeepDays(accountId: string) {
+    if (accountId in keepDays) return;
+    void api
+      .pop3KeepDays(accountId)
+      .then((d) => (keepDays[accountId] = d))
+      .catch(() => {});
+  }
+
+  $effect(() => {
+    for (const a of mail.accounts) if (a.provider === "pop3") loadKeepDays(a.id);
+  });
+
+  async function chooseKeepDays(accountId: string, days: number | null) {
+    const before = keepDays[accountId] ?? null;
+    keepDays[accountId] = days;
+    try {
+      await api.setPop3KeepDays(accountId, days);
+    } catch {
+      keepDays[accountId] = before;
+    }
+  }
+
   // ---- Mail export: mbox (fork addition) ---------------------------------
   // Downloaded (POP3) and archive mailboxes live only here, so they are the
   // ones that need a way out; IMAP mail is already on the server.
@@ -929,6 +956,24 @@
                         {t("settings.server_edit")}
                       </button>
                     {/if}
+                  </div>
+                {/if}
+                {#if account.provider === "pop3"}
+                  <div class="writer-field keep">
+                    <span class="microlabel">{t("settings.pop3_keep")}</span>
+                    <div class="chips">
+                      {#each KEEP_CHOICES as days (days ?? 0)}
+                        <button
+                          class="chip"
+                          class:active={(keepDays[account.id] ?? null) === days}
+                          aria-pressed={(keepDays[account.id] ?? null) === days}
+                          onclick={() => void chooseKeepDays(account.id, days)}
+                        >
+                          {days === null ? t("settings.pop3_keep_forever") : t("settings.pop3_keep_days", { n: days })}
+                        </button>
+                      {/each}
+                    </div>
+                    <span class="dim hint">{t("settings.pop3_keep_hint")}</span>
                   </div>
                 {/if}
               </div>
@@ -1512,6 +1557,9 @@
   .error-line {
     color: var(--danger);
     font-size: 12px;
+  }
+  .keep .chips {
+    margin-top: 2px;
   }
   /* The export result names a whole path; let it wrap rather than widen the row. */
   .export-line {

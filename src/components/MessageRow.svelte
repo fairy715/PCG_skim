@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { drag } from "../lib/stores/drag.svelte";
   import { getLocale, t } from "../lib/i18n/index.svelte";
   import { mail } from "../lib/stores/mail.svelte";
   import type { ThreadRow } from "../lib/types";
@@ -19,6 +20,27 @@
     /** Double-click: the conversation in a window of its own. */
     onopen?: () => void;
   } = $props();
+
+  // Drag a row — or, when it is ticked, the whole selection — onto a folder in
+  // the sidebar. Not in the unified view: its folders stand for every mailbox
+  // at once, and mail can't move between mailboxes.
+  function onDragStart(e: DragEvent) {
+    const rows = checked ? mail.selectedRows : [thread];
+    drag.start(rows);
+    if (!e.dataTransfer) return;
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", thread.subject);
+    if (rows.length > 1) {
+      // Several messages: a small label says how many, instead of the one row
+      // under the pointer pretending to be all of them.
+      const ghost = document.createElement("div");
+      ghost.className = "drag-count";
+      ghost.textContent = t("list.drag_count", { n: rows.length });
+      document.body.appendChild(ghost);
+      e.dataTransfer.setDragImage(ghost, 12, 12);
+      setTimeout(() => ghost.remove(), 0);
+    }
+  }
 
   // Which mailbox this row came from — shown only in the unified view, where
   // rows from every account interleave.
@@ -53,7 +75,14 @@
       <path d="M1.5 5.2l2.4 2.4L8.5 2.6" />
     </svg>
   </button>
-  <button class="row" onclick={() => onselect?.(thread.id)} ondblclick={() => onopen?.()}>
+  <button
+    class="row"
+    draggable={!mail.unified}
+    ondragstart={onDragStart}
+    ondragend={() => drag.end()}
+    onclick={() => onselect?.(thread.id)}
+    ondblclick={() => onopen?.()}
+  >
     <div class="line1">
       <span class="from">
         {#if !thread.isRead}<span class="unread-dot"></span>{/if}

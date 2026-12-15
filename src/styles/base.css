@@ -178,3 +178,17 @@ a {
 :root[data-theme="warm-dark"] .md-body strong.hl3 {
   background: linear-gradient(transparent 59%, var(--hl-3) 59%);
 }
+
+/* The label a multi-message drag carries ("Move 3 messages"). Built on
+   document.body for setDragImage, so it is styled here, off screen. */
+.drag-count {
+  position: fixed;
+  top: -100px;
+  left: 0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--text);
+  color: var(--bg);
+  font: 600 12px var(--font-ui);
+  white-space: nowrap;
+}

@@ -47,6 +47,9 @@ const EXCHANGE_ONLINE: ServerPreset = ServerPreset {
 
 /// Well-known server settings by mail domain.
 pub fn lookup(email: &str) -> Option<ServerPreset> {
+    if let Some(preset) = crate::company::mail_preset(email) {
+        return Some(preset);
+    }
     let domain = email.rsplit('@').next()?.to_lowercase();
     let preset = match domain.as_str() {
         "gmail.com" | "googlemail.com" => ServerPreset {

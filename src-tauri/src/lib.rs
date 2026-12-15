@@ -2,8 +2,10 @@ pub mod ai;
 pub mod badge;
 pub mod brand;
 pub mod commands;
+pub mod company;
 pub mod contacts;
 pub mod db;
+pub mod directory;
 pub mod error;
 pub mod mail;
 pub mod mcp;
@@ -429,6 +431,10 @@ pub fn run() {
             commands::mail::export_mbox,
             commands::mail::mark_folder_read,
             commands::compose::suggest_addresses,
+            commands::directory::search_directory,
+            commands::directory::directory_settings,
+            commands::directory::save_directory,
+            commands::directory::turn_off_directory,
             commands::compose::add_draft_attachment,
             commands::compose::list_draft_attachments,
             commands::compose::remove_draft_attachment,

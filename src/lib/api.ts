@@ -251,6 +251,18 @@ export const api = {
     invoke<void>("open_thread_in_main", { folderId, threadId, messageId }),
   suggestAddresses: (query: string) =>
     invoke<AddressSuggestion[]>("suggest_addresses", { query }),
+  /** Colleagues from the company directory matching what is being typed. */
+  searchDirectory: (query: string) => invoke<AddressSuggestion[]>("search_directory", { query }),
+  directorySettings: (accountId: string) =>
+    invoke<DirectoryView>("directory_settings", { accountId }),
+  /** Sign in to the directory and look the account up; saved only if that works. */
+  saveDirectory: (accountId: string, settings: DirectorySettings, password: string) =>
+    invoke<{ people: AddressSuggestion[]; encrypted: boolean }>("save_directory", {
+      accountId,
+      settings,
+      password,
+    }),
+  turnOffDirectory: (accountId: string) => invoke<void>("turn_off_directory", { accountId }),
 
   // settings
   getSettings: () => invoke<Record<string, string>>("get_settings"),
@@ -275,6 +287,21 @@ export function reportError(where: string, e: unknown): void {
 export interface AddressSuggestion {
   name: string | null;
   addr: string;
+  /** From the company directory: department and job title. */
+  detail?: string | null;
+}
+
+export interface DirectorySettings {
+  host: string;
+  port: number;
+  bindUser: string;
+}
+
+export interface DirectoryView {
+  settings: DirectorySettings | null;
+  /** Known from the company's own setup, not saved by the user. */
+  preset: boolean;
+  ownPassword: boolean;
 }
 
 export function errorMessage(e: unknown): string {

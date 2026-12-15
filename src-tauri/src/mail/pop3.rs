@@ -7,9 +7,11 @@
 //! the ones not seen before into the local inbox ([`local_store::store_raw`]),
 //! and logs out.
 //!
-//! Receive-only by design: nothing is ever deleted from, or written back to,
-//! the POP3 server. Read state, archive, delete and folders live in the local
-//! database alone. Sending goes out over SMTP like any other account, and the
+//! Receive-only by design: nothing is written back to the POP3 server. Read
+//! state, archive, delete and folders live in the local database alone. The
+//! one thing the server is ever told to do is drop mail already safely stored
+//! here, once it has been kept there for the days the user chose (or at once,
+//! when they chose not to keep it). Sending goes out over SMTP like any other account, and the
 //! sent copy is filed in the local Sent folder.
 
 use crate::db::models::Account;
@@ -250,6 +252,8 @@ struct LocalState {
     seen: HashSet<String>,
     /// Of those, the ones kept on the server for as long as the user asked.
     expired: HashSet<String>,
+    /// The user keeps nothing on the server: what this pass downloads goes too.
+    keep_none: bool,
 }
 
 /// Where the account's mail goes locally, whether its first full download is
@@ -271,7 +275,8 @@ async fn local_state(db: &Db, account_id: &str) -> Result<LocalState> {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let cutoff = keep_days(conn, &account_id)?.map(|d| now_unix() - i64::from(d) * 86_400);
+        let days = keep_days(conn, &account_id)?;
+        let cutoff = days.map(|d| now_unix() - i64::from(d) * 86_400);
         let expired = rows
             .iter()
             .filter(|(_, at)| cutoff.is_some_and(|c| *at <= c))
@@ -283,6 +288,7 @@ async fn local_state(db: &Db, account_id: &str) -> Result<LocalState> {
             initial_done: done,
             seen,
             expired,
+            keep_none: days == Some(0),
         })
     })
     .await
@@ -305,6 +311,7 @@ pub async fn download_pass(
         initial_done,
         seen,
         expired,
+        keep_none,
     } = local_state(db, &account.id).await?;
     let partial = |stored: Vec<i64>, error| PartialPass {
         inbox,
@@ -331,6 +338,8 @@ pub async fn download_pass(
     let total = todo.len();
 
     let mut stored = Vec::new();
+    // Message numbers this pass stored safely here.
+    let mut fetched = Vec::new();
     let mut failure = None;
     for (done, entry) in todo.into_iter().enumerate() {
         let raw = match session.retr(entry.number).await {
@@ -376,7 +385,10 @@ pub async fn download_pass(
             })
             .await;
         match outcome {
-            Ok(Ok(pk)) => stored.extend(pk),
+            Ok(Ok(pk)) => {
+                stored.extend(pk);
+                fetched.push(entry.number);
+            }
             // This message would not store; the next one may. Keep going.
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "cannot store a POP3 message");
@@ -395,7 +407,11 @@ pub async fn download_pass(
     // The server removes it at QUIT, and the next pass forgets its id as stale.
     let mut removed = 0;
     if failure.is_none() {
-        for number in expired_numbers(&listing, &expired) {
+        let mut due = expired_numbers(&listing, &expired);
+        if keep_none {
+            due.extend(fetched);
+        }
+        for number in due {
             if let Err(e) = session.dele(number).await {
                 tracing::warn!(error = %e, "POP3 server refused to delete a message");
                 break;

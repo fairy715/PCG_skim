@@ -113,11 +113,18 @@ pub async fn list_threads(
     folder_id: i64,
     offset: i64,
     limit: i64,
+    sort: Option<queries::ListSort>,
 ) -> Result<Vec<ThreadRow>> {
     state
         .db
         .read("list_threads", move |conn| {
-            queries::list_threads(conn, folder_id, offset, limit.clamp(1, 200))
+            queries::list_threads(
+                conn,
+                folder_id,
+                offset,
+                limit.clamp(1, 200),
+                sort.unwrap_or_default(),
+            )
         })
         .await
 }
@@ -129,11 +136,18 @@ pub async fn list_messages(
     folder_id: i64,
     offset: i64,
     limit: i64,
+    sort: Option<queries::ListSort>,
 ) -> Result<Vec<ThreadRow>> {
     state
         .db
         .read("list_messages", move |conn| {
-            queries::list_messages(conn, folder_id, offset, limit.clamp(1, 200))
+            queries::list_messages(
+                conn,
+                folder_id,
+                offset,
+                limit.clamp(1, 200),
+                sort.unwrap_or_default(),
+            )
         })
         .await
 }
@@ -158,6 +172,7 @@ pub async fn list_unified_threads(
     label: Option<String>,
     offset: i64,
     limit: i64,
+    sort: Option<queries::ListSort>,
 ) -> Result<Vec<ThreadRow>> {
     state
         .db
@@ -168,6 +183,7 @@ pub async fn list_unified_threads(
                 label.as_deref(),
                 offset,
                 limit.clamp(1, 200),
+                sort.unwrap_or_default(),
             )
         })
         .await
@@ -181,6 +197,7 @@ pub async fn list_unified_messages(
     label: Option<String>,
     offset: i64,
     limit: i64,
+    sort: Option<queries::ListSort>,
 ) -> Result<Vec<ThreadRow>> {
     state
         .db
@@ -191,6 +208,7 @@ pub async fn list_unified_messages(
                 label.as_deref(),
                 offset,
                 limit.clamp(1, 200),
+                sort.unwrap_or_default(),
             )
         })
         .await

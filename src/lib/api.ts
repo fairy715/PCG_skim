@@ -133,15 +133,25 @@ export const api = {
   // mail
   listFolders: (accountId: string) => invoke<Folder[]>("list_folders", { accountId }),
   folderAccountId: (folderId: number) => invoke<string>("folder_account_id", { folderId }),
-  listThreads: (folderId: number, offset = 0, limit = 100) =>
-    invoke<ThreadRow[]>("list_threads", { folderId, offset, limit }),
-  listMessages: (folderId: number, offset = 0, limit = 100) =>
-    invoke<ThreadRow[]>("list_messages", { folderId, offset, limit }),
+  listThreads: (folderId: number, offset = 0, limit = 100, sort: ListSort = "newest") =>
+    invoke<ThreadRow[]>("list_threads", { folderId, offset, limit, sort }),
+  listMessages: (folderId: number, offset = 0, limit = 100, sort: ListSort = "newest") =>
+    invoke<ThreadRow[]>("list_messages", { folderId, offset, limit, sort }),
   listUnifiedFolders: () => invoke<Folder[]>("list_unified_folders"),
-  listUnifiedThreads: (role: string | null, label: string | null, offset = 0, limit = 100) =>
-    invoke<ThreadRow[]>("list_unified_threads", { role, label, offset, limit }),
-  listUnifiedMessages: (role: string | null, label: string | null, offset = 0, limit = 100) =>
-    invoke<ThreadRow[]>("list_unified_messages", { role, label, offset, limit }),
+  listUnifiedThreads: (
+    role: string | null,
+    label: string | null,
+    offset = 0,
+    limit = 100,
+    sort: ListSort = "newest",
+  ) => invoke<ThreadRow[]>("list_unified_threads", { role, label, offset, limit, sort }),
+  listUnifiedMessages: (
+    role: string | null,
+    label: string | null,
+    offset = 0,
+    limit = 100,
+    sort: ListSort = "newest",
+  ) => invoke<ThreadRow[]>("list_unified_messages", { role, label, offset, limit, sort }),
   folderRef: (folderId: number) =>
     invoke<{ role: string | null; displayName: string }>("folder_ref", { folderId }),
   getThread: (threadId: number) => invoke<ThreadDetail>("get_thread", { threadId }),
@@ -283,6 +293,9 @@ export function reportError(where: string, e: unknown): void {
   const detail = e instanceof Error && e.stack ? e.stack : errorMessage(e);
   void api.logFrontendError(`${where}: ${detail}`).catch(() => {});
 }
+
+/** How a folder's list is ordered (fork addition). */
+export type ListSort = "newest" | "oldest" | "sender";
 
 export interface AddressSuggestion {
   name: string | null;

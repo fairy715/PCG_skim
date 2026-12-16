@@ -62,7 +62,7 @@ const COMPANIES: &[Company] = &[
         domain: "pouchen.com",
         windows_domain: "pouchentw",
         mail: &POUCHEN_MAIL,
-        pop3_keep_days: None,
+        pop3_keep_days: Some(14),
     },
 ];
 
@@ -153,7 +153,7 @@ mod tests {
         assert_eq!((mail.smtp_host, mail.smtp_port), ("zext.pouchen.com", 587));
         assert_eq!(mail.smtp_security, "starttls");
         assert!(other_mail_server("a.b@pouchen.com", "zext.pouchen.com").is_none());
-        assert_eq!(pop3_keep_days("a.b@pouchen.com"), None);
+        assert_eq!(pop3_keep_days("a.b@pouchen.com"), Some(14));
         assert_eq!(directory("a.b@pouchen.com").unwrap().2, "pouchentw\\a.b");
     }
 

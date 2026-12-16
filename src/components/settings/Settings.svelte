@@ -17,6 +17,7 @@
   import ConnectForm from "../onboarding/ConnectForm.svelte";
   import { isArchive, isLocalMailbox } from "../../lib/accounts";
   import ShibaThinking from "../ShibaThinking.svelte";
+  import shibaLogo from "../../assets/shiba/logo.svg";
 
   let { onclose }: { onclose: () => void } = $props();
 
@@ -1763,6 +1764,7 @@
           {:else}
             <div class="card">
               <div class="srow">
+                <img class="about-logo" src={shibaLogo} width="44" height="44" alt="" />
                 <div class="slabel">
                   <span class="sname">{t("app.name")}</span>
                   <span class="shint">{t("onb.footer")} · MIT</span>
@@ -2127,6 +2129,10 @@
   }
   .servers {
     padding: 4px 0 14px;
+  }
+  .about-logo {
+    flex-shrink: 0;
+    margin-right: -4px;
   }
 
   section {

@@ -7,8 +7,8 @@
   import { mail } from "../../lib/stores/mail.svelte";
   import type { Account } from "../../lib/types";
   import ConnectForm from "./ConnectForm.svelte";
-  import shibaIcon from "../../assets/shiba-icon.svg";
-  import shiba from "../../assets/shiba.svg";
+  import shibaIcon from "../../assets/shiba/icon.svg";
+  import shiba from "../../assets/shiba/logo.svg";
 
   let { oncomplete }: { oncomplete: (account: Account) => void } = $props();
 
@@ -311,8 +311,8 @@
   .mascot {
     display: block;
     width: 120px;
-    height: 135px;
-    margin: -24px 0 12px -8px;
+    height: 120px;
+    margin: -16px 0 12px -8px;
   }
   h1 {
     font-size: 44px;

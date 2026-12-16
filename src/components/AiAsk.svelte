@@ -190,7 +190,7 @@
             </div>
           {/if}
           {#if session.answer === ""}
-            <span class="thinking"><ShibaThinking />{slowStart.slow && !isAlive(session) ? t("ai.loading_model") : t("ai.thinking")}</span>
+            <span class="thinking"><ShibaThinking kind="ai" />{slowStart.slow && !isAlive(session) ? t("ai.loading_model") : t("ai.thinking")}</span>
           {:else}
             <div class="ai-text md-body" use:aiLinks>{@html mdLite(session.answer)}</div>
           {/if}

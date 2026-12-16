@@ -104,15 +104,14 @@ const COLS: &str = "id, name, email, company, phone, note";
 /// The phone number saved for this address, case aside.
 pub fn phone_of(conn: &Connection, email: &str) -> rusqlite::Result<Option<String>> {
     use rusqlite::OptionalExtension;
-    Ok(conn
-        .query_row(
-            "SELECT phone FROM pcg_contacts
+    conn.query_row(
+        "SELECT phone FROM pcg_contacts
              WHERE email = ?1 COLLATE NOCASE AND phone IS NOT NULL AND phone <> ''
              LIMIT 1",
-            [email.trim()],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?)
+        [email.trim()],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
 }
 
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Contact>> {

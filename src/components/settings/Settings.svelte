@@ -113,7 +113,6 @@
   // and shows no disclosure at all — it is already the answer to "whose name
   // and signature?" — and with several, the one in use starts open while the
   // rest stay folded, so five mailboxes can't push the panel off the screen.
-  let expandedAccountId = $state<string | null>(mail.account?.id ?? null);
   // Live edit buffers, keyed by account — committed on blur.
   const nameDraft = $state<Record<string, string>>({});
   const sigDraft = $state<Record<string, string>>({});
@@ -286,6 +285,7 @@
   async function chooseProviderTab(p: AiProvider) {
     providerTab = p;
     aiError = "";
+    changingKey = false;
     // Switching to an already-configured provider activates it.
     if (providerConfigured(p) && ai.provider !== p) {
       await api.setSetting("ai_provider", p);
@@ -824,12 +824,95 @@
     if (p.phase === "cancelled") return t("settings.import_stopped", { count: n(p.imported) });
     return t("settings.import_failed", { message: p.message ?? "" });
   }
+
+  // ---- Fork: the page is split into tabs, with a search over every setting ----
+  type Tab = "account" | "write" | "look" | "ai" | "about";
+  const TABS: Tab[] = ["account", "write", "look", "ai", "about"];
+  let tab = $state<Tab>("account");
+  let find = $state("");
+  /** The Claude-desktop connector is rare: folded away unless it is on. */
+  let showClaude = $state(false);
+  /** "Change key" shows the key field while the old key keeps working. */
+  let changingKey = $state(false);
+
+  function tabTitle(id: Tab): string {
+    return t(`settings.tab_${id}`);
+  }
+  function goTo(id: Tab) {
+    tab = id;
+    find = "";
+    addingAccount = false;
+  }
+
+  /** What the search box can find: the tab, the setting's name, and words
+   *  people type in any language (protocol names, English terms). */
+  const FIND_INDEX: [Tab, string, string][] = [
+    ["account", "settings.server", "server pop3 imap smtp port password 密碼 伺服器"],
+    ["account", "settings.pop3_keep", "keep days server pop3 delete 保留 天"],
+    ["account", "settings.directory", "ldap directory address book colleague 通訊錄"],
+    ["account", "settings.backup", "export mbox backup 匯出 備份"],
+    ["account", "settings.move_house", "import pst thunderbird outlook mbox eml 匯入"],
+    ["account", "settings.add_account", "add account 新增 帳號"],
+    ["account", "settings.remove_account", "remove disconnect delete account 刪除"],
+    ["write", "settings.sender_name", "name from sender 名字"],
+    ["write", "settings.signature", "signature 簽名"],
+    ["write", "settings.write_undo", "undo send recall attachment 復原 撤回 附件"],
+    ["look", "settings.language", "language bahasa 語言 中文 english"],
+    ["look", "settings.theme", "theme dark light color 主題 深色 淺色"],
+    ["look", "settings.group_threads", "thread conversation group 對話"],
+    ["look", "settings.images", "images remote tracking pictures 圖片"],
+    ["look", "settings.autostart", "startup autostart windows boot 開機"],
+    ["look", "settings.notifications", "notifications notify sound 通知"],
+    ["ai", "settings.ai_service", "ai claude groq openai ollama openrouter provider"],
+    ["ai", "settings.ai_key", "api key token 金鑰"],
+    ["ai", "settings.ai_model", "model 模型 sonnet opus haiku qwen"],
+    ["ai", "settings.ai_style", "style tone formal 風格"],
+    ["ai", "settings.ai_name", "name 名字 sign"],
+    ["ai", "settings.ai_instructions", "instructions prompt rules 指示"],
+    ["ai", "settings.claude_connector", "mcp claude desktop connector 進階"],
+    ["about", "settings.updates", "update version 更新 版本"],
+  ];
+  const findHits = $derived.by(() => {
+    const words = find.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return [];
+    return FIND_INDEX.map(([tab, key, extra]) => ({ tab, label: t(key), extra }))
+      .filter((h) => {
+        const hay = `${h.label} ${tabTitle(h.tab)} ${h.extra}`.toLowerCase();
+        return words.every((w) => hay.includes(w));
+      });
+  });
+
+  /** One line on how a mailbox is doing, for its card. */
+  function statusOf(a: Account): { kind: string; text: string; title: string } | null {
+    if (isArchive(a)) return null;
+    const s = mail.accountStatus(a.id);
+    if (s.state === "syncing") return { kind: "busy", text: t("sync.syncing"), title: "" };
+    if (s.state === "error") return { kind: "bad", text: t("settings.status_error"), title: s.message ?? "" };
+    if (s.state === "offline") return { kind: "bad", text: t("settings.status_offline"), title: s.message ?? "" };
+    if (s.checkedAt === null) return null;
+    const time = new Date(s.checkedAt).toLocaleTimeString(getLocale(), { hour: "numeric", minute: "2-digit" });
+    return { kind: "ok", text: t("settings.status_ok", { time }), title: "" };
+  }
+
+  async function saveAiKeyAndClose() {
+    await saveAiKey();
+    if (!aiError) changingKey = false;
+  }
+  async function saveCustomAndClose() {
+    await saveCustom();
+    if (!aiError) changingKey = false;
+  }
 </script>
 
-<!-- A binary on/off setting: label on the left, sliding switch on the right. -->
-{#snippet toggleRow(label: string, on: boolean, toggle: () => void)}
-  <div class="toggle-row">
-    <span class="microlabel">{label}</span>
+<!-- One setting: a bold name with a one-line hint on the left, its value in
+     the middle, the action on the right. -->
+{#snippet toggleRow(label: string, on: boolean, toggle: () => void, hint?: string)}
+  <div class="srow">
+    <div class="slabel">
+      <span class="sname">{label}</span>
+      {#if hint}<span class="shint">{hint}</span>{/if}
+    </div>
+    <div class="sval"></div>
     <button
       type="button"
       class="switch"
@@ -877,51 +960,107 @@
   {/if}
 {/snippet}
 
+{#snippet tabIcon(id: Tab)}
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    {#if id === "account"}
+      <circle cx="8" cy="5.5" r="2.8" /><path d="M2.5 14c.6-3 2.8-4.6 5.5-4.6s4.9 1.6 5.5 4.6" />
+    {:else if id === "write"}
+      <path d="M10.5 2.5l3 3L6 13H3v-3z" /><path d="M9 4l3 3" />
+    {:else if id === "look"}
+      <circle cx="8" cy="8" r="6" /><path d="M8 2a6 6 0 0 0 0 12z" fill="currentColor" stroke="none" />
+    {:else if id === "ai"}
+      <path d="M8 1.8l1.5 4.7 4.7 1.5-4.7 1.5L8 14.2l-1.5-4.7L1.8 8l4.7-1.5z" />
+    {:else}
+      <circle cx="8" cy="8" r="6" /><path d="M8 7.2v4M8 4.8v.1" />
+    {/if}
+  </svg>
+{/snippet}
+
 <div class="overlay" use:backdropClose={onclose}>
   <div class="panel">
-    <header>
+    <nav class="side" aria-label={t("settings.title")}>
       <h2>{t("settings.title")}</h2>
+      <label class="find">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5" /><path d="M10.5 10.5L14 14" /></svg>
+        <input
+          bind:value={find}
+          placeholder={t("settings.find_ph")}
+          spellcheck="false"
+          onkeydown={(e) => {
+            if (e.key === "Enter" && findHits.length > 0) goTo(findHits[0].tab);
+            if (e.key === "Escape" && find) {
+              e.stopPropagation();
+              find = "";
+            }
+          }}
+        />
+      </label>
+      {#if find.trim()}
+        <div class="hits">
+          {#each findHits as hit (hit.label + hit.tab)}
+            <button class="hit" onclick={() => goTo(hit.tab)}>
+              <span class="hit-name">{hit.label}</span>
+              <span class="hit-where">{tabTitle(hit.tab)}</span>
+            </button>
+          {:else}
+            <div class="dim no-hits">{t("settings.find_none")}</div>
+          {/each}
+        </div>
+      {:else}
+        {#each TABS as id (id)}
+          <button class="tab-btn" class:active={tab === id} class:ai-tab={id === "ai"} onclick={() => goTo(id)}>
+            {@render tabIcon(id)}
+            {tabTitle(id)}
+          </button>
+        {/each}
+      {/if}
+    </nav>
+
+    <div class="main">
       <button class="close" onclick={onclose} aria-label={t("settings.close")}>
         <svg width="11" height="11" viewBox="0 0 10 10"><path d="M0 0L10 10M10 0L0 10" stroke="currentColor" stroke-width="1.2" /></svg>
       </button>
-    </header>
+      <div class="body">
+        {#if addingAccount}
+          <section class="add-account">
+            <button class="ghost" onclick={() => (addingAccount = false)}>
+              ← {t("settings.back")}
+            </button>
+            <h3 class="add-title">{t("onb.connect_title")}</h3>
+            <ConnectForm onconnected={(account) => void accountConnected(account)} />
+          </section>
+        {:else}
+          <header class="page">
+            <h3>{tabTitle(tab)}</h3>
+            <p class="lead">{t(`settings.lead_${tab}`)}</p>
+          </header>
 
-    <div class="body">
-      {#if addingAccount}
-      <section class="add-account">
-        <button class="ghost" onclick={() => (addingAccount = false)}>
-          ← {t("settings.back")}
-        </button>
-        <h3 class="add-title">{t("onb.connect_title")}</h3>
-        <ConnectForm onconnected={(account) => void accountConnected(account)} />
-      </section>
-      {:else}
-      {#if mail.accounts.length > 0}
-        <section>
-          <div class="microlabel">{t("settings.account")}</div>
-          {#each mail.accounts as account (account.id)}
-            {@const archive = isArchive(account)}
-            <!-- An imported archive sends nothing: no sender name or signature. -->
-            {@const open = !archive && (mail.accounts.length === 1 || expandedAccountId === account.id)}
-            <div class="row">
-              {#if archive}
-                <span class="avatar" aria-hidden="true">
-                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 3h12v3H2V3zm1 3v7h10V6M6.5 9h3" /></svg>
-                </span>
-              {:else}
-                <span class="avatar">{account.email.charAt(0).toUpperCase()}</span>
-              {/if}
-              <div class="grow">
-                <div class="strong">
-                  {account.displayName || account.email}
-                  {#if mail.accounts.length > 1 && account.id === mail.account?.id}
-                    <span class="active-mark microlabel">{t("settings.active")}</span>
+          {#if tab === "account"}
+            {#each mail.accounts as account (account.id)}
+              {@const archive = isArchive(account)}
+              {@const status = statusOf(account)}
+              <div class="card">
+                <div class="acct-head">
+                  {#if archive}
+                    <span class="avatar" aria-hidden="true">
+                      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M2 3h12v3H2V3zm1 3v7h10V6M6.5 9h3" /></svg>
+                    </span>
+                  {:else}
+                    <span class="avatar">{account.email.charAt(0).toUpperCase()}</span>
+                  {/if}
+                  <div class="grow">
+                    <div class="strong">
+                      {account.displayName || account.email}
+                      {#if mail.accounts.length > 1 && account.id === mail.account?.id}
+                        <span class="active-mark microlabel">{t("settings.active")}</span>
+                      {/if}
+                    </div>
+                    <div class="dim">{account.displayName ? account.email : archive ? t("settings.archive") : account.email}</div>
+                  </div>
+                  {#if status}
+                    <span class="status {status.kind}" title={status.title}>● {status.text}</span>
                   {/if}
                 </div>
-                <!-- Once a name is known it takes the top line, and the address
-                     becomes the identifying detail; the host moves into the
-                     panel below, where it is still one click away. -->
-                <div class="dim">{account.displayName ? account.email : account.imapHost}</div>
                 {#if exportsState[account.id]}
                   {@const ex = exportsState[account.id]}
                   <div class="dim export-line" class:error-line={ex.error}>
@@ -929,7 +1068,7 @@
                   </div>
                 {/if}
                 {#if imports[account.id]}
-                  <div class="dim">
+                  <div class="dim export-line">
                     {importLine(imports[account.id])}
                     {#if imports[account.id].phase === "running"}
                       <button class="import-stop" onclick={() => void api.cancelPstImport(account.id)}>
@@ -938,144 +1077,115 @@
                     {/if}
                   </div>
                 {/if}
-              </div>
-              {#if confirmingRemoveId === account.id}
-                <button class="danger" onclick={() => removeAccount(account.id)}>
-                  {archive ? t("settings.confirm_remove_archive") : t("settings.confirm_remove")}
-                </button>
-                <button class="ghost" onclick={() => (confirmingRemoveId = null)}>{t("settings.cancel")}</button>
-              {:else}
-                {#if isLocalMailbox(account)}
-                  <button
-                    class="ghost"
-                    onclick={() => void exportMbox(account)}
-                    disabled={exportsState[account.id]?.busy || imports[account.id]?.phase === "running"}
-                    title={t("settings.export_mbox_hint")}
-                  >
-                    {t("settings.export_mbox")}
-                  </button>
-                {/if}
-                <button class="ghost" onclick={() => (confirmingRemoveId = account.id)}>
-                  {archive ? t("settings.remove_archive") : t("settings.remove_account")}
-                </button>
-                {#if mail.accounts.length > 1 && !archive}
-                  <button
-                    class="ghost chevron"
-                    class:open
-                    aria-expanded={open}
-                    aria-label={t("settings.sender_name")}
-                    onclick={() => (expandedAccountId = open ? null : account.id)}
-                  >▾</button>
-                {/if}
-              {/if}
-            </div>
-            {#if confirmingRemoveId === account.id}
-              <div class="warn">
-                {archive ? t("settings.remove_archive_confirm") : t("settings.remove_confirm")}
-              </div>
-            {:else if open}
-              <div class="identity">
-                <label class="writer-field">
-                  <span class="microlabel">{t("settings.sender_name")}</span>
-                  <input
-                    value={nameOf(account)}
-                    oninput={(e) => (nameDraft[account.id] = e.currentTarget.value)}
-                    onblur={() => void saveIdentity(account)}
-                    placeholder={account.email.split("@")[0]}
-                    spellcheck="false"
-                  />
-                  <span class="dim hint">{t("settings.sender_name_hint")}</span>
-                </label>
-                <label class="writer-field">
-                  <span class="microlabel">{t("settings.signature")}</span>
-                  <textarea
-                    rows="3"
-                    value={sigOf(account)}
-                    oninput={(e) => (sigDraft[account.id] = e.currentTarget.value)}
-                    onblur={() => void saveIdentity(account)}
-                    placeholder={t("settings.signature_ph")}
-                  ></textarea>
-                  <span class="dim hint">{t("settings.signature_hint")}</span>
-                </label>
-                {#if account.authKind === "password" && serverEdit?.id === account.id}
-                  <form class="servers" onsubmit={saveServers}>
-                    <label class="wide">
-                      <span class="microlabel">{t("onb.username")}</span>
-                      <input bind:value={serverEdit.imapUser} placeholder={account.email} spellcheck="false" autocomplete="off" />
-                    </label>
-                    <label>
-                      <span class="microlabel">
-                        {t(account.provider === "pop3" ? "onb.pop3_host" : "onb.imap_host")}
-                      </span>
-                      <input bind:value={serverEdit.imapHost} spellcheck="false" required />
-                    </label>
-                    <label class="narrow">
-                      <span class="microlabel">{t("onb.port")}</span>
-                      <input type="number" bind:value={serverEdit.imapPort} required />
-                    </label>
-                    <label>
-                      <span class="microlabel">{t("onb.smtp_host")}</span>
-                      <input bind:value={serverEdit.smtpHost} spellcheck="false" required />
-                    </label>
-                    <label class="narrow">
-                      <span class="microlabel">{t("onb.port")}</span>
-                      <input type="number" bind:value={serverEdit.smtpPort} required />
-                    </label>
-                    <label class="wide">
-                      <span class="microlabel">{t("onb.password")}</span>
-                      <input
-                        type="password"
-                        bind:value={serverEdit.password}
-                        placeholder={t("settings.server_password_keep")}
-                        autocomplete="off"
-                      />
-                    </label>
-                    {#if serverEdit.error}
-                      <div class="wide error-line">{serverEdit.error}</div>
-                    {/if}
-                    <div class="wide server-actions">
-                      <button type="submit" disabled={serverEdit.busy}>
-                        {serverEdit.busy ? t("onb.connecting") : t("settings.server_save")}
-                      </button>
-                      <button type="button" class="ghost" onclick={() => (serverEdit = null)}>
-                        {t("settings.cancel")}
-                      </button>
+
+                {#if !archive}
+                  <div class="srow server">
+                    <div class="slabel">
+                      <span class="sname">{t("settings.server")}</span>
+                      <span class="shint">{t("settings.server_hint")}</span>
                     </div>
-                  </form>
-                {:else}
-                  <div class="dim host">
-                    {account.imapHost}
-                    {#if account.authKind === "password"}
-                      <button class="linkish" onclick={() => editServers(account)}>
-                        {t("settings.server_edit")}
-                      </button>
+                    <div class="sval mono">
+                      {account.imapHost}
+                      <span class="dim">（{account.provider === "pop3" ? "POP3" : "IMAP"} / SMTP）</span>
+                    </div>
+                    {#if account.authKind === "password" && serverEdit?.id !== account.id}
+                      <button class="ghost" onclick={() => editServers(account)}>{t("settings.change")}</button>
                     {/if}
                   </div>
-                {/if}
-                {#if account.provider === "pop3"}
-                  <div class="writer-field keep">
-                    <span class="microlabel">{t("settings.pop3_keep")}</span>
-                    <div class="chips">
-                      {#each KEEP_CHOICES as days (String(days))}
-                        <button
-                          class="chip"
-                          class:active={(keepDays[account.id] ?? null) === days}
-                          aria-pressed={(keepDays[account.id] ?? null) === days}
-                          onclick={() => void chooseKeepDays(account.id, days)}
-                        >
-                          {keepLabel(days)}
+                  {#if account.authKind === "password" && serverEdit?.id === account.id}
+                    <form class="servers" onsubmit={saveServers}>
+                      <label class="wide">
+                        <span class="microlabel">{t("onb.username")}</span>
+                        <input bind:value={serverEdit.imapUser} placeholder={account.email} spellcheck="false" autocomplete="off" />
+                      </label>
+                      <label>
+                        <span class="microlabel">
+                          {t(account.provider === "pop3" ? "onb.pop3_host" : "onb.imap_host")}
+                        </span>
+                        <input bind:value={serverEdit.imapHost} spellcheck="false" required />
+                      </label>
+                      <label class="narrow">
+                        <span class="microlabel">{t("onb.port")}</span>
+                        <input type="number" bind:value={serverEdit.imapPort} required />
+                      </label>
+                      <label>
+                        <span class="microlabel">{t("onb.smtp_host")}</span>
+                        <input bind:value={serverEdit.smtpHost} spellcheck="false" required />
+                      </label>
+                      <label class="narrow">
+                        <span class="microlabel">{t("onb.port")}</span>
+                        <input type="number" bind:value={serverEdit.smtpPort} required />
+                      </label>
+                      <label class="wide">
+                        <span class="microlabel">{t("onb.password")}</span>
+                        <input
+                          type="password"
+                          bind:value={serverEdit.password}
+                          placeholder={t("settings.server_password_keep")}
+                          autocomplete="off"
+                        />
+                      </label>
+                      {#if serverEdit.error}
+                        <div class="wide error-line">{serverEdit.error}</div>
+                      {/if}
+                      <div class="wide server-actions">
+                        <button type="submit" disabled={serverEdit.busy}>
+                          {serverEdit.busy ? t("onb.connecting") : t("settings.server_save")}
                         </button>
-                      {/each}
+                        <button type="button" class="ghost" onclick={() => (serverEdit = null)}>
+                          {t("settings.cancel")}
+                        </button>
+                      </div>
+                    </form>
+                  {/if}
+
+                  {#if account.provider === "pop3"}
+                    <div class="srow keep">
+                      <div class="slabel">
+                        <span class="sname">{t("settings.pop3_keep")}</span>
+                        <span class="shint">{t("settings.pop3_keep_short")}</span>
+                      </div>
+                      <div class="sval">
+                        <div class="chips" title={t("settings.pop3_keep_hint")}>
+                          {#each KEEP_CHOICES as days (String(days))}
+                            <button
+                              class="chip"
+                              class:active={(keepDays[account.id] ?? null) === days}
+                              aria-pressed={(keepDays[account.id] ?? null) === days}
+                              onclick={() => void chooseKeepDays(account.id, days)}
+                            >
+                              {keepLabel(days)}
+                            </button>
+                          {/each}
+                        </div>
+                      </div>
                     </div>
-                    <span class="dim hint">{t("settings.pop3_keep_hint")}</span>
-                  </div>
-                {/if}
-                {#if directories[account.id]}
-                  {@const dir = directories[account.id]}
-                  <div class="writer-field directory">
-                    <span class="microlabel">{t("settings.directory")}</span>
+                  {/if}
+
+                  {#if directories[account.id]}
+                    {@const dir = directories[account.id]}
+                    <div class="srow directory">
+                      <div class="slabel">
+                        <span class="sname">{t("settings.directory")}</span>
+                        <span class="shint">{t("settings.directory_short")}</span>
+                      </div>
+                      <div class="sval">
+                        {#if dir.settings}
+                          <span class="ok-text">● {t("settings.directory_on")}</span>
+                          <span class="dim mono"> · {dir.settings.host}</span>
+                          {#if dirDone[account.id]}<div class="dim">{dirDone[account.id]}</div>{/if}
+                        {:else}
+                          <span class="dim">{t("settings.directory_none")}</span>
+                        {/if}
+                      </div>
+                      {#if dirEdit?.id !== account.id}
+                        <button class="ghost" onclick={() => editDirectory(account)}>
+                          {dir.settings ? t("settings.change") : t("settings.directory_add")}
+                        </button>
+                      {/if}
+                    </div>
                     {#if dirEdit?.id === account.id}
-                      <form class="servers" onsubmit={saveDirectory}>
+                      <form class="servers directory-form" onsubmit={saveDirectory}>
                         <label>
                           <span class="microlabel">{t("settings.directory_host")}</span>
                           <input bind:value={dirEdit.host} spellcheck="false" required />
@@ -1125,477 +1235,575 @@
                           {/if}
                         </div>
                       </form>
-                    {:else if dir.settings}
-                      <div class="dim host">
-                        {dir.settings.host} · {dir.settings.bindUser}
-                        <button class="linkish" onclick={() => editDirectory(account)}>
-                          {t("settings.directory_edit")}
-                        </button>
+                    {/if}
+                  {/if}
+                {/if}
+
+                {#if isLocalMailbox(account)}
+                  <div class="srow">
+                    <div class="slabel">
+                      <span class="sname">{t("settings.backup")}</span>
+                      <span class="shint">{t("settings.backup_hint")}</span>
+                    </div>
+                    <div class="sval"></div>
+                    <button
+                      class="ghost"
+                      onclick={() => void exportMbox(account)}
+                      disabled={exportsState[account.id]?.busy || imports[account.id]?.phase === "running"}
+                      title={t("settings.export_mbox_hint")}
+                    >
+                      {t("settings.export_mbox")}
+                    </button>
+                  </div>
+                {/if}
+              </div>
+            {/each}
+
+            <div class="card">
+              <div class="srow">
+                <div class="slabel">
+                  <span class="sname">{t("settings.move_house")}</span>
+                  <span class="shint">{t("settings.move_house_hint")}</span>
+                </div>
+                <div class="sval"></div>
+                <div class="acts">
+                  <button class="ghost" onclick={() => importPst()} disabled={importBusy} title={t("settings.import_pst")}>
+                    {t("settings.import_file")}
+                  </button>
+                  <button class="ghost" onclick={() => importPst(true)} disabled={importBusy} title={t("settings.import_folder")}>
+                    {t("settings.import_dir")}
+                  </button>
+                </div>
+              </div>
+              {#if importError}
+                <div class="warn">{importError}</div>
+              {/if}
+              <div class="srow">
+                <div class="slabel">
+                  <span class="sname">{t("settings.more_accounts")}</span>
+                </div>
+                <div class="sval"></div>
+                <button class="ghost" onclick={() => (addingAccount = true)}>＋ {t("settings.add_account")}</button>
+              </div>
+            </div>
+
+            <div class="rare">
+              {#each mail.accounts as account (account.id)}
+                {@const archive = isArchive(account)}
+                {#if confirmingRemoveId === account.id}
+                  <div class="confirm">
+                    <div class="warn">
+                      {archive ? t("settings.remove_archive_confirm") : t("settings.remove_confirm")}
+                    </div>
+                    <div class="acts">
+                      <button class="danger" onclick={() => removeAccount(account.id)}>
+                        {archive ? t("settings.confirm_remove_archive") : t("settings.confirm_remove")}
+                      </button>
+                      <button class="ghost" onclick={() => (confirmingRemoveId = null)}>{t("settings.cancel")}</button>
+                    </div>
+                  </div>
+                {:else}
+                  <button class="rare-link" onclick={() => (confirmingRemoveId = account.id)}>
+                    {archive ? t("settings.remove_archive") : t("settings.remove_account")}{mail.accounts.length > 1
+                      ? `：${account.displayName || account.email}`
+                      : ""} ›
+                  </button>
+                {/if}
+              {/each}
+            </div>
+          {:else if tab === "write"}
+            {#each mail.accounts.filter((a) => !isArchive(a)) as account (account.id)}
+              <div class="card">
+                {#if mail.accounts.filter((a) => !isArchive(a)).length > 1}
+                  <div class="card-title">{account.email}</div>
+                {/if}
+                <div class="srow">
+                  <div class="slabel">
+                    <span class="sname">{t("settings.sender_name")}</span>
+                    <span class="shint">{t("settings.sender_name_hint")}</span>
+                  </div>
+                  <div class="sval">
+                    <input
+                      value={nameOf(account)}
+                      oninput={(e) => (nameDraft[account.id] = e.currentTarget.value)}
+                      onblur={() => void saveIdentity(account)}
+                      placeholder={account.email.split("@")[0]}
+                      spellcheck="false"
+                      aria-label={t("settings.sender_name")}
+                    />
+                  </div>
+                </div>
+                <div class="srow top">
+                  <div class="slabel">
+                    <span class="sname">{t("settings.signature")}</span>
+                    <span class="shint">{t("settings.signature_hint")}</span>
+                  </div>
+                  <div class="sval">
+                    <textarea
+                      rows="3"
+                      value={sigOf(account)}
+                      oninput={(e) => (sigDraft[account.id] = e.currentTarget.value)}
+                      onblur={() => void saveIdentity(account)}
+                      placeholder={t("settings.signature_ph")}
+                      aria-label={t("settings.signature")}
+                    ></textarea>
+                  </div>
+                </div>
+              </div>
+            {/each}
+            <p class="dim note">{t("settings.write_note")}</p>
+          {:else if tab === "look"}
+            <div class="card">
+              <div class="srow">
+                <div class="slabel"><span class="sname">{t("settings.language")}</span></div>
+                <div class="sval">
+                  <select
+                    value={getLocale()}
+                    onchange={(e) => chooseLocale(e.currentTarget.value as Locale)}
+                    aria-label={t("settings.language")}
+                  >
+                    {#each LOCALES as l (l.code)}
+                      <option value={l.code}>{l.label}</option>
+                    {/each}
+                  </select>
+                </div>
+              </div>
+              <div class="srow top">
+                <div class="slabel"><span class="sname">{t("settings.theme")}</span></div>
+                <div class="sval">
+                  <div class="theme-row">
+                    {#each ["light" as Lightness, "dark" as Lightness] as light (light)}
+                      {#each ["cold" as Temperature, "warm" as Temperature] as temp (temp)}
+                        {@const p = THEME_PREVIEWS[`${temp}-${light}`]}
+                        {@const selected = ui.temperature === temp && ui.lightness === light}
+                        <div class="theme-pick">
+                          <button
+                            class="cell"
+                            class:selected
+                            style:--p-bg={p.bg}
+                            style:--p-surface={p.surface}
+                            style:--p-text={p.text}
+                            style:--p-accent={p.accent}
+                            style:--p-accent-soft={p.accentSoft}
+                            style:--p-accent-border={p.accentBorder}
+                            style:--p-line={p.line}
+                            style:--p-line-2={p.line2}
+                            onclick={() => setTheme(temp, light)}
+                            aria-label={`${t(`theme.${temp}`)} · ${t(`theme.${light}`)}`}
+                            aria-pressed={selected}
+                          >
+                            <span class="preview">
+                              <span class="p-sidebar">
+                                <span class="p-dot"></span>
+                                <span class="p-bar"></span>
+                                <span class="p-bar short"></span>
+                              </span>
+                              <span class="p-main">
+                                <span class="p-title"></span>
+                                <span class="p-line"></span>
+                                <span class="p-line short"></span>
+                                <span class="p-pill"></span>
+                              </span>
+                            </span>
+                            {#if selected}
+                              <span class="check" aria-hidden="true">
+                                <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.5L5 9l4.5-5.5" /></svg>
+                              </span>
+                            {/if}
+                          </button>
+                          <span class="theme-name">{t(`theme.${light}`)} · {t(`theme.${temp}`)}</span>
+                        </div>
+                      {/each}
+                    {/each}
+                  </div>
+                </div>
+              </div>
+              {@render toggleRow(t("settings.group_threads"), groupThreads === "on", () =>
+                setGroupThreads(groupThreads === "on" ? "off" : "on"),
+                t("settings.group_threads_hint"),
+              )}
+              <div class="srow">
+                <div class="slabel">
+                  <span class="sname">{t("settings.images")}</span>
+                  <span class="shint">{t("settings.images_hint")}</span>
+                </div>
+                <div class="sval">
+                  <div class="chips">
+                    <button class="chip" class:active={imagesPolicy === "block"} onclick={() => setImages("block")}>
+                      {t("settings.images_block")}
+                    </button>
+                    <button class="chip" class:active={imagesPolicy === "always"} onclick={() => setImages("always")}>
+                      {t("settings.images_always")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="card">
+              {@render toggleRow(t("settings.autostart"), autostart, () => setAutostart(!autostart), t("settings.autostart_hint"))}
+              {@render toggleRow(t("settings.notifications"), notifications === "on", () =>
+                setNotifications(notifications === "on" ? "off" : "on"),
+                t("settings.notifications_hint"),
+              )}
+            </div>
+          {:else if tab === "ai"}
+            <div class="card ai-card">
+              <div class="srow">
+                <div class="slabel"><span class="sname ai-name">{t("settings.ai_service")}</span></div>
+                <div class="sval">
+                  <div class="chips">
+                    <button class="chip" class:active={providerTab === "anthropic"} onclick={() => chooseProviderTab("anthropic")}>
+                      Claude
+                    </button>
+                    <button class="chip" class:active={providerTab === "custom"} onclick={() => chooseProviderTab("custom")}>
+                      {t("settings.provider_other")}
+                    </button>
+                    <button class="chip" class:active={providerTab === "openrouter"} onclick={() => chooseProviderTab("openrouter")}>
+                      OpenRouter
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {#if tabHasKey && !changingKey}
+                <div class="srow">
+                  <div class="slabel"><span class="sname ai-name">{t("settings.ai_status")}</span></div>
+                  <div class="sval">
+                    <span class="ok-text">
+                      ● {providerTab === "custom"
+                        ? t("settings.ai_key_present_custom") + (customHost ? ` · ${customHost}` : "")
+                        : providerTab === "openrouter"
+                          ? t("settings.ai_key_present_or")
+                          : t("settings.ai_key_present")}
+                    </span>
+                  </div>
+                  <div class="acts">
+                    <button class="ghost" onclick={() => (changingKey = true)}>{t("settings.ai_change_key")}</button>
+                    <button class="ghost quiet" onclick={removeAiKey}>{t("settings.ai_key_remove")}</button>
+                  </div>
+                </div>
+                <div class="srow top">
+                  <div class="slabel"><span class="sname ai-name">{t("settings.ai_model")}</span></div>
+                  <div class="sval">
+                    {#if providerTab === "anthropic"}
+                      <select value={model} onchange={(e) => setModel(e.currentTarget.value)} aria-label={t("settings.ai_model")}>
+                        {#each MODELS as m (m.id)}
+                          <option value={m.id}>{t(m.labelKey)}</option>
+                        {/each}
+                      </select>
+                    {:else if providerTab === "custom"}
+                      <div class="models">
+                        {@render ollamaChips(true)}
+                        <input
+                          bind:value={customModel}
+                          onblur={saveCustomModel}
+                          onkeydown={(e) => e.key === "Enter" && saveCustomModel()}
+                          placeholder={t("settings.custom_model_ph")}
+                          spellcheck="false"
+                          autocomplete="off"
+                          aria-label={t("settings.custom_model")}
+                        />
                       </div>
-                      <span class="dim hint">{dirDone[account.id] ?? t("settings.directory_hint")}</span>
                     {:else}
-                      <div class="dim host">
-                        <button class="linkish" onclick={() => editDirectory(account)}>
-                          {t("settings.directory_add")}
-                        </button>
+                      <div class="models">
+                        {#each OR_MODELS as m (m.id)}
+                          <button class="model" class:active={orModel === m.id} onclick={() => setOrModel(m.id)}>
+                            {m.label}
+                            <span class="model-slug">{m.id}</span>
+                          </button>
+                        {/each}
+                        <!-- Not a <label>: a click inside one is forwarded to the input,
+                             which would re-focus it and pop the list open again. -->
+                        <div class="writer-field or-custom" class:custom-active={!orIsPreset}>
+                          <label class="microlabel" for="or-model">{t("settings.or_custom")}</label>
+                          <input
+                            id="or-model"
+                            bind:value={orCustom}
+                            oninput={orCustomInput}
+                            onfocus={orCustomInput}
+                            onblur={saveOrCustom}
+                            onkeydown={orCustomKeydown}
+                            placeholder={orIsPreset ? t("settings.or_custom_ph") : orModel}
+                            spellcheck="false"
+                            autocomplete="off"
+                            role="combobox"
+                            aria-expanded={orCustomOpen && orSuggestions.length > 0}
+                            aria-controls="or-suggestions"
+                          />
+                          {#if orCustomOpen && orSuggestions.length > 0}
+                            <div class="or-suggestions" id="or-suggestions" role="listbox">
+                              {#each orSuggestions as m, i (m.id)}
+                                <button
+                                  class="or-suggestion"
+                                  class:highlight={i === orHighlight}
+                                  role="option"
+                                  aria-selected={i === orHighlight}
+                                  onmouseenter={() => (orHighlight = i)}
+                                  onmousedown={(e) => e.preventDefault()}
+                                  onclick={() => setOrModel(m.id)}
+                                >
+                                  {m.name}
+                                  <span class="model-slug">{m.id}</span>
+                                </button>
+                              {/each}
+                            </div>
+                          {:else if orCustomUnknown}
+                            <span class="dim hint">{t("settings.or_custom_unknown")}</span>
+                          {/if}
+                        </div>
                       </div>
                     {/if}
                   </div>
+                </div>
+              {:else if providerTab === "custom"}
+                <div class="custom-form">
+                  <label class="writer-field">
+                    <span class="microlabel">{t("settings.custom_base_url")}</span>
+                    <input
+                      bind:value={customBaseUrl}
+                      onblur={ollama.detect}
+                      placeholder={t("settings.custom_base_url_ph")}
+                      spellcheck="false"
+                      autocomplete="off"
+                    />
+                  </label>
+                  <label class="writer-field">
+                    <span class="microlabel">{t("settings.custom_key")}</span>
+                    <input bind:value={customKey} onblur={ollama.detect} placeholder="sk-…" spellcheck="false" autocomplete="off" />
+                  </label>
+                  <label class="writer-field">
+                    <span class="microlabel">{t("settings.custom_model")}</span>
+                    <input bind:value={customModel} placeholder={t("settings.custom_model_ph")} spellcheck="false" autocomplete="off" />
+                  </label>
+                  {@render ollamaChips(false)}
+                  <div class="custom-save">
+                    {#if changingKey}
+                      <button class="ghost" onclick={() => (changingKey = false)}>{t("settings.cancel")}</button>
+                    {/if}
+                    <button
+                      class="ghost"
+                      disabled={aiBusy || !customBaseUrl.trim() || !customModel.trim()}
+                      onclick={() => void saveCustomAndClose()}
+                    >
+                      {t("onb.save")}
+                    </button>
+                  </div>
+                  <div class="dim key-hint">{t("settings.custom_hint")}</div>
+                  {#if aiError}
+                    <div class="warn">{aiError}</div>
+                  {/if}
+                </div>
+              {:else}
+                <div class="srow">
+                  <div class="slabel">
+                    <span class="sname ai-name">{t("settings.ai_key")}</span>
+                    <span class="shint">
+                      {#if providerTab === "openrouter"}
+                        <button class="key-link" onclick={() => openUrl("https://openrouter.ai/settings/keys")}>openrouter.ai</button>
+                      {:else}
+                        <button class="key-link" onclick={() => openUrl("https://console.anthropic.com/settings/keys")}>console.anthropic.com</button>
+                      {/if}
+                    </span>
+                  </div>
+                  <div class="sval">
+                    <input
+                      bind:value={aiKeyInput}
+                      placeholder={providerTab === "openrouter" ? "sk-or-…" : "sk-ant-…"}
+                      spellcheck="false"
+                      autocomplete="off"
+                      class="key-input"
+                      aria-label={t("settings.ai_key")}
+                    />
+                  </div>
+                  <div class="acts">
+                    {#if changingKey}
+                      <button class="ghost" onclick={() => (changingKey = false)}>{t("settings.cancel")}</button>
+                    {/if}
+                    <button class="ghost" disabled={aiBusy || !aiKeyInput.trim()} onclick={() => void saveAiKeyAndClose()}>
+                      {aiBusy ? t("onb.ai_verifying") : t("onb.save")}
+                    </button>
+                  </div>
+                </div>
+                {#if aiError}
+                  <div class="warn">{aiError}</div>
+                {/if}
+              {/if}
+            </div>
+
+            {#if tabHasKey}
+              <div class="card">
+                <div class="srow top">
+                  <div class="slabel">
+                    <span class="sname">{t("settings.ai_style")}</span>
+                  </div>
+                  <div class="sval">
+                    <div class="chips">
+                      {#each STYLES as style (style)}
+                        <button class="chip" class:active={aiStyle === style} onclick={() => setAiStyle(style)}>
+                          {t(`settings.style_${style}`)}
+                        </button>
+                      {/each}
+                      <button class="chip mine" class:active-mine={aiStyle === "mine"} onclick={chooseMyStyle}>
+                        ✦ {t("settings.style_mine")}
+                      </button>
+                    </div>
+                    {#if aiStyle === "mine"}
+                      <div class="mine-panel">
+                        {#if styleScanning}
+                          <div class="mine-progress">
+                            <span class="spinner"></span>
+                            {#if styleProgress}
+                              {t("settings.style_mine_scan")} {styleProgress.current}/{styleProgress.total}
+                            {:else if styleReasoning && !styleProfile}
+                              {t("ai.thinking")}
+                            {:else}
+                              {t("settings.style_mine_writing")}
+                            {/if}
+                          </div>
+                        {/if}
+                        <textarea
+                          bind:value={styleProfile}
+                          onblur={saveStyleProfile}
+                          readonly={styleScanning}
+                          rows="7"
+                          spellcheck="false"
+                          placeholder={styleScanning ? "" : t("settings.style_mine_ph")}
+                        ></textarea>
+                        {#if !styleScanning}
+                          <div class="mine-row">
+                            <span class="dim hint">{t("settings.style_mine_hint")}</span>
+                            <button class="ghost" onclick={scanStyle}>✦ {t("settings.style_mine_rescan")}</button>
+                          </div>
+                        {/if}
+                        {#if styleError}
+                          <div class="warn">{styleError}</div>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+                <div class="srow">
+                  <div class="slabel">
+                    <span class="sname">{t("settings.ai_name")}</span>
+                    <span class="shint">{t("settings.ai_name_hint")}</span>
+                  </div>
+                  <div class="sval">
+                    <input
+                      bind:value={aiName}
+                      onblur={saveAiName}
+                      placeholder={mail.account?.displayName || mail.account?.email.split("@")[0] || ""}
+                      spellcheck="false"
+                      aria-label={t("settings.ai_name")}
+                    />
+                  </div>
+                </div>
+                <div class="srow top">
+                  <div class="slabel">
+                    <span class="sname">{t("settings.ai_instructions")}</span>
+                    <span class="shint">{t("settings.ai_instructions_short")}</span>
+                  </div>
+                  <div class="sval">
+                    <textarea
+                      bind:value={aiInstructions}
+                      onblur={saveAiInstructions}
+                      placeholder={t("settings.ai_instructions_ph")}
+                      rows="3"
+                      spellcheck="false"
+                      aria-label={t("settings.ai_instructions")}
+                    ></textarea>
+                  </div>
+                </div>
+              </div>
+              <p class="dim note">
+                {providerTab === "custom"
+                  ? t("settings.ai_note_custom")
+                  : providerTab === "openrouter"
+                    ? t("settings.ai_note_or")
+                    : t("settings.ai_note")}
+              </p>
+            {/if}
+
+            <div class="rare">
+              <button class="rare-link" aria-expanded={showClaude} onclick={() => (showClaude = !showClaude)}>
+                {t("settings.advanced_claude")} {showClaude ? "‹" : "›"}
+              </button>
+            </div>
+            {#if showClaude || mcp?.enabled}
+              <div class="card">
+                {@render toggleRow(t("settings.claude_connector"), mcp?.enabled ?? false, () =>
+                  void setMcp(!(mcp?.enabled ?? false)),
+                  t("settings.claude_connector_hint"),
+                )}
+                {#if mcp?.enabled}
+                  {@render toggleRow(t("settings.claude_organize"), mcp.organize, () =>
+                    void setMcpOrganize(!mcp?.organize),
+                    t("settings.claude_organize_hint"),
+                  )}
+                  <div class="mcp-more">
+                    {#if mcp.claudeDesktopAdded}
+                      <div class="dim key-hint">{t("settings.claude_added")}</div>
+                    {:else if mcp.claudeDesktopFound}
+                      <button class="ghost" onclick={addToClaudeDesktop} disabled={mcpBusy}>
+                        + {t("settings.claude_add")}
+                      </button>
+                    {/if}
+                    <div class="dim key-hint">
+                      {t("settings.claude_code")}
+                      <button class="key-link" onclick={copyMcpCommand}>
+                        {mcpCopied ? t("settings.claude_copied") : t("settings.claude_copy")}
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+                {#if mcpError}
+                  <div class="warn">{mcpError}</div>
                 {/if}
               </div>
             {/if}
-          {/each}
-          <button class="ghost add-btn" onclick={() => (addingAccount = true)}>
-            + {t("settings.add_account")}
-          </button>
-          <button class="ghost add-btn" onclick={() => importPst()} disabled={importBusy}>
-            + {t("settings.import_pst")}
-          </button>
-          <button class="ghost add-btn" onclick={() => importPst(true)} disabled={importBusy}>
-            + {t("settings.import_folder")}
-          </button>
-          {#if importError}
-            <div class="dim">{importError}</div>
-          {/if}
-        </section>
-      {/if}
-
-      <section>
-        <div class="microlabel">{t("settings.language")}</div>
-        <div class="chips">
-          {#each LOCALES as l (l.code)}
-            <button
-              class="chip"
-              class:active={getLocale() === l.code}
-              onclick={() => chooseLocale(l.code)}
-            >
-              {l.label}
-            </button>
-          {/each}
-        </div>
-      </section>
-
-      <section>
-        <div class="microlabel">{t("settings.theme")}</div>
-        <div class="theme-matrix">
-          <!-- header row: temperature axis -->
-          <div></div>
-          <div class="axis">{t("theme.cold")}</div>
-          <div class="axis">{t("theme.warm")}</div>
-
-          {#each [{ light: "light" as Lightness }, { light: "dark" as Lightness }] as row (row.light)}
-            <div class="axis right">{t(`theme.${row.light}`)}</div>
-            {#each ["cold" as Temperature, "warm" as Temperature] as temp (temp)}
-              {@const p = THEME_PREVIEWS[`${temp}-${row.light}`]}
-              <button
-                class="cell"
-                class:selected={ui.temperature === temp && ui.lightness === row.light}
-                style:--p-bg={p.bg}
-                style:--p-surface={p.surface}
-                style:--p-text={p.text}
-                style:--p-accent={p.accent}
-                style:--p-accent-soft={p.accentSoft}
-                style:--p-accent-border={p.accentBorder}
-                style:--p-line={p.line}
-                style:--p-line-2={p.line2}
-                onclick={() => setTheme(temp, row.light)}
-                aria-label={`${t(`theme.${temp}`)} · ${t(`theme.${row.light}`)}`}
-                aria-pressed={ui.temperature === temp && ui.lightness === row.light}
-              >
-                <span class="preview">
-                  <span class="p-sidebar">
-                    <span class="p-dot"></span>
-                    <span class="p-bar"></span>
-                    <span class="p-bar short"></span>
-                  </span>
-                  <span class="p-main">
-                    <span class="p-title"></span>
-                    <span class="p-line"></span>
-                    <span class="p-line short"></span>
-                    <span class="p-pill"></span>
-                  </span>
-                </span>
-                {#if ui.temperature === temp && ui.lightness === row.light}
-                  <span class="check" aria-hidden="true">
-                    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.5L5 9l4.5-5.5" /></svg>
-                  </span>
-                {/if}
-              </button>
-            {/each}
-          {/each}
-        </div>
-      </section>
-
-      <section class="toggles">
-        {@render toggleRow(t("settings.autostart"), autostart, () => setAutostart(!autostart))}
-        {@render toggleRow(t("settings.notifications"), notifications === "on", () =>
-          setNotifications(notifications === "on" ? "off" : "on"),
-        )}
-        {@render toggleRow(t("settings.group_threads"), groupThreads === "on", () =>
-          setGroupThreads(groupThreads === "on" ? "off" : "on"),
-        )}
-      </section>
-
-      <section>
-        <div class="microlabel">{t("settings.images")}</div>
-        <div class="chips">
-          <button class="chip" class:active={imagesPolicy === "block"} onclick={() => setImages("block")}>
-            {t("settings.images_block")}
-          </button>
-          <button class="chip" class:active={imagesPolicy === "always"} onclick={() => setImages("always")}>
-            {t("settings.images_always")}
-          </button>
-        </div>
-      </section>
-
-      <section class="ai-section">
-        <div class="microlabel ai-label">✦ {t("settings.ai")}</div>
-
-        <div class="microlabel model-label">{t("settings.ai_provider")}</div>
-        <div class="tabs">
-          <button
-            class="tab"
-            class:active={providerTab === "anthropic"}
-            onclick={() => chooseProviderTab("anthropic")}
-          >
-            Claude · Anthropic
-          </button>
-          <button
-            class="tab"
-            class:active={providerTab === "openrouter"}
-            onclick={() => chooseProviderTab("openrouter")}
-          >
-            OpenRouter
-          </button>
-          <button
-            class="tab"
-            class:active={providerTab === "custom"}
-            onclick={() => chooseProviderTab("custom")}
-          >
-            {t("settings.provider_custom")}
-          </button>
-        </div>
-
-        {#if tabHasKey}
-          <div class="row">
-            <span class="ok">●</span>
-            <span class="grow">
-              {providerTab === "custom"
-                ? t("settings.ai_key_present_custom") + (customHost ? ` · ${customHost}` : "")
-                : providerTab === "openrouter"
-                  ? t("settings.ai_key_present_or")
-                  : t("settings.ai_key_present")}
-            </span>
-            <button class="ghost" onclick={removeAiKey}>{t("settings.ai_key_remove")}</button>
-          </div>
-          <div class="microlabel model-label">{t("settings.ai_model")}</div>
-          {#if providerTab === "anthropic"}
-            <div class="models">
-              {#each MODELS as m (m.id)}
-                <button class="model" class:active={model === m.id} onclick={() => setModel(m.id)}>
-                  {t(m.labelKey)}
-                </button>
-              {/each}
-            </div>
-          {:else if providerTab === "custom"}
-            <div class="models">
-              {@render ollamaChips(true)}
-              <label class="writer-field">
-                <span class="microlabel">{t("settings.custom_model")}</span>
-                <input
-                  bind:value={customModel}
-                  onblur={saveCustomModel}
-                  onkeydown={(e) => e.key === "Enter" && saveCustomModel()}
-                  placeholder={t("settings.custom_model_ph")}
-                  spellcheck="false"
-                  autocomplete="off"
-                />
-              </label>
-            </div>
           {:else}
-            <div class="models">
-              {#each OR_MODELS as m (m.id)}
-                <button
-                  class="model"
-                  class:active={orModel === m.id}
-                  onclick={() => setOrModel(m.id)}
-                >
-                  {m.label}
-                  <span class="model-slug">{m.id}</span>
-                </button>
-              {/each}
-              <!-- Not a <label>: a click inside one is forwarded to the input,
-                   which would re-focus it and pop the list open again. -->
-              <div class="writer-field or-custom" class:custom-active={!orIsPreset}>
-                <label class="microlabel" for="or-model">{t("settings.or_custom")}</label>
-                <input
-                  id="or-model"
-                  bind:value={orCustom}
-                  oninput={orCustomInput}
-                  onfocus={orCustomInput}
-                  onblur={saveOrCustom}
-                  onkeydown={orCustomKeydown}
-                  placeholder={orIsPreset ? t("settings.or_custom_ph") : orModel}
-                  spellcheck="false"
-                  autocomplete="off"
-                  role="combobox"
-                  aria-expanded={orCustomOpen && orSuggestions.length > 0}
-                  aria-controls="or-suggestions"
-                />
-                {#if orCustomOpen && orSuggestions.length > 0}
-                  <div class="or-suggestions" id="or-suggestions" role="listbox">
-                    {#each orSuggestions as m, i (m.id)}
-                      <button
-                        class="or-suggestion"
-                        class:highlight={i === orHighlight}
-                        role="option"
-                        aria-selected={i === orHighlight}
-                        onmouseenter={() => (orHighlight = i)}
-                        onmousedown={(e) => e.preventDefault()}
-                        onclick={() => setOrModel(m.id)}
-                      >
-                        {m.name}
-                        <span class="model-slug">{m.id}</span>
-                      </button>
-                    {/each}
+            <div class="card">
+              <div class="srow">
+                <div class="slabel">
+                  <span class="sname">{t("app.name")}</span>
+                  <span class="shint">{t("onb.footer")} · MIT</span>
+                </div>
+                <div class="sval mono">{appVersion ? `v${appVersion}` : ""}</div>
+                <button class="ghost" onclick={() => openUrl("https://github.com/fairy715/pcg_skim")}>GitHub</button>
+              </div>
+              {#if updater.checkable}
+                <div class="srow">
+                  <div class="slabel">
+                    <span class="sname">{t("settings.updates")}</span>
+                    <span class="shint">{t("settings.updates_hint")}</span>
                   </div>
-                {:else if orCustomUnknown}
-                  <span class="dim hint">{t("settings.or_custom_unknown")}</span>
-                {/if}
-              </div>
-            </div>
-          {/if}
-
-          <div class="microlabel model-label">{t("settings.ai_writer")}</div>
-          <div class="writer">
-            <label class="writer-field">
-              <span class="microlabel">{t("settings.ai_name")}</span>
-              <input
-                bind:value={aiName}
-                onblur={saveAiName}
-                placeholder={mail.account?.displayName ||
-                  mail.account?.email.split("@")[0] ||
-                  ""}
-                spellcheck="false"
-              />
-              <span class="dim hint">{t("settings.ai_name_hint")}</span>
-            </label>
-            <div class="writer-field">
-              <span class="microlabel">{t("settings.ai_style")}</span>
-              <div class="chips">
-                {#each STYLES as style (style)}
-                  <button
-                    class="chip"
-                    class:active={aiStyle === style}
-                    onclick={() => setAiStyle(style)}
-                  >
-                    {t(`settings.style_${style}`)}
-                  </button>
-                {/each}
-                <button
-                  class="chip mine"
-                  class:active-mine={aiStyle === "mine"}
-                  onclick={chooseMyStyle}
-                >
-                  ✦ {t("settings.style_mine")}
-                </button>
-              </div>
-
-              {#if aiStyle === "mine"}
-                <div class="mine-panel">
-                  {#if styleScanning}
-                    <div class="mine-progress">
-                      <span class="spinner"></span>
-                      {#if styleProgress}
-                        {t("settings.style_mine_scan")} {styleProgress.current}/{styleProgress.total}
-                      {:else if styleReasoning && !styleProfile}
-                        {t("ai.thinking")}
-                      {:else}
-                        {t("settings.style_mine_writing")}
-                      {/if}
-                    </div>
-                  {/if}
-                  <textarea
-                    bind:value={styleProfile}
-                    onblur={saveStyleProfile}
-                    readonly={styleScanning}
-                    rows="7"
-                    spellcheck="false"
-                    placeholder={styleScanning ? "" : t("settings.style_mine_ph")}
-                  ></textarea>
-                  {#if !styleScanning}
-                    <div class="mine-row">
-                      <span class="dim hint">{t("settings.style_mine_hint")}</span>
-                      <button class="ghost" onclick={scanStyle}>
-                        ✦ {t("settings.style_mine_rescan")}
-                      </button>
-                    </div>
-                  {/if}
-                  {#if styleError}
-                    <div class="warn">{styleError}</div>
+                  <div class="sval">
+                    {#if updater.status === "downloading"}
+                      <span class="dim">{t("update.downloading")}</span>
+                    {:else if updater.status === "installing"}
+                      <span class="dim">{t("update.installing")}</span>
+                    {:else if updateCheck === "current"}
+                      <span class="ok-text">● {t("settings.update_current")}</span>
+                    {:else if updateCheck === "failed"}
+                      <span class="dim">{t("settings.update_failed")}</span>
+                    {/if}
+                  </div>
+                  {#if updater.status === "ready"}
+                    <button class="ghost" onclick={() => updater.restart()}>{t("update.restart")}</button>
+                  {:else if updater.status === "available"}
+                    <button class="ghost" onclick={() => updater.download()}>
+                      {t("settings.update_get", { version: updater.version ?? "" })}
+                    </button>
+                  {:else if updater.status !== "downloading" && updater.status !== "installing"}
+                    <button class="ghost" disabled={updateCheck === "checking"} onclick={checkForUpdate}>
+                      {updateCheck === "checking" ? t("settings.update_checking") : t("settings.update_check")}
+                    </button>
                   {/if}
                 </div>
               {/if}
             </div>
-            <label class="writer-field">
-              <span class="microlabel">{t("settings.ai_instructions")}</span>
-              <textarea
-                bind:value={aiInstructions}
-                onblur={saveAiInstructions}
-                placeholder={t("settings.ai_instructions_ph")}
-                rows="3"
-                spellcheck="false"
-              ></textarea>
-            </label>
-          </div>
-
-          <div class="dim note">
-            {providerTab === "custom"
-              ? t("settings.ai_note_custom")
-              : providerTab === "openrouter"
-                ? t("settings.ai_note_or")
-                : t("settings.ai_note")}
-          </div>
-        {:else if providerTab === "custom"}
-          <div class="custom-form">
-            <label class="writer-field">
-              <span class="microlabel">{t("settings.custom_base_url")}</span>
-              <input
-                bind:value={customBaseUrl}
-                onblur={ollama.detect}
-                placeholder={t("settings.custom_base_url_ph")}
-                spellcheck="false"
-                autocomplete="off"
-              />
-            </label>
-            <label class="writer-field">
-              <span class="microlabel">{t("settings.custom_key")}</span>
-              <input
-                bind:value={customKey}
-                onblur={ollama.detect}
-                placeholder="sk-…"
-                spellcheck="false"
-                autocomplete="off"
-              />
-            </label>
-            <label class="writer-field">
-              <span class="microlabel">{t("settings.custom_model")}</span>
-              <input
-                bind:value={customModel}
-                placeholder={t("settings.custom_model_ph")}
-                spellcheck="false"
-                autocomplete="off"
-              />
-            </label>
-            {@render ollamaChips(false)}
-            <div class="custom-save">
-              <button
-                class="ghost"
-                disabled={aiBusy || !customBaseUrl.trim() || !customModel.trim()}
-                onclick={saveCustom}
-              >
-                {t("onb.save")}
-              </button>
-            </div>
-          </div>
-          <div class="dim key-hint">{t("settings.custom_hint")}</div>
-          {#if aiError}
-            <div class="warn">{aiError}</div>
-          {/if}
-        {:else}
-          <div class="row">
-            <input
-              bind:value={aiKeyInput}
-              placeholder={providerTab === "openrouter" ? "sk-or-…" : "sk-ant-…"}
-              spellcheck="false"
-              autocomplete="off"
-              class="key-input"
-            />
-            <button class="ghost" disabled={aiBusy || !aiKeyInput.trim()} onclick={saveAiKey}>
-              {aiBusy ? t("onb.ai_verifying") : t("onb.save")}
-            </button>
-          </div>
-          <div class="dim key-hint">
-            {t("onb.ai_no_key")}
-            {#if providerTab === "openrouter"}
-              <button class="key-link" onclick={() => openUrl("https://openrouter.ai/settings/keys")}>
-                openrouter.ai
-              </button>
-            {:else}
-              <button
-                class="key-link"
-                onclick={() => openUrl("https://console.anthropic.com/settings/keys")}
-              >
-                console.anthropic.com
-              </button>
-            {/if}
-          </div>
-          {#if aiError}
-            <div class="warn">{aiError}</div>
-          {/if}
-        {/if}
-      </section>
-
-      <section>
-        {@render toggleRow(t("settings.claude_connector"), mcp?.enabled ?? false, () =>
-          void setMcp(!(mcp?.enabled ?? false)),
-        )}
-        <div class="dim key-hint">{t("settings.claude_connector_hint")}</div>
-        {#if mcp?.enabled}
-          {@render toggleRow(t("settings.claude_organize"), mcp.organize, () =>
-            void setMcpOrganize(!mcp?.organize),
-          )}
-          <div class="dim key-hint">{t("settings.claude_organize_hint")}</div>
-          {#if mcp.claudeDesktopAdded}
-            <div class="dim key-hint">{t("settings.claude_added")}</div>
-          {:else if mcp.claudeDesktopFound}
-            <button class="ghost add-btn" onclick={addToClaudeDesktop} disabled={mcpBusy}>
-              + {t("settings.claude_add")}
-            </button>
-          {/if}
-          <div class="dim key-hint">
-            {t("settings.claude_code")}
-            <button class="key-link" onclick={copyMcpCommand}>
-              {mcpCopied ? t("settings.claude_copied") : t("settings.claude_copy")}
-            </button>
-          </div>
-        {/if}
-        {#if mcpError}
-          <div class="warn">{mcpError}</div>
-        {/if}
-      </section>
-
-      <div class="about microlabel">
-        {t("app.name")}{appVersion ? ` v${appVersion}` : ""} · {t("onb.footer")} · MIT ·
-        <button class="gh-link" onclick={() => openUrl("https://github.com/fairy715/pcg_skim")}>
-          GitHub
-        </button>
-        {#if updater.checkable}
-          ·
-          {#if updater.status === "downloading"}
-            <span>{t("update.downloading")}</span>
-          {:else if updater.status === "ready"}
-            <button class="gh-link" onclick={() => updater.restart()}>{t("update.restart")}</button>
-          {:else if updater.status === "installing"}
-            <span>{t("update.installing")}</span>
-          {:else if updater.status === "available"}
-            <button class="gh-link" onclick={() => updater.download()}>
-              {t("settings.update_get", { version: updater.version ?? "" })}
-            </button>
-          {:else}
-            <button class="gh-link" disabled={updateCheck === "checking"} onclick={checkForUpdate}>
-              {updateCheck === "checking"
-                ? t("settings.update_checking")
-                : updateCheck === "current"
-                  ? t("settings.update_current")
-                  : updateCheck === "failed"
-                    ? t("settings.update_failed")
-                    : t("settings.update_check")}
-            </button>
           {/if}
         {/if}
       </div>
-      {/if}
     </div>
   </div>
 </div>
@@ -1612,35 +1820,124 @@
     z-index: 100;
   }
   .panel {
-    width: 560px;
+    width: 880px;
     max-width: calc(100vw - 48px);
-    max-height: 78vh;
+    height: 82vh;
+    max-height: 760px;
     background: var(--surface-raised);
     border: 1px solid var(--hairline-strong);
     border-radius: var(--radius-l);
     box-shadow: var(--shadow-pop);
     display: flex;
-    flex-direction: column;
     overflow: hidden;
   }
-  header {
+
+  /* Fork: the tab column. */
+  .side {
+    width: 210px;
+    flex-shrink: 0;
+    background: var(--bg);
+    border-right: 1px solid var(--hairline);
+    padding: 20px 12px;
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 16px 20px 12px;
+    flex-direction: column;
+    gap: 4px;
+    overflow-y: auto;
   }
   h2 {
     font-size: 17px;
     font-weight: 800;
     letter-spacing: -0.02em;
+    padding: 0 8px 10px;
+  }
+  .find {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 10px;
+    margin-bottom: 10px;
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-s);
+    background: var(--surface-raised);
+    color: var(--text-faint);
+  }
+  .find input {
+    flex: 1;
+    min-width: 0;
+    font-size: 13px;
+    color: var(--text);
+    user-select: text;
+  }
+  .tab-btn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-s);
+    font-size: 13.5px;
+    color: var(--text-dim);
+    text-align: left;
+  }
+  .tab-btn:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .tab-btn.active {
+    background: var(--selected);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .tab-btn.ai-tab :global(svg) {
+    color: var(--accent);
+  }
+  .hits {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .hit {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    padding: 7px 10px;
+    border-radius: var(--radius-s);
+    text-align: left;
+  }
+  .hit:hover,
+  .hit:first-child {
+    background: var(--hover);
+  }
+  .hit-name {
+    font-size: 13px;
+    color: var(--text);
+  }
+  .hit-where {
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+  .no-hits {
+    padding: 6px 10px;
+  }
+
+  .main {
+    flex: 1;
+    min-width: 0;
+    position: relative;
+    display: flex;
+    flex-direction: column;
   }
   .close {
+    position: absolute;
+    top: 14px;
+    right: 14px;
     width: 28px;
     height: 28px;
     display: grid;
     place-items: center;
     border-radius: var(--radius-s);
     color: var(--text-dim);
+    z-index: 1;
   }
   .close:hover {
     background: var(--hover);
@@ -1648,22 +1945,194 @@
   }
 
   .body {
+    flex: 1;
     overflow-y: auto;
-    padding: 0 20px 20px;
+    padding: 24px 28px 28px;
     display: flex;
     flex-direction: column;
-    gap: 22px;
+    gap: 14px;
   }
+  .page h3 {
+    font-size: 19px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+  }
+  .lead {
+    margin-top: 4px;
+    font-size: 13px;
+    color: var(--text-dim);
+  }
+
+  /* A group of settings rows. */
+  .card {
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-m);
+    padding: 4px 18px;
+    display: flex;
+    flex-direction: column;
+  }
+  .card.ai-card {
+    border-color: var(--accent-dim);
+  }
+  .card-title {
+    padding: 12px 0 4px;
+    font-size: 12px;
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+  }
+  .acct-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 0;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .status {
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .status.ok,
+  .ok-text {
+    color: var(--success);
+  }
+  .status.busy {
+    color: var(--text-dim);
+  }
+  .status.bad {
+    color: var(--danger);
+  }
+  .srow {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--hairline);
+  }
+  .srow:last-child {
+    border-bottom: none;
+  }
+  .srow.top {
+    align-items: flex-start;
+  }
+  .slabel {
+    width: 180px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sname {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .sname.ai-name {
+    color: var(--accent);
+  }
+  .shint {
+    font-size: 12px;
+    color: var(--text-faint);
+  }
+  .sval {
+    flex: 1;
+    min-width: 0;
+    font-size: 13px;
+    color: var(--text-dim);
+  }
+  .sval.mono,
+  .mono {
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  .sval input,
+  .sval textarea,
+  .sval select {
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-s);
+    font-size: 13px;
+    font-family: inherit;
+    color: var(--text);
+    background: var(--surface-raised);
+    user-select: text;
+    resize: vertical;
+  }
+  .sval select {
+    width: auto;
+    min-width: 220px;
+    max-width: 100%;
+  }
+  .sval input:focus,
+  .sval textarea:focus,
+  .sval select:focus {
+    border-color: var(--accent-dim);
+  }
+  .acts {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .quiet {
+    color: var(--text-faint);
+  }
+  .rare {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    padding-top: 4px;
+  }
+  .rare-link {
+    font-size: 12.5px;
+    color: var(--text-dim);
+  }
+  .rare-link:hover {
+    color: var(--text);
+    text-decoration: underline;
+  }
+  .confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .mcp-more {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 0 0 12px;
+  }
+  .theme-row {
+    display: grid;
+    grid-template-columns: repeat(2, 116px);
+    gap: 12px;
+  }
+  .theme-pick {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    width: 116px;
+  }
+  .theme-pick .cell {
+    width: 100%;
+  }
+  .theme-pick .cell .preview {
+    height: 64px;
+  }
+  .theme-name {
+    font-size: 11.5px;
+    color: var(--text-faint);
+  }
+  .servers {
+    padding: 4px 0 14px;
+  }
+
   section {
     display: flex;
     flex-direction: column;
     gap: 10px;
-  }
-
-  .row {
-    display: flex;
-    align-items: center;
-    gap: 12px;
   }
   .grow {
     flex: 1;
@@ -1691,34 +2160,6 @@
   .active-mark {
     margin-left: 6px;
     color: var(--text-faint);
-  }
-  /* Name + signature for one mailbox. Indented to the avatar's right edge so
-     the fields read as belonging to the row above them. */
-  .identity {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    margin: 2px 0 6px 44px;
-  }
-  .identity .host {
-    font-family: var(--font-mono);
-    font-size: 11px;
-  }
-  .identity .host .linkish {
-    font-family: var(--font-sans, inherit);
-    margin-left: 8px;
-  }
-  .linkish {
-    background: none;
-    border: none;
-    padding: 0;
-    color: var(--text-dim);
-    text-decoration: underline;
-    cursor: pointer;
-    font-size: 11px;
-  }
-  .linkish:hover {
-    color: var(--text);
   }
   .servers {
     display: grid;
@@ -1751,32 +2192,9 @@
   .server-actions .push {
     margin-left: auto;
   }
-  .keep .chips {
-    margin-top: 2px;
-  }
   /* The export result names a whole path; let it wrap rather than widen the row. */
   .export-line {
     overflow-wrap: anywhere;
-  }
-  /* These fields borrow .writer-field's shape, but not its violet focus ring:
-     the accent belongs to AI alone, and a name is ordinary UI. */
-  .identity input:focus,
-  .identity textarea:focus {
-    border-color: var(--text-faint);
-  }
-  /* Only shown with several mailboxes — one has nothing to fold away. */
-  .chevron {
-    padding: 4px 8px;
-    line-height: 1;
-    color: var(--text-dim);
-    transition: transform 0.12s ease;
-  }
-  .chevron.open {
-    transform: rotate(180deg);
-  }
-
-  .add-btn {
-    align-self: flex-start;
   }
   .import-stop {
     margin-left: 8px;
@@ -1817,18 +2235,6 @@
     color: var(--bg);
     font-weight: 600;
   }
-
-  /* On/off preferences: compact rows with a sliding switch, one section. */
-  .toggles {
-    gap: 2px;
-  }
-  .toggle-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 5px 0;
-  }
   .switch {
     width: 34px;
     height: 20px;
@@ -1863,25 +2269,6 @@
   .switch:focus-visible {
     outline: 2px solid var(--accent-dim);
     outline-offset: 2px;
-  }
-
-  /* Theme matrix: temperature (columns) × lightness (rows), live mini-previews. */
-  .theme-matrix {
-    display: grid;
-    grid-template-columns: 64px 1fr 1fr;
-    gap: 10px 12px;
-    align-items: center;
-  }
-  .theme-matrix .axis {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--text-faint);
-    text-align: center;
-  }
-  .theme-matrix .axis.right {
-    text-align: right;
   }
   .cell {
     position: relative;
@@ -2003,19 +2390,6 @@
     font-size: 12.5px;
     line-height: 1.45;
   }
-
-  .ai-section {
-    border: 1px solid var(--accent-dim);
-    border-radius: var(--radius-m);
-    padding: 14px;
-  }
-  .ai-label {
-    color: var(--accent);
-  }
-  .ok {
-    color: var(--success);
-    font-size: 10px;
-  }
   .key-input {
     flex: 1;
     padding: 8px 10px;
@@ -2024,30 +2398,6 @@
     font-family: var(--font-mono);
     font-size: 12.5px;
     user-select: text;
-  }
-  .model-label {
-    margin-top: 4px;
-  }
-  .tabs {
-    display: flex;
-    gap: 4px;
-    border-bottom: 1px solid var(--hairline);
-    padding-bottom: 0;
-  }
-  .tab {
-    padding: 7px 12px 9px;
-    font-size: 13px;
-    color: var(--text-dim);
-    border-bottom: 2px solid transparent;
-    margin-bottom: -1px;
-  }
-  .tab:hover {
-    color: var(--text);
-  }
-  .tab.active {
-    color: var(--text);
-    font-weight: 600;
-    border-bottom-color: var(--accent);
   }
   .model-slug {
     display: block;
@@ -2185,18 +2535,12 @@
   .note {
     font-size: 11.5px;
   }
-  .writer {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
   .writer-field {
     display: flex;
     flex-direction: column;
     gap: 6px;
   }
-  .writer-field input,
-  .writer-field textarea {
+  .writer-field input {
     padding: 8px 10px;
     border: 1px solid var(--hairline-strong);
     border-radius: var(--radius-s);
@@ -2205,8 +2549,7 @@
     resize: vertical;
     font-family: inherit;
   }
-  .writer-field input:focus,
-  .writer-field textarea:focus {
+  .writer-field input:focus {
     border-color: var(--accent-dim);
   }
   .hint {
@@ -2234,23 +2577,5 @@
     font-size: 11.5px;
     text-decoration: underline;
     text-underline-offset: 3px;
-  }
-
-  .about {
-    text-align: center;
-    padding-top: 4px;
-  }
-
-  .gh-link {
-    color: inherit;
-    font: inherit;
-    text-decoration: underline;
-    text-underline-offset: 2px;
-    opacity: 0.85;
-  }
-
-  .gh-link:hover {
-    color: var(--text);
-    opacity: 1;
   }
 </style>

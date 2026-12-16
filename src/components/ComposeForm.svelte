@@ -740,7 +740,9 @@
   }
   .field {
     display: flex;
-    align-items: center;
+    /* Baseline, so a recipient list wrapped onto several lines keeps its
+       label beside the first one. */
+    align-items: baseline;
     gap: 12px;
     border-bottom: 1px solid var(--hairline);
     padding: 9px 0;

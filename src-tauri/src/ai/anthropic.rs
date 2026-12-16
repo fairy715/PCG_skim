@@ -117,7 +117,8 @@ pub async fn validate_key(key: &str) -> Result<()> {
 
 /// Stream a completion, invoking `on_delta` for each text fragment and
 /// `on_reasoning` while the model thinks before it answers.
-/// Returns the stop reason. Honors one retry on 429/529.
+/// Returns the stop reason. Waits out a 429 (see [`super::rate_limit_wait`])
+/// and retries a 5xx once.
 ///
 /// Thinking is reported on the *arrival* of a reasoning block, not on its
 /// contents: the API only returns the reasoning text when a request asks for
@@ -135,8 +136,17 @@ pub async fn stream(
     on_reasoning: &mut impl FnMut(),
 ) -> Result<Option<String>> {
     let mut attempt = 0;
+    let mut waited = 0;
     loop {
-        match stream_once(key, request, &mut on_delta, on_reasoning).await {
+        let result = stream_once(key, request, &mut on_delta, on_reasoning).await;
+        if let Err(e) = &result {
+            if let Some(wait) = super::rate_limit_wait(e, waited) {
+                waited += 1;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+        }
+        match result {
             Err(e) if e.code() == "ai_overloaded" && attempt == 0 => {
                 attempt = 1;
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -173,7 +183,10 @@ async fn stream_once(
     // 502–599 is the provider (or the Cloudflare in front of it, 520–524)
     // down for a moment, not the request: retry, then say so. A 500 keeps its
     // own message — local endpoints explain real failures that way.
-    if status == 429 || (502..600).contains(&status) {
+    if status == 429 {
+        return Err(super::rate_limited(resp.headers()));
+    }
+    if (502..600).contains(&status) {
         return Err(SkimError::other("ai_overloaded", "the API is overloaded"));
     }
     if status == 401 || status == 403 {
@@ -325,7 +338,7 @@ pub struct ToolRequest {
 
 /// Stream one assistant round that may include tool calls. Text is streamed to
 /// `on_delta` and reasoning is reported through `on_reasoning` (see [`stream`]);
-/// `tool_use` blocks are accumulated and returned. One retry on 429/529 (before
+/// `tool_use` blocks are accumulated and returned. 429s waited out, one retry on 5xx (before
 /// any bytes stream, so no double-emit).
 pub async fn stream_tools(
     key: &str,
@@ -334,8 +347,17 @@ pub async fn stream_tools(
     on_reasoning: &mut impl FnMut(),
 ) -> Result<AssistantTurn> {
     let mut attempt = 0;
+    let mut waited = 0;
     loop {
-        match stream_tools_once(key, request, on_delta, on_reasoning).await {
+        let result = stream_tools_once(key, request, on_delta, on_reasoning).await;
+        if let Err(e) = &result {
+            if let Some(wait) = super::rate_limit_wait(e, waited) {
+                waited += 1;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+        }
+        match result {
             Err(e) if e.code() == "ai_overloaded" && attempt == 0 => {
                 attempt = 1;
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -396,7 +418,10 @@ async fn stream_tools_once(
     // 502–599 is the provider (or the Cloudflare in front of it, 520–524)
     // down for a moment, not the request: retry, then say so. A 500 keeps its
     // own message — local endpoints explain real failures that way.
-    if status == 429 || (502..600).contains(&status) {
+    if status == 429 {
+        return Err(super::rate_limited(resp.headers()));
+    }
+    if (502..600).contains(&status) {
         return Err(SkimError::other("ai_overloaded", "the API is overloaded"));
     }
     if status == 401 || status == 403 {

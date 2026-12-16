@@ -175,6 +175,9 @@
   table { max-width: 100%; }
   blockquote { margin: 8px 0 8px 2px; padding-left: 12px; border-left: 2px solid ${colors.quoteBorder}; color: ${colors.quoteText}; }
   pre.skim-plain { white-space: pre-wrap; font: inherit; margin: 0; }
+  /* Fork addition: a sender's own <pre> (signatures often are one) wraps too,
+     instead of putting a sideways scrollbar under the message. */
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   /* Right-to-left text (Persian, Arabic, Hebrew). Where the mail doesn't say
      which way it runs, each paragraph takes its direction — and its
      alignment — from its own first letter, so a Persian line reads and sits

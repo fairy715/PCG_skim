@@ -12,6 +12,7 @@
   import { ai } from "../../lib/stores/ai.svelte";
   import { mail } from "../../lib/stores/mail.svelte";
   import { ui } from "../../lib/stores/ui.svelte";
+  import { updater } from "../../lib/stores/update.svelte";
   import type { Account, Lightness, Temperature } from "../../lib/types";
   import ConnectForm from "../onboarding/ConnectForm.svelte";
   import { isArchive, isLocalMailbox } from "../../lib/accounts";
@@ -117,6 +118,13 @@
   const nameDraft = $state<Record<string, string>>({});
   const sigDraft = $state<Record<string, string>>({});
   let appVersion = $state("");
+  // Fork addition: the manual "check for updates" in the footer.
+  let updateCheck = $state<"idle" | "checking" | "current" | "failed">("idle");
+  async function checkForUpdate() {
+    updateCheck = "checking";
+    const result = await updater.checkManually();
+    updateCheck = result === "available" ? "idle" : result;
+  }
 
   // AI writer profile
   let aiName = $state("");
@@ -1562,6 +1570,30 @@
         <button class="gh-link" onclick={() => openUrl("https://github.com/fairy715/pcg_skim")}>
           GitHub
         </button>
+        {#if updater.checkable}
+          ·
+          {#if updater.status === "downloading"}
+            <span>{t("update.downloading")}</span>
+          {:else if updater.status === "ready"}
+            <button class="gh-link" onclick={() => updater.restart()}>{t("update.restart")}</button>
+          {:else if updater.status === "installing"}
+            <span>{t("update.installing")}</span>
+          {:else if updater.status === "available"}
+            <button class="gh-link" onclick={() => updater.download()}>
+              {t("settings.update_get", { version: updater.version ?? "" })}
+            </button>
+          {:else}
+            <button class="gh-link" disabled={updateCheck === "checking"} onclick={checkForUpdate}>
+              {updateCheck === "checking"
+                ? t("settings.update_checking")
+                : updateCheck === "current"
+                  ? t("settings.update_current")
+                  : updateCheck === "failed"
+                    ? t("settings.update_failed")
+                    : t("settings.update_check")}
+            </button>
+          {/if}
+        {/if}
       </div>
       {/if}
     </div>

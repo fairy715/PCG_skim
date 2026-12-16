@@ -77,6 +77,29 @@ impl Extracted {
         self.texts.is_empty()
     }
 
+    /// Did the reply hand the source back untouched (fork addition)? True when
+    /// every answered segment with a letter in it reads exactly as it was sent.
+    /// A model can do that to a whole message — Japanese thick with kanji taken
+    /// for Chinese — and filing it as translated leaves the pane labelled
+    /// "translated" over the original. Segments without letters (dates, order
+    /// numbers) are the same in any language, so they decide nothing.
+    pub fn echoes(&self, translations: &HashMap<u32, String>) -> bool {
+        let mut compared = false;
+        for (i, source) in self.texts.iter().enumerate() {
+            if !source.chars().any(char::is_alphabetic) {
+                continue;
+            }
+            let Some(answer) = translations.get(&(i as u32 + 1)) else {
+                continue;
+            };
+            if answer.trim() != source.trim() {
+                return false;
+            }
+            compared = true;
+        }
+        compared
+    }
+
     /// The numbered list for everything, as one request.
     #[cfg(test)]
     pub fn prompt_list(&self) -> String {
@@ -771,6 +794,18 @@ fn escape_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_that_hands_the_source_back_is_an_echo() {
+        let e = extract_text("村上所長、真田様\n\nいつもお世話になっております。\n\n1221-1225\n");
+        let source = parse_reply(&e.prompt_list());
+        assert!(e.echoes(&source));
+        let mut translated = source.clone();
+        translated.insert(2, "感謝您一直以來的照顧。".into());
+        assert!(!e.echoes(&translated));
+        // Nothing with letters answered: nothing to judge by.
+        assert!(!e.echoes(&HashMap::new()));
+    }
 
     fn translate_all(extracted: &Extracted, f: impl Fn(&str) -> String) -> HashMap<u32, String> {
         extracted

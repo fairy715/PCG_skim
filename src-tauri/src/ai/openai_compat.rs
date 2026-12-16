@@ -233,7 +233,10 @@ async fn check_status(resp: reqwest::Response) -> Result<reqwest::Response> {
     // 502–599 is the provider (or the Cloudflare in front of it, 520–524)
     // down for a moment, not the request: retry, then say so. A 500 keeps its
     // own message — local endpoints explain real failures that way.
-    if status == 429 || (502..600).contains(&status) {
+    if status == 429 {
+        return Err(super::rate_limited(resp.headers()));
+    }
+    if (502..600).contains(&status) {
         return Err(SkimError::other("ai_overloaded", "the API is overloaded"));
     }
     if status == 401 || status == 403 {
@@ -312,8 +315,17 @@ pub async fn stream(
     let mut overloaded = false;
     let mut switched = false;
     let mut tokens_key = MAX_TOKENS;
+    let mut waited = 0;
     loop {
-        match stream_once(ep, key, request, tokens_key, &mut on_delta, on_reasoning).await {
+        let result = stream_once(ep, key, request, tokens_key, &mut on_delta, on_reasoning).await;
+        if let Err(e) = &result {
+            if let Some(wait) = super::rate_limit_wait(e, waited) {
+                waited += 1;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+        }
+        match result {
             Err(e) if e.code() == "ai_overloaded" && !overloaded => {
                 overloaded = true;
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -347,6 +359,7 @@ async fn stream_once(
     let resp = check_status(resp).await?;
 
     let mut finish_reason: Option<String> = None;
+    let mut think = ThinkFilter::default();
     let mut buffer = String::new();
     let mut bytes = resp.bytes_stream();
     let mut ended = false;
@@ -364,6 +377,10 @@ async fn stream_once(
         };
         for data in data {
             if data == "[DONE]" {
+                let rest = think.finish();
+                if !rest.is_empty() {
+                    on_delta(&rest);
+                }
                 return Ok(finish_reason);
             }
             let Ok(event) = serde_json::from_str::<Chunk>(&data) else {
@@ -377,6 +394,10 @@ async fn stream_once(
                     on_reasoning();
                 }
                 if let Some(text) = choice.delta.content {
+                    let (text, thought) = think.feed(&text);
+                    if thought {
+                        on_reasoning();
+                    }
                     if !text.is_empty() {
                         on_delta(&text);
                     }
@@ -386,6 +407,10 @@ async fn stream_once(
                 }
             }
         }
+    }
+    let rest = think.finish();
+    if !rest.is_empty() {
+        on_delta(&rest);
     }
     Ok(finish_reason)
 }
@@ -443,6 +468,97 @@ fn carries_reasoning(field: &Option<Value>) -> bool {
     }
 }
 
+/// Strips a `<think>…</think>` block that opens a streamed reply (fork
+/// addition). Qwen3, DeepSeek-R1 and their kin reason inside the answer itself
+/// when the endpoint leaves it unparsed — Groq does for a completion without
+/// tools, which is why the mailbox chat (tools) came out clean while drafts,
+/// recaps and translations did not. In a translation it is worse than noise:
+/// the reasoning quotes the numbered source lines, and those pass for the
+/// translation. Only a block that opens the reply counts; a `<think>` further
+/// in is the answer's own text.
+#[derive(Default)]
+struct ThinkFilter {
+    state: ThinkState,
+    /// Text not yet decided: a reply's opening (it may be the start of the
+    /// tag), or the tail of the reasoning (it may be the start of the close).
+    held: String,
+}
+
+#[derive(Default)]
+enum ThinkState {
+    #[default]
+    Start,
+    Inside,
+    /// Just past the close: the blank lines before the answer are dropped.
+    After,
+    Answer,
+}
+
+const THINK_OPEN: &str = "<think>";
+const THINK_CLOSE: &str = "</think>";
+
+impl ThinkFilter {
+    /// The part of `chunk` that belongs to the answer, and whether the chunk
+    /// carried reasoning.
+    fn feed(&mut self, chunk: &str) -> (String, bool) {
+        match self.state {
+            ThinkState::Answer => (chunk.to_string(), false),
+            ThinkState::After => {
+                let rest = chunk.trim_start();
+                if rest.is_empty() {
+                    return (String::new(), false);
+                }
+                self.state = ThinkState::Answer;
+                (rest.to_string(), false)
+            }
+            ThinkState::Start => {
+                self.held.push_str(chunk);
+                let lead = self.held.trim_start();
+                if lead.is_empty()
+                    || (lead.len() < THINK_OPEN.len() && THINK_OPEN.starts_with(lead))
+                {
+                    return (String::new(), false);
+                }
+                if let Some(rest) = lead.strip_prefix(THINK_OPEN) {
+                    let rest = rest.to_string();
+                    self.held.clear();
+                    self.state = ThinkState::Inside;
+                    let (out, _) = self.feed(&rest);
+                    return (out, true);
+                }
+                self.state = ThinkState::Answer;
+                (std::mem::take(&mut self.held), false)
+            }
+            ThinkState::Inside => {
+                self.held.push_str(chunk);
+                if let Some(pos) = self.held.find(THINK_CLOSE) {
+                    let rest = self.held[pos + THINK_CLOSE.len()..].to_string();
+                    self.held.clear();
+                    self.state = ThinkState::After;
+                    let (out, _) = self.feed(&rest);
+                    return (out, true);
+                }
+                // Only a tail that could still begin the closing tag is kept.
+                let mut cut = self.held.len().saturating_sub(THINK_CLOSE.len() - 1);
+                while !self.held.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                self.held.drain(..cut);
+                (String::new(), true)
+            }
+        }
+    }
+
+    /// What is still held when the stream ends: a reply too short to have
+    /// been the tag is the answer; an unclosed reasoning block is not.
+    fn finish(&mut self) -> String {
+        match self.state {
+            ThinkState::Start => std::mem::take(&mut self.held),
+            _ => String::new(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ApiError {
     message: String,
@@ -468,9 +584,18 @@ pub async fn stream_tools(
     let mut downgraded = false;
     let mut tokens_key = MAX_TOKENS;
     let mut effort = None;
+    let mut waited = 0;
     loop {
-        match stream_tools_once(ep, key, request, tokens_key, effort, on_delta, on_reasoning).await
-        {
+        let result =
+            stream_tools_once(ep, key, request, tokens_key, effort, on_delta, on_reasoning).await;
+        if let Err(e) = &result {
+            if let Some(wait) = super::rate_limit_wait(e, waited) {
+                waited += 1;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+        }
+        match result {
             Err(e) if e.code() == "ai_overloaded" && !overloaded => {
                 overloaded = true;
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -549,6 +674,7 @@ async fn stream_tools_once(
     let resp = check_status(resp).await?;
 
     let mut text = String::new();
+    let mut think = ThinkFilter::default();
     let mut tcs: BTreeMap<usize, TcAccum> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
     let mut buffer = String::new();
@@ -568,6 +694,9 @@ async fn stream_tools_once(
         };
         for data in data {
             if data == "[DONE]" {
+                let rest = think.finish();
+                on_delta(&rest);
+                text.push_str(&rest);
                 return Ok(assemble_turn(text, tcs, finish_reason));
             }
             let Ok(event) = serde_json::from_str::<ToolChunk>(&data) else {
@@ -581,6 +710,10 @@ async fn stream_tools_once(
                     on_reasoning();
                 }
                 if let Some(t) = choice.delta.content {
+                    let (t, thought) = think.feed(&t);
+                    if thought {
+                        on_reasoning();
+                    }
                     if !t.is_empty() {
                         on_delta(&t);
                         text.push_str(&t);
@@ -616,6 +749,9 @@ async fn stream_tools_once(
             }
         }
     }
+    let rest = think.finish();
+    on_delta(&rest);
+    text.push_str(&rest);
     Ok(assemble_turn(text, tcs, finish_reason))
 }
 
@@ -655,6 +791,62 @@ struct FunctionDelta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feeds `chunks` through a fresh filter: the answer, and how many chunks
+    /// were reported as reasoning.
+    fn think_run(chunks: &[&str]) -> (String, usize) {
+        let mut f = ThinkFilter::default();
+        let mut out = String::new();
+        let mut thought = 0;
+        for c in chunks {
+            let (text, t) = f.feed(c);
+            out.push_str(&text);
+            thought += usize::from(t);
+        }
+        out.push_str(&f.finish());
+        (out, thought)
+    }
+
+    #[test]
+    fn a_leading_think_block_is_reasoning_not_answer() {
+        let (out, thought) = think_run(&[
+            "<think>\n[[1]] 村上所長 is Japanese",
+            "…</think>\n\n[[1]] 村上所長",
+        ]);
+        assert_eq!(out, "[[1]] 村上所長");
+        assert_eq!(thought, 2);
+    }
+
+    #[test]
+    fn think_tags_split_across_chunks_are_still_found() {
+        let (out, _) = think_run(&[
+            "  <th", "ink>plan", " it</th", "ink>", "\n", "Hello", " there",
+        ]);
+        assert_eq!(out, "Hello there");
+    }
+
+    #[test]
+    fn a_reply_without_reasoning_passes_untouched() {
+        assert_eq!(think_run(&["Dear ", "Andy"]).0, "Dear Andy");
+        assert_eq!(think_run(&["<b>bold</b>"]).0, "<b>bold</b>");
+        // Shorter than the tag and never finished it: still the answer.
+        assert_eq!(think_run(&["<th"]).0, "<th");
+        // Only an opening block counts.
+        assert_eq!(think_run(&["Use ", "<think> tags"]).0, "Use <think> tags");
+    }
+
+    #[test]
+    fn an_unclosed_reasoning_block_yields_no_answer() {
+        let (out, thought) = think_run(&["<think>still going", " and going"]);
+        assert_eq!(out, "");
+        assert_eq!(thought, 2);
+    }
+
+    #[test]
+    fn the_held_reasoning_tail_stays_on_a_char_boundary() {
+        let (out, _) = think_run(&["<think>日本語の文章です", "まだ考え中", "</think>譯文"]);
+        assert_eq!(out, "譯文");
+    }
 
     #[test]
     fn only_chat_models_are_listed() {

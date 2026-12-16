@@ -50,7 +50,6 @@
   "onb.open_outlook_settings": "Buka pengaturan Outlook",
   "onb.retry": "Coba lagi",
   "onb.err_starttls_unsupported": "Server ini tidak menyediakan enkripsi di port 143, dan Shiba Mail tidak pernah masuk melalui koneksi tanpa enkripsi. Coba port IMAP 993.",
-
   "onb.err_plaintext_port": "Server merespons tanpa enkripsi — sepertinya ini bukan port TLS. Sebagian besar penyedia memakai port IMAP 993; beberapa memakai 143.",
   "onb.err_oauth_cancelled": "Proses masuk dibatalkan.",
   "onb.err_admin_consent": "Organisasi Anda tidak mengizinkan aplikasi masuk tanpa persetujuan administrator. Minta admin menyetujui Shiba Mail, lalu coba lagi.",
@@ -63,7 +62,6 @@
   "secrets.unavailable_title": "Windows tidak dapat menyimpan kata sandi Anda",
   "secrets.unavailable_body": "Windows Credential Manager, tempat Shiba Mail menyimpan kata sandi, tidak merespons. Keluar dari Windows lalu masuk kembali biasanya memulihkannya — kemudian coba lagi.",
   "secrets.open_manager": "Buka Credential Manager",
-
   "onb.footer": "Sumber terbuka · Windows",
   "nav.compose": "Tulis",
   "nav.new_folder": "Folder baru",
@@ -492,5 +490,12 @@
   "invite.reply_accepted": "{who} menerima undangan ini",
   "invite.reply_declined": "{who} menolak undangan ini",
   "invite.reply_tentative": "{who} mungkin hadir",
-  "invite.reply_other": "{who} menanggapi undangan ini"
+  "invite.reply_other": "{who} menanggapi undangan ini",
+  "ai.rate_limited": "Kuota akun AI sedang habis. Tunggu satu menit lalu coba lagi, atau naikkan batas paket di penyedia AI.",
+  "ai.untranslated": "AI mengembalikan teks asli tanpa menerjemahkannya. Coba lagi.",
+  "settings.update_check": "Periksa pembaruan",
+  "settings.update_checking": "Memeriksa…",
+  "settings.update_current": "Sudah versi terbaru",
+  "settings.update_failed": "Gagal memeriksa — coba lagi",
+  "settings.update_get": "Perbarui ke v{version}"
 }

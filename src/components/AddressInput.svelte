@@ -11,7 +11,9 @@
     onchange,
   }: { value: string; onchange?: () => void } = $props();
 
-  let inputEl: HTMLInputElement | undefined = $state();
+  // A textarea, not an input (fork addition): a long recipient list wraps
+  // onto more lines instead of scrolling out of sight to the right.
+  let inputEl: HTMLTextAreaElement | undefined = $state();
   let local = $state<AddressSuggestion[]>([]);
   let directory = $state<AddressSuggestion[]>([]);
   const items = $derived([
@@ -35,6 +37,9 @@
   }
 
   function onInput() {
+    // A pasted list one-per-line becomes a comma-separated one: a newline is
+    // never part of an address.
+    if (/[\r\n]/.test(value)) value = value.replace(/\s*[\r\n]+\s*/g, ", ");
     onchange?.();
     const q = split().tail.trim();
     if (timer) clearTimeout(timer);
@@ -74,7 +79,11 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (!open) return;
+    // Enter never breaks the line: the field only looks multi-line.
+    if (!open) {
+      if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) e.preventDefault();
+      return;
+    }
     switch (e.key) {
       case "ArrowDown":
         e.preventDefault();
@@ -98,15 +107,16 @@
 </script>
 
 <div class="wrap">
-  <input
+  <textarea
     bind:this={inputEl}
     bind:value
     oninput={onInput}
     onkeydown={onKeydown}
     onblur={() => setTimeout(() => (open = false), 120)}
+    rows="1"
     spellcheck="false"
     autocomplete="off"
-  />
+  ></textarea>
   {#if open}
     <div class="suggest">
       {#each items as s, i (s.addr)}
@@ -133,10 +143,25 @@
     position: relative;
     min-width: 0;
   }
-  input {
+  textarea {
+    display: block;
     width: 100%;
+    font: inherit;
     font-size: 13.5px;
+    line-height: 1.45;
+    color: inherit;
+    background: none;
+    border: none;
+    outline: none;
+    padding: 0;
+    resize: none;
     user-select: text;
+    /* Grows with the list; past four lines it scrolls instead of pushing the
+       message body off the window. */
+    field-sizing: content;
+    max-height: calc(4 * 1.45em);
+    overflow-y: auto;
+    overflow-wrap: anywhere;
   }
   .suggest {
     position: absolute;

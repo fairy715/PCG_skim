@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ShibaSent from "./ShibaSent.svelte";
   import ShibaThinking from "./ShibaThinking.svelte";
   import { api, errorMessage } from "../lib/api";
   import { folderIcon, folderLabel, folderTree, ownFoldersHeading } from "../lib/folders";
@@ -312,6 +313,7 @@
   <div class="footer">
     {#if mail.heldSend}
       <div class="sync held microlabel" role="status">
+        <ShibaSent size={18} />
         <span class="name">{t("compose.sent_held")}</span>
         <button class="undo" onclick={() => void mail.undoSend()}>
           {t("compose.undo")} · {mail.heldSend.left}
@@ -330,7 +332,7 @@
     {/if}
     {#if mail.syncState === "syncing" || mail.syncRequested}
       <div class="sync microlabel" role="status">
-        <ShibaThinking size={14} gap={0} />
+        <ShibaThinking size={18} gap={0} />
         <span class="name">
           {t("sync.syncing")}
           {#if mail.syncProgress}
@@ -377,7 +379,7 @@
       </div>
     {:else if updater.status === "downloading"}
       <div class="sync microlabel">
-        <ShibaThinking size={14} gap={0} />
+        <ShibaThinking size={18} gap={0} />
         <span class="name">
           {t("update.downloading")}
           {#if updater.progress >= 0}
@@ -398,7 +400,7 @@
       </button>
     {:else if updater.status === "installing"}
       <div class="sync microlabel">
-        <ShibaThinking size={14} gap={0} />
+        <ShibaThinking size={18} gap={0} />
         <span class="name">{t("update.installing")}</span>
       </div>
     {:else if updater.status === "error"}

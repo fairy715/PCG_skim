@@ -112,7 +112,7 @@
   <div class="body" bind:this={bodyEl}>
     {#if scanning}
       <div class="progress">
-        <ShibaThinking size={20} gap={0} />
+        <ShibaThinking kind="ai" size={20} gap={0} />
         {#if slowStart.slow && !isAlive(session)}
           {t("ai.loading_model")}
         {:else if session.reasoning}
@@ -222,7 +222,7 @@
             <div class="chat-answer">
               <div class="microlabel chat-label">✦ {t("ai.answer")}</div>
               {#if session.answer === ""}
-                <span class="thinking"><ShibaThinking />{slowStart.slow && !isAlive(session) ? t("ai.loading_model") : t("ai.thinking")}</span>
+                <span class="thinking"><ShibaThinking kind="ai" />{slowStart.slow && !isAlive(session) ? t("ai.loading_model") : t("ai.thinking")}</span>
               {:else}
                 <div class="chat-text md-body" use:aiLinks>{@html mdLite(session.answer)}</div>
               {/if}

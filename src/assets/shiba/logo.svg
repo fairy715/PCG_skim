@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Shiba Mail">
+  <defs>
+    <path id="shl-head" d="M512 238C478 238 446 242 416 250C375 198 325 147 290 145C255 145 240 205 240 280C240 318 246 352 256 386C232 428 215 478 215 530C215 602 254 650 312 682H712C770 650 809 602 809 530C809 478 792 428 768 386C778 352 784 318 784 280C784 205 769 145 734 145C699 147 649 198 608 250C578 242 546 238 512 238Z"/>
+    <rect id="shl-env" x="316" y="622" width="392" height="256" rx="16"/>
+    <g id="shl-ear"><path d="M297 200C268 235 268 300 288 347C305 315 330 292 361 278C348 248 325 212 297 200Z" fill="#E88D60"/><path d="M297 200C325 212 348 248 361 278C330 292 305 315 288 347" fill="none" stroke="#4A2E1A" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <g id="shl-eye"><ellipse cx="424" cy="383" rx="29" ry="23" transform="rotate(14 424 383)" fill="#FFF4E0"/><circle cx="402" cy="461" r="34.500" fill="#1A100A"/></g>
+  </defs>
+  <g transform="translate(256 256) scale(.6) translate(-512 -512)" stroke-linecap="round" stroke-linejoin="round">
+    <g fill="#FFF4E0" stroke="#FFF4E0" stroke-width="55"><use href="#shl-head"/><use href="#shl-env"/></g>
+    <use href="#shl-head" fill="#E8A14A"/>
+    <path d="M215 545C230 505 262 483 297 483C345 483 362 521 400 521C440 521 450 477 512 477C574 477 584 521 624 521C662 521 679 483 727 483C762 483 794 505 809 545C806 608 768 651 712 682H312C256 651 218 608 215 545Z" fill="#FFF4E0"/>
+    <use href="#shl-head" fill="none" stroke="#4A2E1A" stroke-width="17"/>
+    <use href="#shl-ear"/><use href="#shl-ear" transform="matrix(-1 0 0 1 1024 0)"/>
+    <use href="#shl-eye"/><use href="#shl-eye" transform="matrix(-1 0 0 1 1024 0)"/>
+    <circle cx="412.500" cy="449" r="10" fill="#FFF4E0"/><circle cx="611.500" cy="449" r="10" fill="#FFF4E0"/>
+    <g fill="none" stroke="#4A2E1A" stroke-width="17"><use href="#shl-env" fill="#FFF4E0"/><path d="M323 630L484 767Q512 790 540 767L701 630M323 871L457 753M701 871L567 753" stroke-width="15"/></g>
+    <path d="M406 582C410 615 438 628 462 628C486 628 505 618 512 604C519 618 538 628 562 628C586 628 614 615 618 582Z" fill="#FFF4E0"/>
+    <path d="M470 606H554V632H470Z" fill="#FFF4E0"/>
+    <path d="M406 582C410 615 438 628 462 628C486 628 505 618 512 604C519 618 538 628 562 628C586 628 614 615 618 582M512 575V604" fill="none" stroke="#4A2E1A" stroke-width="15"/>
+    <path d="M512 509C540 509 561 517 561 537C561 560 535 580 512 580C489 580 463 560 463 537C463 517 484 509 512 509Z" fill="#1A100A"/>
+  </g>
+</svg>

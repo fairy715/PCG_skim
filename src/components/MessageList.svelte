@@ -9,7 +9,10 @@
   import { ui } from "../lib/stores/ui.svelte";
   import MessageRow from "./MessageRow.svelte";
   import SelectionBar from "./SelectionBar.svelte";
-  import shiba from "../assets/shiba.svg";
+  import shibaEmpty from "../assets/shiba/empty.svg";
+  import shibaError from "../assets/shiba/error.svg";
+  import shibaFetching from "../assets/shiba/fetching.svg";
+  import shibaFetchingStill from "../assets/shiba/fetching-still.svg";
 
   const title = $derived.by(() => {
     const f = mail.selectedFolder;
@@ -246,9 +249,17 @@
     {#if mail.threads.length === 0 && !mail.threadsLoading}
       <div class="empty">
         {#if mail.loadFailed}
+          <img class="mascot" src={shibaError} alt="" />
           <button class="retry" onclick={() => void mail.retryLoad()}>{t("list.load_failed")}</button>
         {:else}
-          <img class="mascot" class:busy={mail.syncState === "syncing"} src={shiba} alt="" />
+          {#if mail.syncState === "syncing"}
+            <picture>
+              <source media="(prefers-reduced-motion: reduce)" srcset={shibaFetchingStill} />
+              <img class="mascot" src={shibaFetching} alt="" />
+            </picture>
+          {:else}
+            <img class="mascot" src={shibaEmpty} alt="" />
+          {/if}
           {mail.syncState === "syncing" ? t("sync.syncing") : t("list.empty")}
         {/if}
       </div>
@@ -487,33 +498,9 @@
   }
   .mascot {
     display: block;
-    width: 88px;
-    height: 99px;
+    width: 96px;
+    height: 96px;
     margin: 0 auto 12px;
-    opacity: 0.9;
-    transform-origin: 50% 90%;
-  }
-  /* Same head tilt as ShibaThinking, while the first sync fills the list. */
-  .mascot.busy {
-    animation: ponder 1.6s ease-in-out infinite;
-  }
-  @keyframes ponder {
-    0%,
-    100% {
-      transform: rotate(-5deg);
-    }
-    25%,
-    75% {
-      transform: translateY(-3px) rotate(0deg);
-    }
-    50% {
-      transform: rotate(5deg);
-    }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .mascot.busy {
-      animation: none;
-    }
   }
   /* Reads as the same line of text the empty state shows, only clickable —
      the failure is the message, the retry is not a separate control. */

@@ -2086,7 +2086,9 @@ impl Engine {
                     use rusqlite::OptionalExtension;
                     conn.query_row(
                         "SELECT id, kind, payload, attempts FROM pending_ops
-                         WHERE account_id = ?1 AND state = 'pending' ORDER BY id LIMIT 1",
+                         WHERE account_id = ?1 AND state = 'pending'
+                           AND not_before <= unixepoch()
+                         ORDER BY id LIMIT 1",
                         rusqlite::params![account_id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
@@ -2516,6 +2518,29 @@ impl Engine {
             }
         }
 
+        // The server took it: start waiting for an answer, if one was asked
+        // for (fork addition). A failure here costs the reminder, not the mail.
+        {
+            let account_id = self.account.id.clone();
+            let raw = raw.clone();
+            let (subject, to) = (draft.subject.clone(), draft.to.clone());
+            if let Err(e) = self
+                .db
+                .call(move |conn| {
+                    crate::db::follow_ups::record_sent(
+                        conn,
+                        &account_id,
+                        draft_id,
+                        &raw,
+                        &subject,
+                        &to,
+                    )
+                })
+                .await
+            {
+                tracing::warn!(error = %e, "cannot record the reply reminder");
+            }
+        }
         self.db
             .call(move |conn| crate::db::drafts::delete(conn, draft_id))
             .await?;

@@ -547,6 +547,46 @@ pub fn delete_rsvp(conn: &Connection, account_id: &str, event_uid: &str) -> rusq
     Ok(())
 }
 
+/// Queue an op the engine leaves alone for `hold_secs` (fork addition), so it
+/// can still be taken back: [`cancel_held_op`] removes it until then. Returns
+/// the op's id.
+pub fn enqueue_held_op(
+    conn: &Connection,
+    account_id: &str,
+    kind: &str,
+    payload: &serde_json::Value,
+    hold_secs: i64,
+) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO pending_ops (account_id, kind, payload, created_at, not_before)
+         VALUES (?1, ?2, ?3, unixepoch(), unixepoch() + ?4)",
+        params![account_id, kind, payload.to_string(), hold_secs],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Take back a held op that has not come due. The engine only starts an op
+/// whose hold has run out, and this only removes one whose hold has not, so
+/// the two can never both have it. Returns the op's payload when it was still
+/// held, `None` when it is already the engine's (or gone).
+pub fn cancel_held_op(
+    conn: &Connection,
+    op_id: i64,
+    kind: &str,
+) -> rusqlite::Result<Option<serde_json::Value>> {
+    use rusqlite::OptionalExtension;
+    let payload: Option<String> = conn
+        .query_row(
+            "DELETE FROM pending_ops
+             WHERE id = ?1 AND kind = ?2 AND state = 'pending' AND not_before > unixepoch()
+             RETURNING payload",
+            params![op_id, kind],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(payload.and_then(|p| serde_json::from_str(&p).ok()))
+}
+
 pub fn enqueue_op(
     conn: &Connection,
     account_id: &str,
@@ -653,6 +693,70 @@ mod translation_tests {
             )?;
             conn.execute("DELETE FROM messages WHERE id = ?1", params![id])?;
             assert!(get_translation(conn, id, "ru")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod held_op_tests {
+    use super::*;
+    use crate::db::Db;
+
+    fn account(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+             VALUES ('a1', 'me@example.com', 'custom', 'imap.example.com', 'smtp.example.com', 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// What the engine would pick next, by the query it uses.
+    fn due(conn: &Connection) -> Option<i64> {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
+            "SELECT id FROM pending_ops
+             WHERE account_id = 'a1' AND state = 'pending' AND not_before <= unixepoch()
+             ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_held_send_waits_and_can_be_taken_back() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            account(conn);
+            let held =
+                enqueue_held_op(conn, "a1", "send", &serde_json::json!({ "draftId": 7 }), 10)?;
+            // The engine passes it over, but not the ops queued after it.
+            assert_eq!(due(conn), None);
+            enqueue_op(conn, "a1", "star", &serde_json::json!({}))?;
+            assert!(due(conn).is_some_and(|id| id != held));
+            // Only the kind it was queued as can take it back.
+            assert_eq!(cancel_held_op(conn, held, "move")?, None);
+            let payload = cancel_held_op(conn, held, "send")?.expect("still held");
+            assert_eq!(payload["draftId"], 7);
+            assert_eq!(cancel_held_op(conn, held, "send")?, None, "gone once taken");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_send_whose_hold_ran_out_is_the_engines() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            account(conn);
+            let op = enqueue_held_op(conn, "a1", "send", &serde_json::json!({ "draftId": 7 }), 0)?;
+            assert_eq!(due(conn), Some(op));
+            assert_eq!(cancel_held_op(conn, op, "send")?, None);
+            assert_eq!(due(conn), Some(op), "still queued for the engine");
             Ok(())
         })
         .unwrap();

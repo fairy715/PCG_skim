@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod bodies;
 pub mod draft_attachments;
 pub mod drafts;
+pub mod follow_ups;
 pub mod maintenance;
 pub mod models;
 pub mod queries;
@@ -28,6 +29,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0014_thread_folder_index.sql"),
     include_str!("migrations/0015_account_imap_user.sql"),
     include_str!("migrations/0016_redecode_cjk.sql"),
+    include_str!("migrations/0017_held_ops.sql"),
+    include_str!("migrations/0018_follow_ups.sql"),
 ];
 
 /// A read the user is waiting on has this long to answer before it is worth
@@ -294,7 +297,12 @@ mod tests {
     #[test]
     fn mojibake_folders_are_marked_for_a_resync() {
         let mut conn = Connection::open_in_memory().unwrap();
-        let (before, redecode) = MIGRATIONS.split_at(MIGRATIONS.len() - 1);
+        // Up to the redecode migration, wherever later ones put it.
+        let at = MIGRATIONS
+            .iter()
+            .position(|m| *m == include_str!("migrations/0016_redecode_cjk.sql"))
+            .unwrap();
+        let (before, redecode) = MIGRATIONS.split_at(at);
         migrate(&mut conn, before).unwrap();
         conn.execute_batch(
             "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)

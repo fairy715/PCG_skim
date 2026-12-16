@@ -497,5 +497,19 @@
   "settings.update_checking": "檢查中…",
   "settings.update_current": "已是最新版本",
   "settings.update_failed": "無法檢查，重試",
-  "settings.update_get": "更新到 v{version}"
+  "settings.update_get": "更新到 v{version}",
+  "compose.sent_held": "已寄出",
+  "compose.undo": "復原",
+  "compose.undo_too_late": "來不及了，信已經寄出。",
+  "compose.attach_missing": "內文提到附件，但沒有附加檔案。",
+  "compose.send_anyway": "仍要寄出",
+  "followup.title": "待回覆",
+  "followup.hint": "寄出後一直沒人回覆的信",
+  "followup.days_ago": "{n} 天前寄出",
+  "followup.dismiss": "不用等了",
+  "followup.no_subject": "（無主旨）",
+  "followup.remind": "未回覆提醒",
+  "followup.remind_hint": "沒人回覆時提醒我",
+  "followup.remind_off": "關閉未回覆提醒",
+  "followup.remind_days": "{n} 天未回覆就提醒"
 }

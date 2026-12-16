@@ -226,6 +226,14 @@ export const api = {
   getReplyTemplate: (messageId: number, mode: "reply" | "reply_all" | "forward") =>
     invoke<Draft>("get_reply_template", { messageId, mode }),
   sendDraft: (draftId: number) => invoke<void>("send_draft", { draftId }),
+  /** Take back a send still in its hold; returns the draft to reopen. */
+  undoSend: (opId: number) => invoke<number>("undo_send", { opId }),
+  // Fork addition: "remind me if there's no reply".
+  setDraftReminder: (draftId: number, days: number | null) =>
+    invoke<void>("set_draft_reminder", { draftId, days }),
+  draftReminder: (draftId: number) => invoke<number | null>("draft_reminder", { draftId }),
+  dueFollowUps: () => invoke<FollowUp[]>("due_follow_ups"),
+  dismissFollowUp: (id: number) => invoke<void>("dismiss_follow_up", { id }),
   addDraftAttachment: (
     draftId: number,
     filename: string,
@@ -407,6 +415,20 @@ export const aiApi = {
   customModels: (url: string, key?: string) =>
     invoke<AiModel[]>("custom_models", { url, key: key || null }),
 };
+
+/** A sent message still unanswered past its reminder day. */
+export interface FollowUp {
+  id: number;
+  accountId: string;
+  subject: string;
+  recipients: string;
+  /** Unix seconds. */
+  sentAt: number;
+  /** Where the sent copy is, once synced; null before. */
+  folderId: number | null;
+  threadId: number | null;
+  messageId: number | null;
+}
 
 /** What to show the user for a failed AI request. Codes the backend gives a
  *  specific meaning get a specific message; anything else falls through to what

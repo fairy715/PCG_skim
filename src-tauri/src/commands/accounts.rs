@@ -129,7 +129,7 @@ async fn finish_add_account(
 pub async fn add_account(
     app: AppHandle,
     state: State<'_, AppState>,
-    input: AddAccountInput,
+    mut input: AddAccountInput,
     password: String,
 ) -> Result<Account> {
     let creds = imap_client::Credentials::Password(password.clone());
@@ -143,9 +143,31 @@ pub async fn add_account(
     if input.provider == local_store::POP3 {
         // POP3 account (fork addition): the host/port fields carry the POP3
         // server, and the login is verified over POP3 instead.
-        let mut session =
-            pop3_client::login(&input.imap_host, input.imap_port, user, &password).await?;
-        session.quit().await;
+        match pop3_client::login(&input.imap_host, input.imap_port, user, &password).await {
+            Ok(mut session) => session.quit().await,
+            Err(refused) => {
+                // A company can have a second server for the colleagues the
+                // first one does not take (PCI: `zext`, then `zint`). The
+                // address cannot say which, so the sign-in finds out. When
+                // that one refuses too, the first refusal is the news: it is
+                // the server the form named.
+                let Some(other) = crate::company::other_mail_server(&input.email, &input.imap_host)
+                else {
+                    return Err(refused);
+                };
+                let Ok(mut session) =
+                    pop3_client::login(other.imap_host, other.imap_port, user, &password).await
+                else {
+                    return Err(refused);
+                };
+                session.quit().await;
+                input.imap_host = other.imap_host.into();
+                input.imap_port = other.imap_port;
+                input.smtp_host = other.smtp_host.into();
+                input.smtp_port = other.smtp_port;
+                input.smtp_security = other.smtp_security.into();
+            }
+        }
     } else {
         let session = imap_client::login(&input.imap_host, input.imap_port, user, &creds).await?;
         drop(session); // connection verified; the sync engine opens its own

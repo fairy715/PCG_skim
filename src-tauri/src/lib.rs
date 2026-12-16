@@ -374,6 +374,7 @@ pub fn run() {
             commands::accounts::remove_account,
             commands::accounts::inbox_unread_counts,
             commands::contacts::list_contacts,
+            commands::contacts::contact_phone,
             commands::contacts::save_contact,
             commands::contacts::delete_contacts,
             commands::contacts::list_contact_groups,

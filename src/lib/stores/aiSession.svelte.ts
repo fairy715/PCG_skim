@@ -199,7 +199,7 @@ function send(session: ChatSession, question: string) {
     reasoning: () => apply(session, { t: "reasoning" }),
     toolCall: (id, kind, arg) => apply(session, { t: "toolCall", id, kind, arg }),
     toolDone: (id, count) => apply(session, { t: "toolDone", id, count }),
-    done: (citations) => {
+    done: (citations, moves) => {
       streams.delete(session.id);
       // An answer that came back blank is a failure, not a turn — committing it
       // would leave an empty violet card sitting in the thread.
@@ -207,7 +207,7 @@ function send(session: ChatSession, question: string) {
         apply(session, { t: "fail", why: t("ai.no_answer") });
         return;
       }
-      apply(session, { t: "answer", content: session.answer, citations });
+      apply(session, { t: "answer", content: session.answer, citations, moves });
     },
     error: (code, message) => {
       streams.delete(session.id);

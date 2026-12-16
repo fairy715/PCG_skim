@@ -16,6 +16,7 @@
   import { createSlowStart } from "../lib/slow-start.svelte";
   import { ui } from "../lib/stores/ui.svelte";
   import ChatViewToggle from "./ChatViewToggle.svelte";
+  import MoveProposals from "./MoveProposals.svelte";
 
   interface Props {
     session: ChatSession;
@@ -176,6 +177,9 @@
                   </div>
                 </div>
               {/if}
+              {#if turn.moves?.length}
+                <MoveProposals moves={turn.moves} key={`${session.id}:${ti + 2}`} />
+              {/if}
             {/if}
           {/each}
 
@@ -185,14 +189,22 @@
                 {#each session.steps as step (step.id)}
                   <div class="step" class:done={step.done}>
                     <span class="step-icon"
-                      >{step.kind === "read" ? "📧" : step.kind === "fetch" ? "🌐" : "🔍"}</span
+                      >{step.kind === "read"
+                        ? "📧"
+                        : step.kind === "fetch"
+                          ? "🌐"
+                          : step.kind === "move"
+                            ? "📁"
+                            : "🔍"}</span
                     >
                     <span class="step-label"
                       >{step.kind === "read"
                         ? t("ai.step.read", { arg: step.arg })
                         : step.kind === "fetch"
                           ? t("ai.step.fetch", { arg: step.arg })
-                          : t("ai.step.search", { arg: step.arg })}</span
+                          : step.kind === "move"
+                            ? t("ai.step.move", { arg: step.arg })
+                            : t("ai.step.search", { arg: step.arg })}</span
                     >
                     {#if step.done}
                       {#if step.count !== null}

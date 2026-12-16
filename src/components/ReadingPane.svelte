@@ -11,6 +11,7 @@
   import AttachmentChips from "./AttachmentChips.svelte";
   import CopyAffordance from "./CopyAffordance.svelte";
   import AddContactAffordance from "./AddContactAffordance.svelte";
+  import ChatAffordance from "./ChatAffordance.svelte";
   import HtmlViewer from "./HtmlViewer.svelte";
   import InviteCard from "./InviteCard.svelte";
 
@@ -762,6 +763,7 @@
           </span>
           <CopyAffordance value={message.from.addr} label={t("reading.copy_address")} />
           <AddContactAffordance name={message.from.name} email={message.from.addr} />
+          <ChatAffordance email={message.from.addr} subject={message.subject ?? ""} />
         </div>
         {@render recipientsLine(message)}
       </div>

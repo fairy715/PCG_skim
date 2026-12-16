@@ -150,7 +150,14 @@ fn search_hits(
                   ROW_NUMBER() OVER (PARTITION BY COALESCE(m.thread_id, -m.id)
                                      ORDER BY m.date DESC, m.id DESC) AS rn
            FROM messages m
-           WHERE m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1)
+           WHERE (m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1)
+                  -- Fork addition: or an attachment whose name holds every
+                  -- word typed (develop schedule finds Develop Schedule.xlsx).
+                  OR m.id IN (SELECT a.message_id FROM attachments a
+                              WHERE a.is_inline = 0 AND a.filename IS NOT NULL
+                                AND NOT EXISTS (SELECT 1 FROM json_each(?4) t
+                                                WHERE instr(lower(a.filename),
+                                                            lower(t.value)) = 0)))
              AND (?3 IS NULL OR m.account_id = ?3)
          )
          SELECT h.id, h.thread_id, h.folder_id, f.role, h.subject, h.from_name, h.from_addr,
@@ -160,26 +167,30 @@ fn search_hits(
          ORDER BY h.date DESC, h.id DESC
          LIMIT ?2",
     )?;
+    let terms_json = serde_json::to_string(terms).unwrap_or_else(|_| "[]".into());
     let terms: Vec<Vec<char>> = terms
         .iter()
         .map(|t| t.chars().map(fold).collect())
         .collect();
     let rows = stmt
-        .query_map(rusqlite::params![fts_query, limit, account_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Option<i64>>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, Option<String>>(10)?,
-            ))
-        })?
+        .query_map(
+            rusqlite::params![fts_query, limit, account_id, terms_json],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut body_stmt =
         // Fork: only the start of a body is searched for an excerpt. The
@@ -190,6 +201,10 @@ fn search_hits(
         conn.prepare_cached(
             "SELECT substr(body_text, 1, 65536) FROM message_bodies WHERE message_id = ?1",
         )?;
+    let mut files_stmt = conn.prepare_cached(
+        "SELECT filename FROM attachments
+         WHERE message_id = ?1 AND is_inline = 0 AND filename IS NOT NULL",
+    )?;
     let mut hits = Vec::with_capacity(rows.len());
     for (id, thread_id, folder_id, role, subject, from_name, from_addr, date, to, cc, snippet) in
         rows
@@ -227,6 +242,23 @@ fn search_hits(
                 .flatten()
                 .and_then(|b| excerpt(&b, &terms))
         };
+        // Found by a file it carries: name the file, so the row says why.
+        let file_match = if visible || around_match.is_some() {
+            None
+        } else {
+            let names = files_stmt
+                .query_map([id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            names
+                .into_iter()
+                .find(|n| {
+                    let n: String = n.chars().map(fold).collect();
+                    terms
+                        .iter()
+                        .all(|t| n.contains(&t.iter().collect::<String>()))
+                })
+                .map(|n| format!("\u{1F4CE} {n}"))
+        };
         let opening = snippet
             .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|s| !s.is_empty());
@@ -238,7 +270,7 @@ fn search_hits(
             who,
             subject,
             date,
-            preview: around_match.or(opening),
+            preview: around_match.or(file_match).or(opening),
         });
     }
     Ok(hits)
@@ -415,6 +447,68 @@ mod thread_id_tests {
             assert!(message_ids_for_threads(conn, &[])?.is_empty());
             // An id that matches no thread contributes nothing.
             assert!(message_ids_for_threads(conn, &[999_999])?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn search_finds_mail_by_its_attachment_name() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a1', 'me@pci.co.id', 'pop3', 'zext', 'zext', 0)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO folders (account_id, imap_name, role, display_name, unread_count, sort_order)
+                 VALUES ('a1', 'INBOX', 'inbox', 'Inbox', 0, 0)",
+                [],
+            )?;
+            let inbox: i64 = conn.last_insert_rowid();
+            let msg = |uid: u32, subject: &str| NewMessage {
+                account_id: "a1".into(),
+                folder_id: inbox,
+                uid,
+                message_id: Some(format!("<{uid}@pci.co.id>")),
+                subject: Some(subject.into()),
+                from_addr: Some("sumiati@pci.co.id".into()),
+                date: i64::from(uid),
+                ..Default::default()
+            };
+            let (with_file, _) = insert_message(conn, &msg(1, "Jadwal minggu depan"))?.unwrap();
+            let (inline_logo, _) = insert_message(conn, &msg(2, "Newsletter"))?.unwrap();
+            insert_message(conn, &msg(3, "Lunch"))?.unwrap();
+            let file = |name: &str, inline: bool| crate::db::bodies::StoredAttachment {
+                filename: Some(name.into()),
+                mime_type: None,
+                size: 1,
+                content_id: None,
+                is_inline: inline,
+                cache_path: String::new(),
+            };
+            crate::db::bodies::set_body(conn, with_file, None, Some("see file"), "see file", &[file("Develop Schedule.xlsx", false)])?;
+            crate::db::bodies::set_body(conn, inline_logo, None, Some("hi"), "hi", &[file("schedule-logo.png", true)])?;
+
+            let find = |words: &str| -> rusqlite::Result<Vec<i64>> {
+                let q = super::build_fts_query(words).unwrap();
+                let terms = super::raw_terms(words);
+                Ok(super::search_hits(conn, &q, &terms, 10, None)?
+                    .into_iter()
+                    .map(|h| h.message_id)
+                    .collect())
+            };
+            // Every word, in any order and case, inside the one file name.
+            assert_eq!(find("schedule DEVELOP")?, vec![with_file]);
+            assert_eq!(find("develop sched")?, vec![with_file]);
+            let q = super::build_fts_query("develop").unwrap();
+            let hit = &super::search_hits(conn, &q, &["develop".into()], 10, None)?[0];
+            assert_eq!(hit.preview.as_deref(), Some("\u{1F4CE} Develop Schedule.xlsx"));
+            // A picture inside the body is not an attachment to find it by.
+            assert_eq!(find("logo")?, Vec::<i64>::new());
+            // Words split across the name and nothing else find nothing.
+            assert_eq!(find("develop lunch")?, Vec::<i64>::new());
             Ok(())
         })
         .unwrap();

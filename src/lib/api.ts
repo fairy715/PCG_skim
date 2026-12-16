@@ -83,6 +83,8 @@ export interface ContactImportReport {
 export const api = {
   // address book
   listContacts: () => invoke<Contact[]>("list_contacts"),
+  /** Fork: the phone saved for this address, for the WhatsApp button. */
+  contactPhone: (email: string) => invoke<string | null>("contact_phone", { email }),
   saveContact: (contact: Contact) => invoke<Contact>("save_contact", { contact }),
   deleteContacts: (ids: number[]) => invoke<void>("delete_contacts", { ids }),
   listContactGroups: () => invoke<ContactGroup[]>("list_contact_groups"),
@@ -357,18 +359,28 @@ export interface Citation {
   from: string;
 }
 
+/** Fork: a folder move the AI suggested; the user confirms it. */
+export interface MoveProposal {
+  folderId: number;
+  folderName: string;
+  messageIds: number[];
+  /** The answer's [N] numbers for those emails. */
+  refs: number[];
+}
+
 export type AiEvent =
   | { type: "delta"; text: string }
   | { type: "reasoning" }
   | { type: "progress"; current: number; total: number }
   | { type: "toolCall"; id: string; kind: string; arg: string }
   | { type: "toolDone"; id: string; count: number | null }
-  | { type: "done"; citations: Citation[] }
+  | { type: "done"; citations: Citation[]; moves?: MoveProposal[] }
   | { type: "error"; code: string; message: string };
 
 export interface AiHandlers {
   delta: (text: string) => void;
-  done: (citations: Citation[]) => void;
+  /** `moves`: folder moves the mailbox chat suggested (fork), never applied. */
+  done: (citations: Citation[], moves?: MoveProposal[]) => void;
   error: (code: string, message: string) => void;
   /** The model started reasoning: nothing to render, but it is working and
    *  not still loading. Sent once per round, by every provider, and required
@@ -489,7 +501,7 @@ export function aiStream(
         on.toolDone?.(event.id, event.count);
         break;
       case "done":
-        on.done(event.citations);
+        on.done(event.citations, event.moves ?? []);
         break;
       case "error":
         on.error(event.code, event.message);

@@ -101,6 +101,19 @@ fn row_to_contact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Contact> {
 const COLS: &str = "id, name, email, company, phone, note";
 
 /// Every contact, by name; ones without a name sort by address.
+/// The phone number saved for this address, case aside.
+pub fn phone_of(conn: &Connection, email: &str) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT phone FROM pcg_contacts
+             WHERE email = ?1 COLLATE NOCASE AND phone IS NOT NULL AND phone <> ''
+             LIMIT 1",
+        [email.trim()],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+}
+
 pub fn list(conn: &Connection) -> rusqlite::Result<Vec<Contact>> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT {COLS} FROM pcg_contacts
@@ -974,6 +987,29 @@ mod tests {
             email: email.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_phone_is_found_by_address_case_aside() {
+        let db = db();
+        db.with(|conn| {
+            save(
+                conn,
+                &Contact {
+                    phone: Some("+62 812-3456-7890".into()),
+                    ..contact("Nova", "nova@pci.co.id")
+                },
+            )?;
+            save(conn, &contact("Ann", "ann@example.com"))?;
+            assert_eq!(
+                phone_of(conn, "Nova@PCI.co.id")?.as_deref(),
+                Some("+62 812-3456-7890")
+            );
+            assert_eq!(phone_of(conn, "ann@example.com")?, None);
+            assert_eq!(phone_of(conn, "who@example.com")?, None);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

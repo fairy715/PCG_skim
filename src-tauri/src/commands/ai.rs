@@ -41,6 +41,9 @@ pub enum AiEvent {
     },
     Done {
         citations: Vec<Citation>,
+        /// Fork: folder moves the mailbox chat suggested, for the user to confirm.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        moves: Vec<agent::MoveProposal>,
     },
     Error {
         code: String,
@@ -493,7 +496,10 @@ fn spawn_stream(
                         return;
                     }
                 }
-                let _ = channel.send(AiEvent::Done { citations });
+                let _ = channel.send(AiEvent::Done {
+                    citations,
+                    moves: Vec::new(),
+                });
             }
             Err(e) => {
                 let _ = channel.send(AiEvent::Error {
@@ -958,8 +964,8 @@ pub async fn ai_ask(
         )
         .await;
         match result {
-            Ok(citations) => {
-                let _ = channel.send(AiEvent::Done { citations });
+            Ok(agent::Answer { citations, moves }) => {
+                let _ = channel.send(AiEvent::Done { citations, moves });
             }
             Err(e) => {
                 let _ = channel.send(AiEvent::Error {
@@ -1055,8 +1061,8 @@ pub async fn ai_chat(
         )
         .await;
         match result {
-            Ok(citations) => {
-                let _ = channel.send(AiEvent::Done { citations });
+            Ok(agent::Answer { citations, moves }) => {
+                let _ = channel.send(AiEvent::Done { citations, moves });
             }
             Err(e) => {
                 let _ = channel.send(AiEvent::Error {
@@ -1379,6 +1385,7 @@ pub async fn ai_analyze_style(
                     .await;
                 let _ = channel.send(AiEvent::Done {
                     citations: Vec::new(),
+                    moves: Vec::new(),
                 });
             }
             Err(e) => {

@@ -41,6 +41,16 @@ pub fn with_address_book(
     Ok(out)
 }
 
+/// The saved phone number of whoever owns `email`, if the address book has
+/// one — the reading pane offers WhatsApp only then.
+#[tauri::command]
+pub async fn contact_phone(state: State<'_, AppState>, email: String) -> Result<Option<String>> {
+    state
+        .db
+        .call(move |conn| contacts::phone_of(conn, &email))
+        .await
+}
+
 #[tauri::command]
 pub async fn list_contacts(state: State<'_, AppState>) -> Result<Vec<Contact>> {
     state.db.call(|conn| contacts::list(conn)).await

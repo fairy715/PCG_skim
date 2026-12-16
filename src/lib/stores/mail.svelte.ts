@@ -636,6 +636,19 @@ export const mail = {
   get lastChecked() {
     return state.lastChecked;
   },
+  /** Fork: one mailbox's connection state and when it last checked, for the
+   *  settings page. Reads the reactive aggregate first so callers re-run when
+   *  any engine reports. */
+  accountStatus(accountId: string): { state: SyncState; message: string | null; checkedAt: number | null } {
+    void state.syncState;
+    void state.lastChecked;
+    const s = syncByAccount.get(accountId);
+    return {
+      state: s?.state ?? "idle",
+      message: s?.message ?? null,
+      checkedAt: checkedByAccount.get(accountId) ?? null,
+    };
+  },
   get syncRequested() {
     return state.syncRequested;
   },

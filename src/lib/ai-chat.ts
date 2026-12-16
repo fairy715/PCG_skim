@@ -5,13 +5,15 @@
 // window always owns the session and the request — the chat window is a view
 // that replays the same events onto its own copy. Keeping the reducer here means
 // both sides can't drift.
-import type { Citation } from "./api";
+import type { Citation, MoveProposal } from "./api";
 
 export interface ChatTurn {
   role: "user" | "assistant";
   content: string;
   /** Emails the answer cited (the mailbox-wide chat only). */
   citations: Citation[];
+  /** Fork: folder moves the answer suggested, for the user to confirm. */
+  moves?: MoveProposal[];
 }
 
 /** A step in the reasoning trace: "search" / "read" (mailbox chat) or "fetch"
@@ -79,7 +81,7 @@ export type ChatEvent =
   | { t: "cancelled" }
   | { t: "toolCall"; id: string; kind: string; arg: string }
   | { t: "toolDone"; id: string; count: number | null }
-  | { t: "answer"; content: string; citations: Citation[] }
+  | { t: "answer"; content: string; citations: Citation[]; moves?: MoveProposal[] }
   /** The digest landed: it opens the conversation as a reply to `seed`, which
    *  is sent to the model but never rendered. */
   | { t: "recap"; content: string; citations: Citation[]; seed: string }
@@ -175,7 +177,10 @@ export function applyChatEvent(s: ChatSession, ev: ChatEvent): void {
       );
       break;
     case "answer":
-      s.turns = [...s.turns, { role: "assistant", content: ev.content, citations: ev.citations }];
+      s.turns = [
+        ...s.turns,
+        { role: "assistant", content: ev.content, citations: ev.citations, moves: ev.moves },
+      ];
       s.answer = "";
       s.reasoning = false;
       s.steps = [];

@@ -68,6 +68,8 @@ pub struct ToolSet {
     pub search: bool,
     pub read: bool,
     pub fetch: bool,
+    /// Fork: may suggest filing mail into a folder (the user confirms).
+    pub propose: bool,
 }
 
 impl ToolSet {
@@ -75,11 +77,13 @@ impl ToolSet {
         search: true,
         read: true,
         fetch: true,
+        propose: true,
     };
     pub const FETCH_ONLY: Self = Self {
         search: false,
         read: false,
         fetch: true,
+        propose: false,
     };
 }
 
@@ -104,6 +108,29 @@ pub struct AgentDeps {
     pub db: Db,
     pub engines: HashMap<String, SyncHandle>,
 }
+
+/// Fork: a move the model suggested. Nothing moves until the user presses
+/// the confirm button under the answer, which calls the ordinary
+/// `move_messages` (so it goes through the op queue like any other move).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveProposal {
+    pub folder_id: i64,
+    pub folder_name: String,
+    pub message_ids: Vec<i64>,
+    /// The `[N]`s the answer can refer to.
+    pub refs: Vec<usize>,
+}
+
+/// What a run produced: the emails the answer cited, and any moves it
+/// suggested for the user to confirm.
+pub struct Answer {
+    pub citations: Vec<Citation>,
+    pub moves: Vec<MoveProposal>,
+}
+
+/// One proposal is one button; a model that suggests a dozen is not helping.
+const MAX_PROPOSALS: usize = 5;
 
 // ---- citation registry ----------------------------------------------------
 
@@ -302,6 +329,7 @@ fn openai_messages(turns: &[Turn]) -> Vec<Value> {
 const SEARCH_DESC: &str = "Search the user's mailbox. Combine any of: keyword (matches \
     subject/sender/recipients/body; ALL words must match, prefix-matched — prefer 1-2 \
     distinctive words), sender substring, subject substring, folder, attachment presence, \
+    attached file name (use attachment_name to find a file by its name), \
     unread-only, starred-only, and a date range. Leave `query` empty to list the most recent \
     emails by date (use this for \"last month\" / summary questions, together with `after`). \
     Trash and junk are excluded unless you pass folder=\"trash\" or folder=\"junk\". Returns \
@@ -316,6 +344,13 @@ const SEARCH_DESC: &str = "Search the user's mailbox. Combine any of: keyword (m
 const READ_DESC: &str = "Read the full body of a search result, identified by its [N] ref number. \
     Also returns the readable text of its attachments (PDFs, documents, spreadsheets) when available. \
     Pass thread=true to read the email's whole conversation; each message gets its own [N].";
+const MOVE_DESC: &str = "Suggest filing emails into one of the user's existing folders. Use it \
+    when the user asks to sort, file, organize or move mail. It moves NOTHING: the user sees a \
+    confirm button under your answer and decides. Pass the [N] refs of search results and the \
+    folder's exact name (or a role: inbox, archive). Call it once per destination folder. \
+    In your answer, say what you suggest and that they can confirm with the button — never \
+    say the mail has been moved. If the folder does not exist, the result lists the folders \
+    there are; suggest one of those or tell the user to create the folder first.";
 const FETCH_DESC: &str = "Open a web page and read its text. Use this ONLY when answering the user's \
     question needs the content of a page that an email links to. The `url` MUST be a link that appears \
     in the emails you are discussing — you cannot browse arbitrary sites or search the web, and any \
@@ -333,6 +368,7 @@ fn search_schema() -> Value {
             "before":  { "type": "string", "description": "only emails on/before this date, YYYY-MM-DD" },
             "folder":  { "type": "string", "description": "restrict to a folder: a role (inbox, sent, archive, trash, junk, drafts, starred) or the exact name of one of the user's own folders/labels" },
             "has_attachment": { "type": "boolean", "description": "only emails with attachments" },
+            "attachment_name": { "type": "string", "description": "only emails with an attached file whose name contains this text, e.g. \"BOM\" or \"Develop Schedule\"" },
             "unread":  { "type": "boolean", "description": "only unread emails" },
             "starred": { "type": "boolean", "description": "only starred emails" },
             "limit":   { "type": "integer", "description": "max results, 1-25 (default 10)" }
@@ -348,6 +384,17 @@ fn read_schema() -> Value {
             "thread": { "type": "boolean", "description": "read the whole conversation this email belongs to, not just this message" }
         },
         "required": ["ref"]
+    })
+}
+
+fn move_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "refs": { "type": "array", "items": { "type": "integer" }, "description": "the [N] numbers of the emails to file" },
+            "folder": { "type": "string", "description": "the destination folder's exact name, or a role (inbox, archive)" }
+        },
+        "required": ["refs", "folder"]
     })
 }
 
@@ -387,6 +434,14 @@ fn tools_for(provider: &Provider, set: ToolSet) -> Vec<Value> {
     if set.fetch {
         tools.push(tool_json(provider, "fetch_url", FETCH_DESC, fetch_schema()));
     }
+    if set.propose {
+        tools.push(tool_json(
+            provider,
+            "propose_move",
+            MOVE_DESC,
+            move_schema(),
+        ));
+    }
     tools
 }
 
@@ -413,8 +468,9 @@ pub async fn run(
     on_reasoning: &mut impl FnMut(),
     on_tool_call: &impl Fn(&str, &str, &str),
     on_tool_done: &impl Fn(&str, Option<u32>),
-) -> Result<Vec<Citation>> {
+) -> Result<Answer> {
     let mut reg = Registry::new();
+    let mut moves: Vec<MoveProposal> = Vec::new();
     reg.seed(prior_citations);
     let mut turns: Vec<Turn> = Vec::new();
 
@@ -538,7 +594,8 @@ pub async fn run(
             tool_calls_used += 1;
             let (kind, arg) = describe(&reg, tc);
             on_tool_call(&tc.id, kind, &arg);
-            let (content, count, is_error) = exec_tool(&deps, &mut reg, &allowed_urls, tc).await;
+            let (content, count, is_error) =
+                exec_tool(&deps, &mut reg, &allowed_urls, &mut moves, tc).await;
             on_tool_done(&tc.id, count);
             // Emails the model reads widen the fetch allowlist — a link is only
             // fetchable once it has appeared in mail. Never harvest from a
@@ -565,12 +622,12 @@ pub async fn run(
     }
 
     let cited = cited_indices(&full_text);
-    let out = reg
+    let citations = reg
         .by_index
         .into_values()
         .filter(|c| cited.contains(&c.index))
         .collect();
-    Ok(out)
+    Ok(Answer { citations, moves })
 }
 
 /// Whether a round stopped because it hit the output ceiling. Anthropic says
@@ -642,6 +699,7 @@ fn describe(reg: &Registry, tc: &ToolCall) -> (&'static str, String) {
                 .unwrap_or_default();
             ("read", arg)
         }
+        "propose_move" => ("move", str_opt(&tc.input, "folder").unwrap_or_default()),
         "fetch_url" => {
             // Show the host, so the trace reads "Reading example.com".
             let arg = str_opt(&tc.input, "url")
@@ -690,9 +748,14 @@ async fn exec_tool(
     deps: &AgentDeps,
     reg: &mut Registry,
     allowed_urls: &HashSet<String>,
+    moves: &mut Vec<MoveProposal>,
     tc: &ToolCall,
 ) -> (String, Option<u32>, bool) {
     match tc.name.as_str() {
+        "propose_move" => match propose_move(deps, reg, moves, &tc.input).await {
+            Ok(text) => (text, None, false),
+            Err(e) => (format!("proposal failed: {e}"), None, true),
+        },
         "search_emails" => match search_emails(deps, reg, &tc.input).await {
             Ok((text, count)) => (text, Some(count), false),
             Err(e) => (format!("search failed: {e}"), None, true),
@@ -909,6 +972,18 @@ async fn search_emails(
     if has_attachment {
         clauses.push("m.has_attachments = 1");
     }
+    // Fork addition: find mail by the file it carries.
+    if let Some(name) = str_opt(input, "attachment_name") {
+        clauses.push(
+            "m.id IN (SELECT message_id FROM attachments \
+             WHERE is_inline = 0 AND filename LIKE ? ESCAPE '\\')",
+        );
+        let escaped = name
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        params.push(SqlValue::Text(format!("%{escaped}%")));
+    }
     if unread {
         clauses.push("m.is_read = 0");
     }
@@ -1074,6 +1149,155 @@ async fn search_emails(
         "No emails matched. Try fewer, different, or translated keywords."
     };
     Ok((msg.to_string(), 0))
+}
+
+/// Fork: record a suggested move for the user to confirm. Checks what it can
+/// now — the refs resolve, the mail shares one account, the folder exists
+/// there — so the button it becomes is one that works.
+async fn propose_move(
+    deps: &AgentDeps,
+    reg: &Registry,
+    moves: &mut Vec<MoveProposal>,
+    input: &Value,
+) -> Result<String> {
+    let Some(folder) = str_opt(input, "folder") else {
+        return Ok("Provide the destination `folder`.".to_string());
+    };
+    let mut refs: Vec<usize> = input
+        .get("refs")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_u64)
+                .map(|n| n as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+    refs.sort_unstable();
+    refs.dedup();
+    let picked: Vec<(usize, i64)> = refs
+        .iter()
+        .filter_map(|&r| reg.citation(r).map(|c| (r, c.message_id)))
+        .collect();
+    if picked.is_empty() {
+        return Ok(
+            "None of those refs is a search result. Search first, then pass the [N] numbers."
+                .into(),
+        );
+    }
+    if moves.len() >= MAX_PROPOSALS {
+        return Ok(
+            "That is enough suggestions for one answer; let the user confirm these first.".into(),
+        );
+    }
+    let ids: Vec<i64> = picked.iter().map(|&(_, id)| id).collect();
+    let wanted = folder.clone();
+    let found = deps
+        .db
+        .call(move |conn| {
+            use rusqlite::OptionalExtension;
+            let placeholders = vec!["?"; ids.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, account_id, folder_id FROM messages WHERE id IN ({placeholders})"
+            ))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut accounts: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+            accounts.sort_unstable();
+            accounts.dedup();
+            let [account] = accounts[..] else {
+                return Ok(Err(if rows.is_empty() {
+                    "Those emails are no longer in the mailbox.".to_string()
+                } else {
+                    "Those emails belong to different accounts; mail can only be filed within \
+                     one account, so suggest one account's emails at a time."
+                        .to_string()
+                }));
+            };
+            // Same lookup as search's `folder`: a role, or a user folder by name.
+            let dest: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT id, COALESCE(NULLIF(display_name, ''), imap_name) FROM folders
+                     WHERE account_id = ?1
+                       AND COALESCE(role, '') NOT IN ('all', 'starred', 'drafts')
+                       AND (role = ?2 OR display_name = ?2 COLLATE NOCASE
+                            OR imap_name = ?2 COLLATE NOCASE)
+                     ORDER BY role IS NULL LIMIT 1",
+                    rusqlite::params![account, wanted],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((folder_id, name)) = dest else {
+                let mut stmt = conn.prepare(
+                    "SELECT COALESCE(NULLIF(display_name, ''), imap_name) FROM folders
+                     WHERE account_id = ?1
+                       AND COALESCE(role, '') NOT IN ('all', 'starred', 'drafts')
+                     ORDER BY sort_order, display_name LIMIT 60",
+                )?;
+                let names = stmt
+                    .query_map([account], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                return Ok(Err(format!(
+                    "There is no folder named \"{wanted}\". The folders are: {}.",
+                    names.join(", ")
+                )));
+            };
+            let to_move: Vec<i64> = rows
+                .iter()
+                .filter(|r| r.2 != folder_id)
+                .map(|r| r.0)
+                .collect();
+            Ok(Ok((folder_id, name, to_move)))
+        })
+        .await?;
+    let (folder_id, folder_name, message_ids) = match found {
+        Ok(v) => v,
+        Err(why) => return Ok(why),
+    };
+    if message_ids.is_empty() {
+        return Ok(format!("Those emails are already in \"{folder_name}\"."));
+    }
+    // In ref order, each ref with its own email.
+    let pairs: Vec<(usize, i64)> = picked
+        .into_iter()
+        .filter(|(_, id)| message_ids.contains(id))
+        .collect();
+    let listed = pairs
+        .iter()
+        .map(|(r, _)| format!("[{r}]"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let n = pairs.len();
+    // Asked twice for the same folder: one button, not two.
+    let p = match moves.iter().position(|p| p.folder_id == folder_id) {
+        Some(i) => &mut moves[i],
+        None => {
+            moves.push(MoveProposal {
+                folder_id,
+                folder_name: folder_name.clone(),
+                message_ids: Vec::new(),
+                refs: Vec::new(),
+            });
+            moves.last_mut().expect("just pushed")
+        }
+    };
+    for (r, id) in pairs {
+        if !p.message_ids.contains(&id) {
+            p.message_ids.push(id);
+            p.refs.push(r);
+        }
+    }
+    Ok(format!(
+        "Suggested: move {n} email(s) {listed} to \"{folder_name}\". Nothing has moved yet — \
+         the user confirms with the button under your answer."
+    ))
 }
 
 async fn read_email(deps: &AgentDeps, reg: &mut Registry, input: &Value) -> Result<String> {
@@ -1799,5 +2023,97 @@ mod tests {
             out.contains("card pickup") && !out.contains("Quarterly"),
             "{out}"
         );
+
+        // A file is found by part of its name; `_` is a letter, not a wildcard.
+        deps.db
+            .with(|conn| {
+                let report: i64 = conn.query_row(
+                    "SELECT id FROM messages WHERE subject = 'Quarterly report'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                crate::db::bodies::set_body(
+                    conn,
+                    report,
+                    None,
+                    Some("attached"),
+                    "attached",
+                    &[crate::db::bodies::StoredAttachment {
+                        filename: Some("Q3_BOM.xlsx".into()),
+                        mime_type: None,
+                        size: 1,
+                        content_id: None,
+                        is_inline: false,
+                        cache_path: String::new(),
+                    }],
+                )
+            })
+            .unwrap();
+        let mut reg = Registry::new();
+        let (out, count) = search_emails(&deps, &mut reg, &json!({ "attachment_name": "3_bom" }))
+            .await
+            .unwrap();
+        assert_eq!(count, 1, "{out}");
+        assert!(out.contains("Quarterly report"), "{out}");
+        let mut reg = Registry::new();
+        let (_, count) = search_emails(&deps, &mut reg, &json!({ "attachment_name": "3xbom" }))
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Filing: a suggestion only, checked against the real folders.
+        let mut reg = Registry::new();
+        search_emails(&deps, &mut reg, &json!({ "query": "bank" }))
+            .await
+            .unwrap();
+        let mut moves = Vec::new();
+        let out = propose_move(
+            &deps,
+            &reg,
+            &mut moves,
+            &json!({ "refs": [1, 2, 99], "folder": "CLIENTS" }),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("Nothing has moved yet"), "{out}");
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].folder_id, 3);
+        assert_eq!(moves[0].folder_name, "Clients");
+        assert_eq!(moves[0].refs, vec![1, 2]);
+        // The same folder again adds to that one button.
+        propose_move(
+            &deps,
+            &reg,
+            &mut moves,
+            &json!({ "refs": [2, 3], "folder": "Clients" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].refs, vec![1, 2, 3]);
+        // No such folder: nothing proposed, and the model learns what exists.
+        let out = propose_move(
+            &deps,
+            &reg,
+            &mut moves,
+            &json!({ "refs": [1], "folder": "Vendors" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("no folder named") && out.contains("Clients"),
+            "{out}"
+        );
+        assert_eq!(moves.len(), 1);
+        // Unknown refs only: nothing to suggest.
+        let out = propose_move(
+            &deps,
+            &reg,
+            &mut moves,
+            &json!({ "refs": [42], "folder": "Clients" }),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("Search first"), "{out}");
     }
 }

@@ -238,6 +238,30 @@ fn normalize_subject_strips_prefixes() {
     );
     assert_eq!(normalize_subject("Re[2]: Hello"), Some("hello".into()));
     assert_eq!(normalize_subject("回复: 你好"), Some("你好".into()));
+    // Fork addition: Indonesian and Traditional Chinese markers, the
+    // full-width colon, and a space before the colon.
+    for subject in [
+        "Bls: CEK MEMO 1011C487",
+        "Trs: Bls: CEK MEMO 1011C487",
+        "RE： CEK MEMO 1011C487",
+        "轉寄: Re : cek memo 1011C487",
+        "答覆：FW: CEK MEMO 1011C487",
+    ] {
+        assert_eq!(
+            normalize_subject(subject),
+            Some("cek memo 1011c487".into()),
+            "{subject}"
+        );
+    }
+    // A word that merely starts like a marker is part of the subject.
+    assert_eq!(
+        normalize_subject("Resume: Budi"),
+        Some("resume: budi".into())
+    );
+    assert_eq!(
+        normalize_subject("Trs 2026 plan"),
+        Some("trs 2026 plan".into())
+    );
     assert_eq!(normalize_subject("  "), None);
     assert_eq!(normalize_subject("Re:"), None);
 }

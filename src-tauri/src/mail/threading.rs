@@ -20,15 +20,29 @@ pub fn normalize_subject(subject: &str) -> Option<String> {
     loop {
         let lower = s.to_lowercase();
         let mut stripped = false;
+        // Fork addition: the plant's mail adds Indonesian (`Bls`, `Trs`) and
+        // Traditional Chinese (`轉寄`, `答覆`) markers, and East Asian clients
+        // write the colon full-width (`RE：`), sometimes after a space.
         for prefix in [
-            "re:", "fwd:", "fw:", "aw:", "sv:", "vs:", "odp:", "antw:", "回复:", "回覆:", "转发:",
-            "答复:", "res:", "rif:",
+            "re", "fwd", "fw", "aw", "sv", "vs", "odp", "antw", "回复", "回覆", "转发", "答复",
+            "res", "rif", "bls", "balas", "trs", "terusan", "轉寄", "轉發", "答覆", "回信",
         ] {
-            if lower.starts_with(prefix) {
-                s = s[prefix.len()..].trim_start();
-                stripped = true;
-                break;
-            }
+            let Some(rest) = lower.strip_prefix(prefix) else {
+                continue;
+            };
+            let after = rest.trim_start();
+            let Some(colon) = after.chars().next().filter(|c| matches!(c, ':' | '：')) else {
+                continue;
+            };
+            // Every prefix lowercases to itself byte for byte, so an offset
+            // into `lower` is the same offset into `s`.
+            let cut = prefix.len() + (rest.len() - after.len()) + colon.len_utf8();
+            let Some(tail) = s.get(cut..) else {
+                continue;
+            };
+            s = tail.trim_start();
+            stripped = true;
+            break;
         }
         // "Re[2]:" style
         if !stripped && (s.starts_with("Re[") || s.starts_with("re[") || s.starts_with("RE[")) {

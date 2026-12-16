@@ -470,5 +470,19 @@
   "settings.update_checking": "检查中…",
   "settings.update_current": "已是最新版本",
   "settings.update_failed": "无法检查，重试",
-  "settings.update_get": "更新到 v{version}"
+  "settings.update_get": "更新到 v{version}",
+  "compose.sent_held": "已发送",
+  "compose.undo": "撤销",
+  "compose.undo_too_late": "来不及了，邮件已经发出。",
+  "compose.attach_missing": "正文提到附件，但没有添加文件。",
+  "compose.send_anyway": "仍要发送",
+  "followup.title": "待回复",
+  "followup.hint": "发出后一直没人回复的邮件",
+  "followup.days_ago": "{n} 天前发送",
+  "followup.dismiss": "不用等了",
+  "followup.no_subject": "（无主题）",
+  "followup.remind": "未回复提醒",
+  "followup.remind_hint": "没人回复时提醒我",
+  "followup.remind_off": "关闭未回复提醒",
+  "followup.remind_days": "{n} 天未回复就提醒"
 }

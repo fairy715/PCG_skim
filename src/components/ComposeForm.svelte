@@ -10,6 +10,7 @@
   import { ai } from "../lib/stores/ai.svelte";
   import type { Account, Draft, DraftAttachment } from "../lib/types";
   import AddressInput from "./AddressInput.svelte";
+  import { mentionsAttachment } from "../lib/attachHint";
   import WindowControls from "./WindowControls.svelte";
 
   let {
@@ -389,6 +390,7 @@
         draft = d;
         showCc = d.cc.length > 0 || d.bcc.length > 0;
         attachments = await api.listDraftAttachments(draftId);
+        remindDays = await api.draftReminder(draftId).catch(() => null);
         accounts = await api.listAccounts();
       } catch (e) {
         error = errorMessage(e);
@@ -424,8 +426,26 @@
     }
   }
 
-  async function send() {
+  // Fork addition: "remind me if nobody replies in N days". Off until asked;
+  // turned on it starts at three working days' worth of patience.
+  const REMIND_CHOICES = [1, 2, 3, 5, 7, 14];
+  let remindDays = $state<number | null>(null);
+  function setRemind(days: number | null) {
+    remindDays = days;
+    if (draft) void api.setDraftReminder(draft.id, days).catch(() => {});
+  }
+
+  // Fork addition: the text says a file is attached, but none is. Asked once
+  // per Send; "Send anyway" skips the question for that press.
+  let missingAttachment = $state(false);
+
+  async function send(anyway = false) {
     if (!draft || sending) return;
+    if (!anyway && attachments.length === 0 && mentionsAttachment(splitTail(draft.body)[0] + "\n" + draft.subject)) {
+      missingAttachment = true;
+      return;
+    }
+    missingAttachment = false;
     sending = true;
     error = "";
     try {
@@ -677,18 +697,53 @@
       </div>
     {/if}
 
+    {#if missingAttachment}
+      <div class="nudge" role="alert">
+        <span class="nudge-text">{t("compose.attach_missing")}</span>
+        <button class="nudge-go" onclick={() => { missingAttachment = false; fileInput?.click(); }}>
+          {t("compose.attach")}
+        </button>
+        <button class="nudge-skip" onclick={() => void send(true)}>{t("compose.send_anyway")}</button>
+      </div>
+    {/if}
+
     {#if error}
       <div class="error">{error}</div>
     {/if}
 
     <footer class="bar">
-      <button class="send" onclick={send} disabled={sending || !draft.to.trim()}>
+      <button class="send" onclick={() => void send()} disabled={sending || !draft.to.trim()}>
         {#if sending}<ShibaThinking size={14} />{t("compose.sending")}{:else}{t("compose.send")}{/if}
       </button>
       <button class="attach" onclick={() => fileInput?.click()} title={t("compose.attach")} aria-label={t("compose.attach")}>
         <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M12.5 7.5l-5 5a3 3 0 0 1-4.243-4.243l5.657-5.657a2 2 0 0 1 2.829 2.829l-5.657 5.657a1 1 0 0 1-1.415-1.415l4.95-4.95" /></svg>
       </button>
       <input bind:this={fileInput} type="file" multiple class="file-input" onchange={pickFiles} />
+      <button
+        class="remind"
+        class:on={remindDays !== null}
+        onclick={() => setRemind(remindDays === null ? 3 : null)}
+        title={remindDays === null ? t("followup.remind_hint") : t("followup.remind_off")}
+        aria-label={t("followup.remind_hint")}
+        aria-pressed={remindDays !== null}
+      >
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="8" cy="8.5" r="5.5" /><path d="M8 5.5v3l2 1.5M6 1.5h4" />
+        </svg>
+        {#if remindDays === null}<span class="remind-label">{t("followup.remind")}</span>{/if}
+      </button>
+      {#if remindDays !== null}
+        <select
+          class="remind-days"
+          value={remindDays}
+          onchange={(e) => setRemind(Number((e.currentTarget as HTMLSelectElement).value))}
+          aria-label={t("followup.remind_hint")}
+        >
+          {#each REMIND_CHOICES as n (n)}
+            <option value={n}>{t("followup.remind_days", { n })}</option>
+          {/each}
+        </select>
+      {/if}
       <div class="grow"></div>
       {#if chrome}
         <!-- The window has no discard: closing already drops an unsaved draft.
@@ -941,6 +996,37 @@
     color: var(--danger);
     font-size: 12.5px;
   }
+  /* The missing-attachment question: a quiet line above the bar, the likely
+     answer (attach) first. */
+  .nudge {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 20px 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-m);
+    background: var(--surface-raised);
+    font-size: 13px;
+  }
+  .nudge-text {
+    flex: 1;
+    min-width: 0;
+  }
+  .nudge-go {
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: var(--radius-s);
+    background: var(--text);
+    color: var(--bg);
+  }
+  .nudge-skip {
+    color: var(--text-dim);
+    padding: 4px 6px;
+  }
+  .nudge-skip:hover {
+    color: var(--text);
+  }
 
   .bar {
     display: flex;
@@ -978,6 +1064,32 @@
   .attach:hover {
     background: var(--hover);
     color: var(--text);
+  }
+  .remind {
+    height: 34px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    border-radius: var(--radius-s);
+    color: var(--text-dim);
+    font-size: 12.5px;
+  }
+  .remind:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .remind.on {
+    color: var(--text);
+  }
+  .remind-days {
+    font: inherit;
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--surface-raised);
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-s);
+    padding: 4px 6px;
   }
   .file-input {
     display: none;

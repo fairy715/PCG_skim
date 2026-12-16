@@ -1,0 +1,257 @@
+//! "Remind me if there's no reply" (fork addition), after eM Client's Watch
+//! for Reply: a sent message the user is waiting on comes back to them when
+//! nobody has answered it in the days they chose.
+//!
+//! An answer is recognised the way threading recognises one: the reply names
+//! our Message-ID in its In-Reply-To or References, which every mail client
+//! the plant uses does. So a reply arriving cancels the reminder by itself,
+//! with no bookkeeping on the receive path.
+
+use crate::mail::threading::normalize_msgid;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+/// The longest wait a reminder may be set for.
+pub const MAX_DAYS: i64 = 30;
+
+/// Ask for a reminder on a draft (`Some(days)`), or take it back (`None`).
+pub fn set_draft_reminder(
+    conn: &Connection,
+    draft_id: i64,
+    days: Option<i64>,
+) -> rusqlite::Result<()> {
+    match days {
+        Some(d) => conn.execute(
+            "INSERT INTO draft_reminders (draft_id, days) VALUES (?1, ?2)
+             ON CONFLICT(draft_id) DO UPDATE SET days = excluded.days",
+            params![draft_id, d.clamp(1, MAX_DAYS)],
+        )?,
+        None => conn.execute(
+            "DELETE FROM draft_reminders WHERE draft_id = ?1",
+            params![draft_id],
+        )?,
+    };
+    Ok(())
+}
+
+pub fn draft_reminder(conn: &Connection, draft_id: i64) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT days FROM draft_reminders WHERE draft_id = ?1",
+        params![draft_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// The Message-ID of a built message, bare, from its header block.
+pub fn message_id_of(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut lines = text.split("\r\n").flat_map(|l| l.split('\n'));
+    let mut found: Option<String> = None;
+    for line in lines.by_ref() {
+        if line.is_empty() {
+            break;
+        }
+        if let Some(open) = found.as_mut() {
+            // A folded header continues on the next line.
+            if line.starts_with([' ', '\t']) {
+                open.push_str(line.trim());
+                continue;
+            }
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("message-id") {
+            found = Some(value.trim().to_string());
+        }
+    }
+    found.and_then(|v| normalize_msgid(&v))
+}
+
+/// The draft just went out: if it asked for a reminder, start waiting.
+/// Called after the server accepted the message, never before.
+pub fn record_sent(
+    conn: &Connection,
+    account_id: &str,
+    draft_id: i64,
+    raw: &[u8],
+    subject: &str,
+    recipients: &str,
+) -> rusqlite::Result<()> {
+    let Some(days) = draft_reminder(conn, draft_id)? else {
+        return Ok(());
+    };
+    conn.execute(
+        "DELETE FROM draft_reminders WHERE draft_id = ?1",
+        params![draft_id],
+    )?;
+    let Some(message_id) = message_id_of(raw) else {
+        return Ok(());
+    };
+    conn.execute(
+        "INSERT INTO follow_ups (account_id, message_id, subject, recipients, sent_at, due_at)
+         VALUES (?1, ?2, ?3, ?4, unixepoch(), unixepoch() + ?5 * 86400)",
+        params![account_id, message_id, subject, recipients, days],
+    )?;
+    Ok(())
+}
+
+/// One message still waiting for an answer past its day.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowUp {
+    pub id: i64,
+    pub account_id: String,
+    pub subject: String,
+    pub recipients: String,
+    pub sent_at: i64,
+    /// Where the sent copy lives locally, to open it: `(folder, thread,
+    /// message)`. `None` until the Sent copy has been synced.
+    pub folder_id: Option<i64>,
+    pub thread_id: Option<i64>,
+    pub message_id: Option<i64>,
+}
+
+const ANSWERED: &str = "EXISTS (SELECT 1 FROM message_refs r JOIN messages m ON m.id = r.message_id
+                                WHERE m.account_id = f.account_id AND r.ref = f.message_id)";
+
+/// The reminders that have come due without an answer, oldest first. Ones an
+/// answer has arrived for are dropped on the way: they have done their job.
+pub fn due(conn: &Connection) -> rusqlite::Result<Vec<FollowUp>> {
+    conn.execute(&format!("DELETE FROM follow_ups AS f WHERE {ANSWERED}"), [])?;
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.account_id, f.subject, f.recipients, f.sent_at,
+                m.folder_id, m.thread_id, m.id
+         FROM follow_ups f
+         LEFT JOIN messages m ON m.id = (SELECT id FROM messages
+                                         WHERE account_id = f.account_id
+                                           AND message_id = f.message_id
+                                         ORDER BY id LIMIT 1)
+         WHERE f.due_at <= unixepoch()
+         ORDER BY f.due_at",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(FollowUp {
+            id: r.get(0)?,
+            account_id: r.get(1)?,
+            subject: r.get(2)?,
+            recipients: r.get(3)?,
+            sent_at: r.get(4)?,
+            folder_id: r.get(5)?,
+            thread_id: r.get(6)?,
+            message_id: r.get(7)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// "Don't wait any more."
+pub fn dismiss(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM follow_ups WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Db;
+
+    const RAW: &[u8] = b"From: me@pci.co.id\r\nMessage-ID:\r\n <abc.123@pci.co.id>\r\nSubject: Jadwal\r\n\r\nMessage-ID: <not-this@x>\r\n";
+
+    fn seed(conn: &Connection) -> i64 {
+        conn.execute(
+            "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+             VALUES ('a1', 'me@pci.co.id', 'pop3', 'zext.pci.co.id', 'zext.pci.co.id', 0)",
+            [],
+        )
+        .unwrap();
+        crate::db::drafts::create(conn, "a1", "new", None, "sup@x.com", "Jadwal", "Halo")
+            .unwrap()
+            .id
+    }
+
+    fn make_due(conn: &Connection) {
+        conn.execute("UPDATE follow_ups SET due_at = unixepoch() - 1", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn the_message_id_comes_from_the_headers_even_when_folded() {
+        assert_eq!(message_id_of(RAW).as_deref(), Some("abc.123@pci.co.id"));
+        assert_eq!(message_id_of(b"Subject: x\r\n\r\nbody"), None);
+    }
+
+    #[test]
+    fn a_reminder_waits_its_days_then_comes_due() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let draft = seed(conn);
+            set_draft_reminder(conn, draft, Some(3))?;
+            assert_eq!(draft_reminder(conn, draft)?, Some(3));
+            record_sent(conn, "a1", draft, RAW, "Jadwal", "sup@x.com")?;
+            assert_eq!(draft_reminder(conn, draft)?, None, "used up by the send");
+            assert!(due(conn)?.is_empty(), "not yet");
+            make_due(conn);
+            let list = due(conn)?;
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].subject, "Jadwal");
+            assert_eq!(list[0].message_id, None, "Sent copy not synced yet");
+            dismiss(conn, list[0].id)?;
+            assert!(due(conn)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_reply_cancels_the_reminder() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let draft = seed(conn);
+            set_draft_reminder(conn, draft, Some(1))?;
+            record_sent(conn, "a1", draft, RAW, "Jadwal", "sup@x.com")?;
+            make_due(conn);
+            conn.execute(
+                "INSERT INTO folders (account_id, imap_name, role, display_name, unread_count, sort_order)
+                 VALUES ('a1', 'INBOX', 'inbox', 'Inbox', 0, 0)",
+                [],
+            )?;
+            let folder = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO messages (account_id, folder_id, uid, date, is_read, is_starred,
+                                       has_attachments, body_state)
+                 VALUES ('a1', ?1, 9, 0, 0, 0, 0, 1)",
+                params![folder],
+            )?;
+            let reply = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO message_refs (message_id, ref) VALUES (?1, 'abc.123@pci.co.id')",
+                params![reply],
+            )?;
+            assert!(due(conn)?.is_empty());
+            let left: i64 = conn.query_row("SELECT COUNT(*) FROM follow_ups", [], |r| r.get(0))?;
+            assert_eq!(left, 0, "answered reminders are cleared");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn no_reminder_asked_means_nothing_recorded() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let draft = seed(conn);
+            record_sent(conn, "a1", draft, RAW, "Jadwal", "sup@x.com")?;
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM follow_ups", [], |r| r.get(0))?;
+            assert_eq!(n, 0);
+            set_draft_reminder(conn, draft, Some(99))?;
+            assert_eq!(draft_reminder(conn, draft)?, Some(MAX_DAYS));
+            set_draft_reminder(conn, draft, None)?;
+            assert_eq!(draft_reminder(conn, draft)?, None);
+            Ok(())
+        })
+        .unwrap();
+    }
+}

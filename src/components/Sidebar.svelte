@@ -14,6 +14,20 @@
   import { drag } from "../lib/stores/drag.svelte";
   import type { Folder } from "../lib/types";
   import Contacts from "./Contacts.svelte";
+  import { followUps } from "../lib/stores/followUps.svelte";
+
+  followUps.init();
+  // The waiting list folds open under its row; closed again on every new start.
+  let followOpen = $state(false);
+  function sentAgo(sentAt: number): string {
+    const days = Math.max(1, Math.floor((Date.now() / 1000 - sentAt) / 86400));
+    return t("followup.days_ago", { n: days });
+  }
+  function openFollowUp(f: (typeof followUps.items)[number]) {
+    if (f.folderId !== null && f.messageId !== null) {
+      void mail.openLocation(f.folderId, f.threadId, f.messageId);
+    }
+  }
 
   // The settings button shows the user's own initial. An imported archive is
   // named after its file ("2019-backup.pst"), so it never stands for them.
@@ -204,6 +218,45 @@
           {/if}
         </button>
       {/each}
+      {#if followUps.items.length > 0}
+        <!-- Only while something is overdue: an empty "waiting" row would be
+             one more thing to look at for nothing. -->
+        <button
+          class="item follow"
+          class:selected={followOpen}
+          onclick={() => (followOpen = !followOpen)}
+          title={collapsed ? t("followup.title") : t("followup.hint")}
+        >
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="8.5" r="5.5" /><path d="M8 5.5v3l2 1.5M6 1.5h4" />
+          </svg>
+          <span class="name">{t("followup.title")}</span>
+          <span class="count">{followUps.items.length}</span>
+        </button>
+        {#if followOpen && !collapsed}
+          <div class="follow-list">
+            {#each followUps.items as f (f.id)}
+              <div class="follow-row">
+                <button
+                  class="follow-open"
+                  onclick={() => openFollowUp(f)}
+                  disabled={f.messageId === null}
+                  title={f.subject}
+                >
+                  <span class="follow-subject">{f.subject || t("followup.no_subject")}</span>
+                  <span class="follow-meta">{sentAgo(f.sentAt)} · {f.recipients}</span>
+                </button>
+                <button
+                  class="follow-done"
+                  onclick={() => void followUps.dismiss(f.id)}
+                  title={t("followup.dismiss")}
+                  aria-label={t("followup.dismiss")}
+                >×</button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      {/if}
     </div>
 
     {#if labels.length > 0 || canCreate}
@@ -257,6 +310,14 @@
   </div>
 
   <div class="footer">
+    {#if mail.heldSend}
+      <div class="sync held microlabel" role="status">
+        <span class="name">{t("compose.sent_held")}</span>
+        <button class="undo" onclick={() => void mail.undoSend()}>
+          {t("compose.undo")} · {mail.heldSend.left}
+        </button>
+      </div>
+    {/if}
     {#if mail.opError}
       <button
         class="sync error microlabel"
@@ -580,6 +641,58 @@
     font-size: 11px;
     color: var(--text-dim);
   }
+  /* "Waiting for a reply": the sent mail nobody has answered in time. */
+  .follow-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 2px 0 6px 22px;
+  }
+  .follow-row {
+    display: flex;
+    align-items: center;
+    border-radius: var(--radius-s);
+  }
+  .follow-row:hover {
+    background: var(--hover);
+  }
+  .follow-open {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 5px 8px;
+    text-align: left;
+  }
+  .follow-subject,
+  .follow-meta {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .follow-subject {
+    font-size: 12.5px;
+    color: var(--text);
+  }
+  .follow-meta {
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+  .follow-done {
+    flex-shrink: 0;
+    width: 24px;
+    height: 24px;
+    color: var(--text-faint);
+    visibility: hidden;
+  }
+  .follow-row:hover .follow-done,
+  .follow-done:focus-visible {
+    visibility: visible;
+  }
+  .follow-done:hover {
+    color: var(--text);
+  }
   .dot {
     width: 8px;
     height: 8px;
@@ -752,6 +865,30 @@
   }
   .sync.update {
     color: var(--text-dim);
+  }
+  /* The undo offer after a send: one quiet line, the action on the right. */
+  .sync.held {
+    color: var(--text-dim);
+  }
+  .sync.held .name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .undo {
+    flex-shrink: 0;
+    padding: 2px 8px;
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-s);
+    color: var(--text);
+  }
+  .undo:hover {
+    background: var(--hover);
+  }
+  .sidebar.collapsed .sync.held .name {
+    display: none;
   }
   .update-go {
     display: flex;

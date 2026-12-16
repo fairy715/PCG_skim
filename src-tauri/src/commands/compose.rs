@@ -7,7 +7,7 @@ use crate::mail::threading;
 use crate::state::AppState;
 use serde::Serialize;
 use serde_json::json;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -681,24 +681,99 @@ pub async fn send_draft(app: AppHandle, state: State<'_, AppState>, draft_id: i6
     }
 
     let account_id = draft.account_id.clone();
-    state
+    // Held a few seconds before the engine may send it (fork addition), so a
+    // wrong recipient or a missing line can still be taken back: every window
+    // hears `send:held`, and the main one offers Undo until the hold runs out.
+    let op_id = state
         .db
         .call(move |conn| {
-            bodies::enqueue_op(
+            bodies::enqueue_held_op(
                 conn,
                 &draft.account_id,
                 "send",
                 &json!({ "draftId": draft.id }),
+                UNDO_SEND_SECS,
             )
         })
         .await?;
-
-    let engines = state.engines.lock().await;
-    if let Some(handle) = engines.get(&account_id) {
-        handle.run_ops();
-    }
+    let _ = app.emit(
+        "send:held",
+        json!({ "opId": op_id, "draftId": draft_id, "seconds": UNDO_SEND_SECS }),
+    );
     let _ = app.emit("drafts:updated", json!({}));
+
+    // Wake the engine once the hold is over. Should the app quit first, the op
+    // is still queued and goes out with the next pass after the restart.
+    let waker = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let hold = std::time::Duration::from_secs(UNDO_SEND_SECS as u64);
+        tokio::time::sleep(hold + std::time::Duration::from_millis(1200)).await;
+        let state = waker.state::<AppState>();
+        let engines = state.engines.lock().await;
+        if let Some(handle) = engines.get(&account_id) {
+            handle.run_ops();
+        }
+    });
     Ok(())
+}
+
+/// Ask to be reminded when this draft, once sent, gets no reply in `days`
+/// (fork addition); `None` takes the request back.
+#[tauri::command]
+pub async fn set_draft_reminder(
+    state: State<'_, AppState>,
+    draft_id: i64,
+    days: Option<i64>,
+) -> Result<()> {
+    state
+        .db
+        .call(move |conn| crate::db::follow_ups::set_draft_reminder(conn, draft_id, days))
+        .await
+}
+
+#[tauri::command]
+pub async fn draft_reminder(state: State<'_, AppState>, draft_id: i64) -> Result<Option<i64>> {
+    state
+        .db
+        .call(move |conn| crate::db::follow_ups::draft_reminder(conn, draft_id))
+        .await
+}
+
+/// Sent messages still unanswered past the day their sender chose.
+#[tauri::command]
+pub async fn due_follow_ups(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::db::follow_ups::FollowUp>> {
+    state.db.call(|conn| crate::db::follow_ups::due(conn)).await
+}
+
+#[tauri::command]
+pub async fn dismiss_follow_up(state: State<'_, AppState>, id: i64) -> Result<()> {
+    state
+        .db
+        .call(move |conn| crate::db::follow_ups::dismiss(conn, id))
+        .await
+}
+
+/// How long a sent message waits before it really goes out (fork addition).
+const UNDO_SEND_SECS: i64 = 10;
+
+/// Take back a message sent moments ago (fork addition). Returns the draft,
+/// which was never touched, so the composer can reopen it; `too_late` once the
+/// engine has it.
+#[tauri::command]
+pub async fn undo_send(app: AppHandle, state: State<'_, AppState>, op_id: i64) -> Result<i64> {
+    let payload = state
+        .db
+        .call(move |conn| bodies::cancel_held_op(conn, op_id, "send"))
+        .await?
+        .ok_or_else(|| SkimError::other("too_late", "the message has already been sent"))?;
+    let draft_id = payload["draftId"]
+        .as_i64()
+        .ok_or_else(|| SkimError::other("mail", "send op without a draft"))?;
+    let _ = app.emit("send:undone", json!({ "opId": op_id, "draftId": draft_id }));
+    let _ = app.emit("drafts:updated", json!({}));
+    Ok(draft_id)
 }
 
 #[tauri::command]

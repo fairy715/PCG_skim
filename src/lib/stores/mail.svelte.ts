@@ -1,7 +1,7 @@
 // Mail data store: the frontend's mirror of the Rust cache. Refreshed on
 // backend events, mutated optimistically by UI actions later.
 import { listen } from "@tauri-apps/api/event";
-import { api, reportError, type ListSort } from "../api";
+import { api, errorCode, reportError, type ListSort } from "../api";
 import { t } from "../i18n/index.svelte";
 import type { Account, Folder, SyncState, ThreadRow } from "../types";
 
@@ -44,6 +44,9 @@ const state = $state({
   anchorKey: null as number | null,
   // Transient notice for a queued op that failed after all retries.
   opError: null as string | null,
+  // A send still held back, so it can be undone (fork addition): seconds left
+  // tick down to zero, then the offer goes.
+  heldSend: null as { opId: number; draftId: number; left: number } | null,
   // The last attempt to read folders or mail out of the cache failed. Without
   // this an empty list is ambiguous, and the app answers "nothing to skim" to
   // a mailbox full of mail — the one thing it must never do.
@@ -70,6 +73,13 @@ let listenersAttached = false;
  *  user a full poll interval of staring at an empty list. */
 let missedRefresh = false;
 let opErrorTimer: ReturnType<typeof setTimeout> | null = null;
+let heldTimer: ReturnType<typeof setInterval> | null = null;
+
+function clearHeld() {
+  state.heldSend = null;
+  if (heldTimer) clearInterval(heldTimer);
+  heldTimer = null;
+}
 // Last reported engine state per account — the unified view's indicator
 // aggregates these instead of following one mailbox.
 const syncByAccount = new Map<string, { state: SyncState; message: string | null }>();
@@ -182,6 +192,20 @@ async function attachListeners() {
     if (e.payload.folderId === state.selectedFolderId) {
       state.syncProgress = { done: e.payload.done, total: e.payload.total };
     }
+  });
+  // A send went into its hold (fork addition), from this window or a compose
+  // window: offer Undo until the backend lets the engine have it. The last
+  // second is not offered — by then the answer could only be "too late".
+  await listen<{ opId: number; draftId: number; seconds: number }>("send:held", (e) => {
+    clearHeld();
+    state.heldSend = { opId: e.payload.opId, draftId: e.payload.draftId, left: e.payload.seconds - 1 };
+    heldTimer = setInterval(() => {
+      if (!state.heldSend || state.heldSend.left <= 1) clearHeld();
+      else state.heldSend = { ...state.heldSend, left: state.heldSend.left - 1 };
+    }, 1000);
+  });
+  await listen<{ opId: number }>("send:undone", (e) => {
+    if (state.heldSend?.opId === e.payload.opId) clearHeld();
   });
   // A queued mutation gave up after retries. Tell the user, and refresh so any
   // optimistic state the backend rolled back (e.g. a reverted RSVP) reappears.
@@ -617,6 +641,23 @@ export const mail = {
   },
   get opError() {
     return state.opError;
+  },
+  get heldSend() {
+    return state.heldSend;
+  },
+  /** Take the held send back and reopen it in a compose window. */
+  async undoSend() {
+    const held = state.heldSend;
+    if (!held) return;
+    clearHeld();
+    try {
+      const draftId = await api.undoSend(held.opId);
+      await api.openComposeWindow(draftId);
+    } catch (e) {
+      showOpError(
+        errorCode(e) === "too_late" ? t("compose.undo_too_late") : t("ops.failed"),
+      );
+    }
   },
   dismissOpError() {
     state.opError = null;

@@ -497,5 +497,19 @@
   "settings.update_checking": "Checking…",
   "settings.update_current": "Up to date",
   "settings.update_failed": "Couldn't check — retry",
-  "settings.update_get": "Update to v{version}"
+  "settings.update_get": "Update to v{version}",
+  "compose.sent_held": "Sent",
+  "compose.undo": "Undo",
+  "compose.undo_too_late": "Too late — the message has already gone out.",
+  "compose.attach_missing": "You mention an attachment, but nothing is attached.",
+  "compose.send_anyway": "Send anyway",
+  "followup.title": "Waiting for reply",
+  "followup.hint": "Sent mail nobody has answered in time",
+  "followup.days_ago": "sent {n} d ago",
+  "followup.dismiss": "Stop waiting",
+  "followup.no_subject": "(no subject)",
+  "followup.remind": "Remind me",
+  "followup.remind_hint": "Remind me if nobody replies",
+  "followup.remind_off": "Turn the reply reminder off",
+  "followup.remind_days": "if no reply in {n} d"
 }

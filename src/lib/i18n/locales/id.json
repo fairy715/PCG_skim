@@ -497,5 +497,19 @@
   "settings.update_checking": "Memeriksa…",
   "settings.update_current": "Sudah versi terbaru",
   "settings.update_failed": "Gagal memeriksa — coba lagi",
-  "settings.update_get": "Perbarui ke v{version}"
+  "settings.update_get": "Perbarui ke v{version}",
+  "compose.sent_held": "Terkirim",
+  "compose.undo": "Batalkan",
+  "compose.undo_too_late": "Terlambat — email sudah terkirim.",
+  "compose.attach_missing": "Anda menyebut lampiran, tetapi belum ada file yang dilampirkan.",
+  "compose.send_anyway": "Tetap kirim",
+  "followup.title": "Menunggu balasan",
+  "followup.hint": "Email terkirim yang belum dibalas tepat waktu",
+  "followup.days_ago": "dikirim {n} hari lalu",
+  "followup.dismiss": "Berhenti menunggu",
+  "followup.no_subject": "(tanpa subjek)",
+  "followup.remind": "Ingatkan saya",
+  "followup.remind_hint": "Ingatkan saya jika tidak ada balasan",
+  "followup.remind_off": "Matikan pengingat balasan",
+  "followup.remind_days": "jika {n} hari tidak dibalas"
 }

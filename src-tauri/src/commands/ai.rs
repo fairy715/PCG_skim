@@ -545,6 +545,12 @@ async fn store_translation(job: TranslationJob, answer: &str) -> Result<()> {
     // Segment numbers are the index plus one, with no gaps, so asking for each
     // one by name is exact where comparing counts is not: a reply that skips a
     // number while inventing one out of range keeps the total intact.
+    if extracted.echoes(&segments) {
+        return Err(SkimError::other(
+            "ai_untranslated",
+            "the reply repeated the original",
+        ));
+    }
     let answered_all = (1..=extracted.len() as u32).all(|id| segments.contains_key(&id));
     let truncated = truncated || !answered_all;
     let (html, text) = match (&html, &text) {
@@ -1177,6 +1183,11 @@ const TRANSLATE_MAX_SEGMENTS: usize = 250;
 /// past that is a mailing-list digest or a pasted log, where waiting through
 /// another dozen round trips is worse than leaving the tail as it is.
 const TRANSLATE_MAX_REQUESTS: usize = 5;
+/// [`TRANSLATE_MAX_CHARS`] and [`TRANSLATE_MAX_REQUESTS`] for an
+/// OpenAI-compatible endpoint (fork addition): the same 50k characters in
+/// smaller requests. See `ai_translate`.
+const TRANSLATE_MAX_CHARS_COMPAT: usize = 3_000;
+const TRANSLATE_MAX_REQUESTS_COMPAT: usize = 17;
 
 /// Translate one message's body into the user's language, in place.
 ///
@@ -1207,11 +1218,15 @@ pub async fn ai_translate(
     if extracted.is_empty() {
         return Err(SkimError::other("ai", "nothing to translate"));
     }
-    let truncated = extracted.split(
-        TRANSLATE_MAX_CHARS,
-        TRANSLATE_MAX_SEGMENTS,
-        TRANSLATE_MAX_REQUESTS,
-    );
+    // Hosted OpenAI-compatible tiers count tokens per minute, and a free one
+    // (Groq's) allows less than one full-size request: smaller requests each
+    // fit, and the rate-limit wait spaces them out. Same total reach.
+    let (max_chars, max_requests) = if ctx.endpoint.is_some() {
+        (TRANSLATE_MAX_CHARS_COMPAT, TRANSLATE_MAX_REQUESTS_COMPAT)
+    } else {
+        (TRANSLATE_MAX_CHARS, TRANSLATE_MAX_REQUESTS)
+    };
+    let truncated = extracted.split(max_chars, TRANSLATE_MAX_SEGMENTS, max_requests);
     // After the budget: the subject is one short line the pane shows above the
     // body, and it must never be what gets dropped.
     extracted.add_subject(&block.subject);
@@ -1221,7 +1236,13 @@ pub async fn ai_translate(
     let mut system = String::new();
     let mut rounds = Vec::new();
     for list in extracted.prompt_lists() {
-        let (sys, user) = prompts::translate(&block, &list, &ctx.locale);
+        let (mut sys, user) = prompts::translate(&block, &list, &ctx.locale);
+        // Qwen3's own switch for answering without reasoning first (fork
+        // addition): a translation gains nothing from it, and on a hosted free
+        // tier the reasoning spends the same per-minute tokens as the answer.
+        if ctx.endpoint.is_some() && ctx.model.to_ascii_lowercase().contains("qwen3") {
+            sys.push_str("\n\n/no_think");
+        }
         system = sys;
         rounds.push(user_turn(user));
     }

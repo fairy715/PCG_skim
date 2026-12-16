@@ -30,6 +30,8 @@ let update: Update | null = null;
 let dismissed = "";
 let lastCheck = 0;
 let started = false;
+/** Installed through a package manager, which owns the version. */
+let managed = false;
 
 async function checkNow() {
   if (state.status !== "idle") return;
@@ -66,7 +68,10 @@ export const updater = {
     started = true;
     // Installed through a package manager: it owns the version, so never
     // check and never offer — the banner would install a duplicate copy.
-    if (settings.update_managed === "1") return;
+    if (settings.update_managed === "1") {
+      managed = true;
+      return;
+    }
     dismissed = settings.update_dismissed ?? "";
     lastCheck = Number(settings.update_last_check) || 0;
     const tick = () => {
@@ -122,6 +127,36 @@ export const updater = {
       state.status = "error";
     } catch {
       state.status = "error";
+    }
+  },
+
+  /** Whether a check makes sense here at all (fork addition). */
+  get checkable() {
+    return !managed;
+  },
+
+  /** "Check for updates" in Settings (fork addition). Asks GitHub now rather
+   * than waiting for the daily tick, and offers even a version the user once
+   * dismissed — asking is changing their mind. An offer lands in the same
+   * sidebar banner the automatic check uses. */
+  async checkManually(): Promise<"available" | "current" | "failed"> {
+    if (managed) return "current";
+    if (state.status !== "idle" && state.status !== "error") return "available";
+    try {
+      const found = await check();
+      lastCheck = Date.now();
+      void api.setSetting("update_last_check", String(lastCheck)).catch(() => {});
+      if (!found) return "current";
+      update = found;
+      state.version = found.version;
+      state.status = "available";
+      if (dismissed === found.version) {
+        dismissed = "";
+        void api.setSetting("update_dismissed", "").catch(() => {});
+      }
+      return "available";
+    } catch {
+      return "failed";
     }
   },
 

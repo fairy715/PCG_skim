@@ -463,5 +463,12 @@
   "invite.reply_accepted": "{who} 已接受邀请",
   "invite.reply_declined": "{who} 已拒绝邀请",
   "invite.reply_tentative": "{who} 可能参加",
-  "invite.reply_other": "{who} 已回复邀请"
+  "invite.reply_other": "{who} 已回复邀请",
+  "ai.rate_limited": "AI 账号的用量暂时用完了。请等一分钟再试，或向 AI 服务商提高套餐上限。",
+  "ai.untranslated": "AI 把原文原样交回，没有翻译。请再试一次。",
+  "settings.update_check": "检查更新",
+  "settings.update_checking": "检查中…",
+  "settings.update_current": "已是最新版本",
+  "settings.update_failed": "无法检查，重试",
+  "settings.update_get": "更新到 v{version}"
 }

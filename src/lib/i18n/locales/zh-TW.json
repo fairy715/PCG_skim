@@ -50,7 +50,6 @@
   "onb.open_outlook_settings": "開啟 Outlook 設定",
   "onb.retry": "再試一次",
   "onb.err_starttls_unsupported": "這台伺服器在連接埠 143 不提供加密，而 Shiba Mail 絕不會透過未加密的連線登入。請改試 IMAP 連接埠 993。",
-
   "onb.err_plaintext_port": "伺服器的回應未加密——這看起來不是 TLS 連接埠。多數郵件服務使用 IMAP 連接埠 993，少數使用 143。",
   "onb.err_oauth_cancelled": "已取消登入。",
   "onb.err_admin_consent": "你的組織不允許應用程式在未經管理員核准的情況下登入。請管理員核准 Shiba Mail 後再試一次。",
@@ -63,7 +62,6 @@
   "secrets.unavailable_title": "Windows 無法儲存你的密碼",
   "secrets.unavailable_body": "Shiba Mail 用來存放密碼的 Windows 認證管理員沒有回應。登出 Windows 再重新登入通常就能恢復——然後再試一次。",
   "secrets.open_manager": "開啟認證管理員",
-
   "onb.footer": "開放原始碼 · Windows",
   "nav.compose": "撰寫",
   "nav.new_folder": "新增資料夾",
@@ -492,5 +490,12 @@
   "invite.reply_accepted": "{who} 已接受此邀請",
   "invite.reply_declined": "{who} 已拒絕此邀請",
   "invite.reply_tentative": "{who} 可能參加",
-  "invite.reply_other": "{who} 已回覆此邀請"
+  "invite.reply_other": "{who} 已回覆此邀請",
+  "ai.rate_limited": "AI 帳號的用量暫時用完了。請等一分鐘再試，或向 AI 供應商提高方案上限。",
+  "ai.untranslated": "AI 把原文原樣交回，沒有翻譯。請再試一次。",
+  "settings.update_check": "檢查更新",
+  "settings.update_checking": "檢查中…",
+  "settings.update_current": "已是最新版本",
+  "settings.update_failed": "無法檢查，重試",
+  "settings.update_get": "更新到 v{version}"
 }

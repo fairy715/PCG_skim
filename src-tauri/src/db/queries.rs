@@ -321,9 +321,45 @@ pub fn list_threads(
                 is_starred: r.get(7)?,
                 has_attachments: r.get::<_, i64>(8)? != 0,
                 message_count: r.get(9)?,
+                participants: Vec::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    fill_participants(conn, rows)
+}
+
+/// Fork: name everyone who wrote in each multi-message conversation, newest
+/// first, once each — the row then reads "Lukman; kiya; Yesi" the way
+/// Outlook's conversation view does. Few enough to name: a long thread stops
+/// at the first several.
+const MAX_PARTICIPANTS: usize = 6;
+
+fn fill_participants(
+    conn: &Connection,
+    mut rows: Vec<ThreadRow>,
+) -> rusqlite::Result<Vec<ThreadRow>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT COALESCE(NULLIF(trim(from_name), ''), from_addr)
+         FROM messages WHERE thread_id = ?1
+         ORDER BY date DESC, id DESC",
+    )?;
+    for row in rows.iter_mut().filter(|r| r.message_count > 1) {
+        let mut names: Vec<String> = Vec::new();
+        let found = stmt.query_map([row.id], |r| r.get::<_, Option<String>>(0))?;
+        for name in found {
+            let Some(name) = name? else { continue };
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                names.push(name);
+                if names.len() == MAX_PARTICIPANTS {
+                    break;
+                }
+            }
+        }
+        // One person writing to themselves is not a conversation of several.
+        if names.len() > 1 {
+            row.participants = names;
+        }
+    }
     Ok(rows)
 }
 
@@ -368,6 +404,7 @@ pub fn list_messages(
                 is_starred: r.get(8)?,
                 has_attachments: r.get::<_, i64>(9)? != 0,
                 message_count: 1,
+                participants: Vec::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -493,10 +530,11 @@ pub fn list_unified_threads(
                 is_starred: r.get(7)?,
                 has_attachments: r.get::<_, i64>(8)? != 0,
                 message_count: r.get(9)?,
+                participants: Vec::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    fill_participants(conn, rows)
 }
 
 /// Individual messages in a virtual folder (all accounts), newest first — the
@@ -541,6 +579,7 @@ pub fn list_unified_messages(
                 is_starred: r.get(8)?,
                 has_attachments: r.get::<_, i64>(9)? != 0,
                 message_count: 1,
+                participants: Vec::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -684,6 +723,63 @@ mod tests {
             let unified = list_unified_messages(conn, Some("inbox"), None, 0, 10, ListSort::Oldest)
                 .map(subjects)?;
             assert_eq!(unified, ["m1", "m3", "m2", "m4"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_conversation_row_names_everyone_newest_first() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            seed(conn)?;
+            let inbox = folder_id(conn, "a1", "INBOX");
+            // One conversation: Lukman starts, kiya and Yesi reply, Lukman again.
+            for (uid, name, addr, date) in [
+                (1, "Lukman Sifaudin", "lukman@pci.co.id", 100),
+                (2, "kiya", "kiya@pouchen.com", 200),
+                (3, "", "yesi@asics.com", 300),
+                (4, "LUKMAN SIFAUDIN", "lukman@pci.co.id", 400),
+            ] {
+                insert_message(
+                    conn,
+                    &NewMessage {
+                        account_id: "a1".into(),
+                        folder_id: inbox,
+                        uid,
+                        message_id: Some(format!("<c{uid}@x.test>")),
+                        in_reply_to: (uid > 1).then(|| format!("<c{}@x.test>", uid - 1)),
+                        references: (1..uid).map(|u| format!("<c{u}@x.test>")).collect(),
+                        subject: Some(if uid == 1 {
+                            "Internet".into()
+                        } else {
+                            "Re: Internet".into()
+                        }),
+                        from_name: Some(name.into()),
+                        from_addr: Some(addr.into()),
+                        date,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            // And a one-off, which names no one beyond its sender.
+            add_message(conn, "a1", inbox, 9, "Lunch", 50, true);
+            let rows = list_threads(conn, inbox, 0, 10, ListSort::Newest)?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].message_count, 4);
+            assert_eq!(
+                rows[0].participants,
+                ["LUKMAN SIFAUDIN", "yesi@asics.com", "kiya"],
+                "newest first, once each, the address when there is no name"
+            );
+            assert!(rows[1].participants.is_empty());
+            let unified = list_unified_threads(conn, Some("inbox"), None, 0, 10, ListSort::Newest)?;
+            assert_eq!(unified[0].participants.len(), 3);
+            // The flat list is one message per row: no one else to name.
+            assert!(list_messages(conn, inbox, 0, 10, ListSort::Newest)?
+                .iter()
+                .all(|r| r.participants.is_empty()));
             Ok(())
         })
         .unwrap();

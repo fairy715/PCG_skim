@@ -144,6 +144,8 @@
   "list.group_last_week": "上週",
   "list.group_this_month": "本月稍早",
   "list.empty": "沒有郵件",
+  "list.expand": "展開這串的每封信",
+  "list.collapse": "收起這串的信",
   "list.load_failed": "無法載入——重試",
   "select.count_one": "已選取 {n} 封",
   "select.count_other": "已選取 {n} 封",

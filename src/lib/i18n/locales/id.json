@@ -144,6 +144,8 @@
   "list.group_last_week": "Minggu lalu",
   "list.group_this_month": "Awal bulan ini",
   "list.empty": "Tidak ada yang perlu dibaca",
+  "list.expand": "Tampilkan semua pesan percakapan ini",
+  "list.collapse": "Sembunyikan pesan percakapan ini",
   "list.load_failed": "Gagal memuat — coba lagi",
   "select.count_one": "{n} dipilih",
   "select.count_other": "{n} dipilih",

@@ -72,6 +72,10 @@ pub struct ThreadRow {
     pub is_starred: bool,
     pub has_attachments: bool,
     pub message_count: i64,
+    /// Fork: everyone who wrote in the conversation, newest first, once each.
+    /// Grouped rows of more than one message only; empty otherwise.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

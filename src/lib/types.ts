@@ -66,6 +66,9 @@ export interface ThreadRow {
   isStarred: boolean;
   hasAttachments: boolean;
   messageCount: number;
+  /** Fork: everyone who wrote in the conversation, newest first (grouped rows
+   *  of several messages only). */
+  participants?: string[];
 }
 
 export interface Address {

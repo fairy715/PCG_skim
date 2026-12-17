@@ -1,8 +1,11 @@
 <script lang="ts">
+  import { untrack } from "svelte";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import { api, type ListSort } from "../lib/api";
+  import type { MessageMeta, ThreadRow } from "../lib/types";
   import { folderLabel } from "../lib/folders";
   import { groupOf } from "../lib/listGroups";
-  import { t } from "../lib/i18n/index.svelte";
+  import { getLocale, t } from "../lib/i18n/index.svelte";
   import { ai } from "../lib/stores/ai.svelte";
   import { aiSessions } from "../lib/stores/aiSession.svelte";
   import { mail, rowKey } from "../lib/stores/mail.svelte";
@@ -61,13 +64,80 @@
   // the real row height is measured off the first rendered row.
   const OVERSCAN = 8;
   const HEAD_H = 30;
+  /** A message listed under an expanded conversation: two lines. */
+  const CHILD_H = 50;
   let scrollTop = $state(0);
   let viewH = $state(0);
   let rowH = $state(76);
 
   type Item =
     | { kind: "head"; key: string; label: string }
-    | { kind: "row"; key: string; thread: (typeof mail.threads)[number] };
+    | { kind: "row"; key: string; thread: (typeof mail.threads)[number] }
+    | { kind: "child"; key: string; thread: ThreadRow; msg: MessageMeta };
+
+  // ---- expanded conversations (fork addition) -----------------------------
+  // Outlook-style: a conversation's arrow lists its messages under it, newest
+  // first. Their rows come from the same read the reading pane uses, fetched
+  // when a conversation is opened out and again when the conversation changes.
+  const expanded = new SvelteSet<number>();
+  const children = new SvelteMap<number, { stamp: string; msgs: MessageMeta[] }>();
+  const stampOf = (thread: ThreadRow) => `${thread.messageCount}:${thread.date}`;
+  const canExpand = (thread: ThreadRow) =>
+    mail.groupThreads && thread.messageId == null && thread.messageCount > 1;
+
+  async function loadChildren(thread: ThreadRow) {
+    const stamp = stampOf(thread);
+    if (children.get(thread.id)?.stamp === stamp) return;
+    try {
+      const detail = await api.getThread(thread.id);
+      const msgs = [...detail.messages].sort((a, b) => b.date - a.date || b.id - a.id);
+      children.set(thread.id, { stamp, msgs });
+    } catch {
+      expanded.delete(thread.id); // the conversation is gone
+    }
+  }
+
+  function toggleExpand(thread: ThreadRow) {
+    if (expanded.has(thread.id)) {
+      expanded.delete(thread.id);
+      return;
+    }
+    expanded.add(thread.id);
+    void loadChildren(thread);
+  }
+
+  // New mail in an open conversation: refresh its messages.
+  $effect(() => {
+    for (const thread of mail.threads) {
+      if (expanded.has(thread.id) && children.get(thread.id)?.stamp !== stampOf(thread)) {
+        void loadChildren(thread);
+      }
+    }
+  });
+  // Another folder, or grouping off: start collapsed.
+  $effect(() => {
+    void mail.selectedFolderId;
+    void mail.groupThreads;
+    untrack(() => {
+      expanded.clear();
+      children.clear();
+    });
+  });
+
+  /** Where a listed message lives, when that is not the folder on screen. */
+  function elsewhere(msg: MessageMeta): string | null {
+    if (mail.unified || msg.folderId === mail.selectedFolderId) return null;
+    const f = mail.folders.find((x) => x.id === msg.folderId);
+    return f ? folderLabel(f) : null;
+  }
+
+  function childDate(unix: number): string {
+    const d = new Date(unix * 1000);
+    const now = new Date();
+    return d.toDateString() === now.toDateString()
+      ? d.toLocaleTimeString(getLocale(), { hour: "numeric", minute: "2-digit" })
+      : d.toLocaleDateString(getLocale(), { month: "short", day: "numeric" });
+  }
 
   // Rows with a heading wherever the group changes. Recomputed against the
   // clock of the moment the rows came in: "today" means today.
@@ -82,6 +152,11 @@
         last = g.key;
       }
       out.push({ kind: "row", key: `r:${thread.messageId ?? thread.id}`, thread });
+      if (canExpand(thread) && expanded.has(thread.id)) {
+        for (const msg of children.get(thread.id)?.msgs ?? []) {
+          out.push({ kind: "child", key: `c:${thread.id}:${msg.id}`, thread, msg });
+        }
+      }
     }
     return out;
   });
@@ -92,7 +167,8 @@
     let y = 0;
     for (let i = 0; i < items.length; i++) {
       out[i] = y;
-      y += items[i].kind === "head" ? HEAD_H : rowH;
+      const kind = items[i].kind;
+      y += kind === "head" ? HEAD_H : kind === "child" ? CHILD_H : rowH;
     }
     out[items.length] = y;
     return out;
@@ -268,10 +344,37 @@
       {#each visible as item (item.key)}
         {#if item.kind === "head"}
           <div class="group-head" style="height: {HEAD_H}px">{item.label}</div>
+        {:else if item.kind === "child"}
+          {@const msg = item.msg}
+          {@const where = elsewhere(msg)}
+          <button
+            class="child"
+            class:unread={!msg.isRead}
+            class:selected={mail.selectedMessageId === msg.id}
+            style="height: {CHILD_H}px"
+            onclick={() => {
+              mail.selectedThreadId = item.thread.id;
+              mail.selectedMessageId = msg.id;
+            }}
+            ondblclick={() => {
+              const folder = mail.selectedFolderId;
+              if (folder !== null) void api.openMessageWindow(folder, item.thread.id, msg.id);
+            }}
+          >
+            <span class="child-line1">
+              <bdi class="child-from">{msg.from.name || msg.from.addr}</bdi>
+              {#if where}<span class="child-where">{where}</span>{/if}
+              {#if msg.hasAttachments}<span class="child-clip" aria-hidden="true">📎</span>{/if}
+              <span class="child-date">{childDate(msg.date)}</span>
+            </span>
+            <span class="child-snippet"><bdi>{msg.snippet}</bdi></span>
+          </button>
         {:else}
         {@const thread = item.thread}
         <MessageRow
           {thread}
+          expanded={canExpand(thread) ? expanded.has(thread.id) : null}
+          onexpand={() => toggleExpand(thread)}
           selected={mail.groupThreads
             ? mail.selectedThreadId === thread.id
             : mail.selectedMessageId === thread.messageId}
@@ -296,6 +399,69 @@
 </section>
 
 <style>
+  /* One message of an expanded conversation, set in under its row. */
+  .child {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    width: 100%;
+    padding: 0 16px 0 34px;
+    text-align: left;
+    border-bottom: 1px solid var(--hairline);
+    background: var(--surface);
+  }
+  .child:hover {
+    background: var(--hover);
+  }
+  .child.selected {
+    background: var(--selected);
+  }
+  .child-line1 {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    padding-right: 21px;
+  }
+  .child-from {
+    font-size: 13px;
+    color: var(--text-dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .child.unread .child-from {
+    color: var(--text);
+    font-weight: 700;
+  }
+  .child-where {
+    font-size: 10.5px;
+    color: var(--text-faint);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 3px;
+    padding: 0 4px;
+    flex-shrink: 0;
+  }
+  .child-clip {
+    font-size: 10px;
+    flex-shrink: 0;
+  }
+  .child-date {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+  .child-snippet {
+    font-size: 12px;
+    color: var(--text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .group-head {
     display: flex;
     align-items: flex-end;

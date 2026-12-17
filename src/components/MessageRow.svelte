@@ -8,6 +8,8 @@
     thread,
     selected = false,
     checked = false,
+    expanded = null,
+    onexpand,
     onselect,
     ontoggle,
     onopen,
@@ -15,6 +17,10 @@
     thread: ThreadRow;
     selected?: boolean;
     checked?: boolean;
+    /** Fork: null when the row can't be expanded (one message, or the flat
+     *  list); otherwise whether its messages are listed under it. */
+    expanded?: boolean | null;
+    onexpand?: () => void;
     onselect?: (id: number) => void;
     ontoggle?: (extend: boolean) => void;
     /** Double-click: the conversation in a window of its own. */
@@ -65,6 +71,21 @@
      already has slack — a leading column would indent the subject and snippet
      on every row forever, to pay for something wanted only now and then. -->
 <div class="row-wrap" class:unread={!thread.isRead} class:selected class:checked>
+  {#if expanded !== null}
+    <!-- Outlook's corner arrow: list this conversation's messages under it. -->
+    <button
+      class="expand"
+      class:open={expanded}
+      aria-expanded={expanded}
+      aria-label={expanded ? t("list.collapse") : t("list.expand")}
+      title={expanded ? t("list.collapse") : t("list.expand")}
+      onclick={() => onexpand?.()}
+    >
+      <svg width="9" height="9" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 2l4 3-4 3" />
+      </svg>
+    </button>
+  {/if}
   <button
     class="check"
     aria-label={t("select.toggle")}
@@ -89,7 +110,7 @@
         {#if badge}
           <span class="acct" style:background="var(--acct-{badge.color})">{badge.letter}</span>
         {/if}
-        <bdi>{thread.fromName}</bdi>
+        <bdi class="names">{thread.participants?.length ? thread.participants.join("; ") : thread.fromName}</bdi>
         {#if thread.messageCount > 1}<span class="mcount">{thread.messageCount}</span>{/if}
       </span>
       <span class="date">{formatDate(thread.date)}</span>
@@ -164,7 +185,8 @@
 
   @media (prefers-reduced-motion: reduce) {
     .row,
-    .check {
+    .check,
+    .expand svg {
       transition: none;
     }
   }
@@ -198,6 +220,36 @@
     border-radius: 50%;
     background: var(--text);
     flex-shrink: 0;
+  }
+  .names {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  /* In the row's left padding, level with the first line. */
+  .expand {
+    position: absolute;
+    top: 12px;
+    left: 2px;
+    width: 14px;
+    height: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-faint);
+    border-radius: 3px;
+    z-index: 1;
+  }
+  .expand:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+  .expand svg {
+    transition: transform 0.12s;
+  }
+  .expand.open svg {
+    transform: rotate(90deg);
   }
   .mcount {
     font-family: var(--font-mono);

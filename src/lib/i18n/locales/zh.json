@@ -137,6 +137,8 @@
   "list.group_last_week": "上周",
   "list.group_this_month": "本月早些时候",
   "list.empty": "没有新邮件",
+  "list.expand": "展开这串的每封邮件",
+  "list.collapse": "收起这串的邮件",
   "list.load_failed": "加载失败 — 重试",
   "select.count_one": "已选择 {n} 封",
   "select.count_other": "已选择 {n} 封",

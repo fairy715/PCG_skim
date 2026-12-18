@@ -270,13 +270,21 @@ pub fn run() {
             // with the old process args, but the user explicitly clicked
             // "Restart" and expects the window back. `prepare_update` sets this
             // one-shot flag just before handing over to the installer.
-            let update_relaunch = db
+            // Fork: "hidden" when the update installed itself while the window
+            // was away — come back the same way, in the tray.
+            let relaunch = db
                 .with(|conn| db::queries::get_setting(conn, "update_relaunch"))
                 .ok()
                 .flatten()
-                .is_some_and(|v| v == "1");
-            if update_relaunch {
-                let _ = db.with(|conn| db::queries::set_setting(conn, "update_relaunch", "0"));
+                .unwrap_or_default();
+            let update_relaunch = relaunch == "1";
+            let update_hidden = relaunch == "hidden";
+            if update_relaunch || update_hidden {
+                let _ = db.with(|conn| {
+                    db::queries::set_setting(conn, "update_relaunch", "0")?;
+                    // Read once by the frontend: "updated to vX" in the sidebar.
+                    db::queries::set_setting(conn, "update_installed", env!("CARGO_PKG_VERSION"))
+                });
                 // Closes the pair `prepare_update` opened: one file says what
                 // the old build did on the way out and which build came back.
                 append_log(
@@ -285,7 +293,7 @@ pub fn run() {
                 );
             }
             let minimized = std::env::args().any(|a| a == "--minimized");
-            if !minimized || update_relaunch {
+            if (!minimized && !update_hidden) || update_relaunch {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.show();
                     let _ = window.set_focus();
@@ -469,6 +477,7 @@ pub fn run() {
             commands::settings::log_frontend_error,
             commands::settings::open_credential_manager,
             commands::settings::prepare_update,
+            commands::settings::update_moment,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

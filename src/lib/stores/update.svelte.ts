@@ -16,12 +16,21 @@ type UpdateStatus = "idle" | "available" | "downloading" | "ready" | "installing
  *  regardless. A database busy enough to miss this deadline is exactly the
  *  database the user is trying to escape by updating. */
 const PREPARE_BUDGET_MS = 3000;
+/** Fork: a downloaded update installs itself — silently, the app restarting
+ *  into the new version — once the window is put away in the tray or the
+ *  computer has been left alone this long. Looked at this often. */
+const AWAY_SECS = 10 * 60;
+const MOMENT_EVERY_MS = 60_000;
 
 const state = $state({
   status: "idle" as UpdateStatus,
   version: null as string | null,
   /** 0..1 while downloading; -1 when the total size is unknown. */
   progress: 0,
+  /** The download started on its own (fork): nothing to show unless it fails. */
+  background: false,
+  /** Set on the first boot after an update (fork): "updated to vX". */
+  installed: null as string | null,
 });
 
 /** Plugin handle for the offered release (a Rust-side resource). Non-reactive —
@@ -32,6 +41,81 @@ let lastCheck = 0;
 let started = false;
 /** Installed through a package manager, which owns the version. */
 let managed = false;
+let momentTimer: ReturnType<typeof setInterval> | null = null;
+
+/** Stream the installer into memory (nothing touches disk, so a quit before
+ * installing leaves no junk). `background`: started by the daily check rather
+ * than a click — a failure then just leaves the offer in the sidebar. */
+async function download(background: boolean) {
+  if (!update || state.status === "downloading" || state.status === "ready") return;
+  state.status = "downloading";
+  state.background = background;
+  state.progress = 0;
+  let total = 0;
+  let got = 0;
+  try {
+    await update.download((event) => {
+      if (event.event === "Started") {
+        total = event.data.contentLength ?? 0;
+      } else if (event.event === "Progress") {
+        got += event.data.chunkLength;
+        state.progress = total > 0 ? got / total : -1;
+      }
+    });
+    state.status = "ready";
+    watchForMoment();
+  } catch {
+    state.status = background ? "available" : "error";
+  } finally {
+    state.background = false;
+  }
+}
+
+/** Fork: once an update is downloaded, install it at the first moment nobody
+ * would be interrupted — window in the tray or minimized, or no keyboard or
+ * mouse for AWAY_SECS — and never while a message is being written in its own
+ * window or is still on its way out. The "Restart" button stays for anyone who
+ * wants it now. */
+function watchForMoment() {
+  if (momentTimer) return;
+  momentTimer = setInterval(async () => {
+    if (state.status !== "ready") return;
+    try {
+      const m = await api.updateMoment();
+      if (m.busy || (!m.hidden && m.idleSecs < AWAY_SECS)) return;
+      // Hidden: come back in the tray, as it was. Away from a visible window:
+      // come back visible, so the screen they return to looks the same.
+      void install(!m.hidden);
+    } catch {
+      // Ask again next minute.
+    }
+  }, MOMENT_EVERY_MS);
+}
+
+/** Silent NSIS install (`installMode: "quiet"`, fork): no installer window;
+ * the plugin exits this process and the installer relaunches the app — code
+ * after install() never runs on Windows, so reaching the end of this function
+ * at all means the install failed. `show`: whether the window comes back. */
+async function install(show: boolean) {
+  if (!update || state.status === "installing") return;
+  // Before anything that can wait: the click has to land visibly, and the
+  // banner has to stop being a button. Firing install() twice would extract
+  // and launch two installers that then race to overwrite each other.
+  state.status = "installing";
+  // Park the engines, persist the relaunch flag, fold the WAL back in — the
+  // installer kills this process, so it is now or never. On a budget: a
+  // stuck database must not be able to swallow the update.
+  await Promise.race([
+    api.prepareUpdate(show).catch(() => {}),
+    new Promise((done) => setTimeout(done, PREPARE_BUDGET_MS)),
+  ]);
+  try {
+    await update.install();
+  } catch {
+    // Falls through to the error state below.
+  }
+  state.status = "error";
+}
 
 async function checkNow() {
   if (state.status !== "idle") return;
@@ -43,6 +127,7 @@ async function checkNow() {
       update = found;
       state.version = found.version;
       state.status = "available";
+      void download(true);
     }
   } catch {
     // Offline or a GitHub hiccup — stay quiet; lastCheck was not advanced,
@@ -68,6 +153,11 @@ export const updater = {
     started = true;
     // Installed through a package manager: it owns the version, so never
     // check and never offer — the banner would install a duplicate copy.
+    // Fork: the first boot of a freshly installed update says so, once.
+    if (settings.update_installed) {
+      state.installed = settings.update_installed;
+      void api.setSetting("update_installed", "").catch(() => {});
+    }
     if (settings.update_managed === "1") {
       managed = true;
       return;
@@ -83,51 +173,23 @@ export const updater = {
     }, FIRST_TICK_MS);
   },
 
-  /** "Update": stream the installer into memory (nothing touches disk, so a
-   * quit before restarting leaves no junk — the banner just comes back). */
-  async download() {
-    if (!update || state.status === "downloading") return;
-    state.status = "downloading";
-    state.progress = 0;
-    let total = 0;
-    let got = 0;
-    try {
-      await update.download((event) => {
-        if (event.event === "Started") {
-          total = event.data.contentLength ?? 0;
-        } else if (event.event === "Progress") {
-          got += event.data.chunkLength;
-          state.progress = total > 0 ? got / total : -1;
-        }
-      });
-      state.status = "ready";
-    } catch {
-      state.status = "error";
-    }
+  /** "Update": fetch it now, in view. */
+  download: () => download(false),
+
+  /** "Restart": install now; the window comes back on the new version. */
+  restart: () => install(true),
+
+  /** The download running on its own, out of sight (fork). */
+  get background() {
+    return state.background;
   },
 
-  /** "Restart": passive NSIS install. The plugin exits this process and the
-   * installer relaunches Skim — code after install() never runs on Windows,
-   * so reaching the end of this function at all means the install failed. */
-  async restart() {
-    if (!update || state.status === "installing") return;
-    // Before anything that can wait: the click has to land visibly, and the
-    // banner has to stop being a button. Firing install() twice would extract
-    // and launch two installers that then race to overwrite each other.
-    state.status = "installing";
-    // Park the engines, persist the relaunch flag, fold the WAL back in — the
-    // installer kills this process, so it is now or never. On a budget: a
-    // stuck database must not be able to swallow the update.
-    await Promise.race([
-      api.prepareUpdate().catch(() => {}),
-      new Promise((done) => setTimeout(done, PREPARE_BUDGET_MS)),
-    ]);
-    try {
-      await update.install();
-      state.status = "error";
-    } catch {
-      state.status = "error";
-    }
+  /** "Updated to vX", shown once after an update installed (fork). */
+  get installed() {
+    return state.installed;
+  },
+  forgetInstalled() {
+    state.installed = null;
   },
 
   /** Whether a check makes sense here at all (fork addition). */
@@ -150,6 +212,7 @@ export const updater = {
       update = found;
       state.version = found.version;
       state.status = "available";
+      void download(true);
       if (dismissed === found.version) {
         dismissed = "";
         void api.setSetting("update_dismissed", "").catch(() => {});

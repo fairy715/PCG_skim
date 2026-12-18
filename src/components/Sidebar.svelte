@@ -377,7 +377,7 @@
           aria-label={t("update.dismiss")}
         >×</button>
       </div>
-    {:else if updater.status === "downloading"}
+    {:else if updater.status === "downloading" && !updater.background}
       <div class="sync microlabel">
         <ShibaThinking size={18} gap={0} />
         <span class="name">
@@ -388,20 +388,37 @@
         </span>
       </div>
     {:else if updater.status === "ready"}
-      <button
-        class="sync update update-go microlabel"
-        onclick={() => updater.restart()}
-        title={collapsed ? t("update.restart") : undefined}
-      >
-        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M13.5 8a5.5 5.5 0 1 1-1.61-3.89M13.5 2.5V6H10" />
-        </svg>
-        <span class="name">{t("update.restart")}</span>
-      </button>
+      <div class="sync update microlabel">
+        <button
+          class="update-go"
+          onclick={() => updater.restart()}
+          title={collapsed ? `${t("update.restart")} · ${t("update.auto_hint")}` : t("update.auto_hint")}
+        >
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.61-3.89M13.5 2.5V6H10" />
+          </svg>
+          <span class="name">{t("update.restart")}</span>
+        </button>
+      </div>
     {:else if updater.status === "installing"}
       <div class="sync microlabel">
         <ShibaThinking size={18} gap={0} />
         <span class="name">{t("update.installing")}</span>
+      </div>
+    {:else if updater.installed}
+      <div class="sync update microlabel">
+        <span class="update-go installed" title={collapsed ? t("update.installed", { version: updater.installed }) : undefined}>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 8.5l3.2 3L13 4.5" />
+          </svg>
+          <span class="name">{t("update.installed", { version: updater.installed })}</span>
+        </span>
+        <button
+          class="update-dismiss"
+          onclick={() => updater.forgetInstalled()}
+          title={t("update.installed_ok")}
+          aria-label={t("update.installed_ok")}
+        >×</button>
       </div>
     {:else if updater.status === "error"}
       <button class="sync error microlabel update-go" onclick={() => updater.download()}>
@@ -903,6 +920,10 @@
   }
   .update-go:hover {
     color: var(--text);
+  }
+  .update-go.installed,
+  .update-go.installed:hover {
+    color: var(--text-dim);
   }
   .sync.error.update-go:hover {
     color: var(--danger);

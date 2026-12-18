@@ -292,7 +292,10 @@ export const api = {
   openCredentialManager: () => invoke<void>("open_credential_manager"),
   /** Park the sync engines and checkpoint the database before the updater
    *  hands over to the installer — which kills this process outright. */
-  prepareUpdate: () => invoke<void>("prepare_update"),
+  prepareUpdate: (show = true) => invoke<void>("prepare_update", { show }),
+  /** Fork: whether now is a quiet moment to install a downloaded update. */
+  updateMoment: () =>
+    invoke<{ idleSecs: number; hidden: boolean; busy: boolean }>("update_moment"),
 };
 
 /** Record a frontend failure in `skim-frontend.log`, next to the panic log.

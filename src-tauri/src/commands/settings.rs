@@ -1,8 +1,9 @@
 use crate::db::queries;
 use crate::error::{Result, SkimError};
 use crate::state::AppState;
+use serde::Serialize;
 use std::collections::HashMap;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 /// Keys the frontend may read/write. Everything else lives in Rust only.
 const ALLOWED: &[&str] = &[
@@ -26,6 +27,7 @@ const ALLOWED: &[&str] = &[
     "ai_instructions",
     "update_last_check",
     "update_dismissed",
+    "update_installed",
 ];
 
 /// A package manager (Scoop today) that owns the install drops this file next
@@ -147,8 +149,13 @@ pub fn log_frontend_error(message: String) {
 ///
 /// Best-effort throughout: a wedged database must never be the reason an update
 /// doesn't install. The caller bounds the wait.
+///
+/// Fork: `show` is false when the update installs on its own while nobody is
+/// looking (see `update_moment`) — the new build then comes back in the tray
+/// the way the old one was, instead of popping a window up.
 #[tauri::command]
-pub async fn prepare_update(state: State<'_, AppState>) -> Result<()> {
+pub async fn prepare_update(state: State<'_, AppState>, show: Option<bool>) -> Result<()> {
+    let relaunch = if show.unwrap_or(true) { "1" } else { "hidden" };
     let started = std::time::Instant::now();
 
     // Park every engine first: no new writes means the flag below can't queue
@@ -163,7 +170,7 @@ pub async fn prepare_update(state: State<'_, AppState>) -> Result<()> {
     // the user clicked "Restart" and expects the window back.
     let flagged = state
         .db
-        .call(|conn| queries::set_setting(conn, "update_relaunch", "1"))
+        .call(move |conn| queries::set_setting(conn, "update_relaunch", relaunch))
         .await
         .is_ok();
     let flagged_ms = started.elapsed().as_millis();
@@ -181,7 +188,7 @@ pub async fn prepare_update(state: State<'_, AppState>) -> Result<()> {
     crate::append_log(
         "skim-update.log",
         &format!(
-            "preparing v{} for install: engines parked {parked_ms}ms, flag {flagged} {flagged_ms}ms, \
+            "preparing v{} for install ({relaunch}): engines parked {parked_ms}ms, flag {flagged} {flagged_ms}ms, \
              checkpoint {checkpointed} {}ms",
             env!("CARGO_PKG_VERSION"),
             started.elapsed().as_millis(),
@@ -214,4 +221,69 @@ mod endpoint_tests {
         ));
         assert!(!same_server("", "https://evil.example"));
     }
+}
+
+/// Fork: what the frontend weighs before installing a downloaded update
+/// unasked. The install closes every window and restarts the app, so it waits
+/// for a moment nobody would notice: the window put away in the tray, or the
+/// computer left alone for a while — and never while a message is being
+/// written in its own window or is still on its way out.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMoment {
+    /// Seconds since the last keyboard or mouse input anywhere in Windows.
+    idle_secs: u64,
+    /// The main window is in the tray or minimized.
+    hidden: bool,
+    /// A compose window is open, or a send has not gone out yet.
+    busy: bool,
+}
+
+#[tauri::command]
+pub async fn update_moment(app: AppHandle, state: State<'_, AppState>) -> Result<UpdateMoment> {
+    let hidden = app
+        .get_webview_window("main")
+        .is_none_or(|w| !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false));
+    let composing = app
+        .webview_windows()
+        .keys()
+        .any(|label| label.starts_with("compose-"));
+    let sending = state
+        .db
+        .read("update_moment", |conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_ops WHERE kind = 'send' AND state = 'pending')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+        })
+        .await
+        .unwrap_or(true);
+    Ok(UpdateMoment {
+        idle_secs: idle_secs(),
+        hidden,
+        busy: composing || sending,
+    })
+}
+
+#[cfg(windows)]
+fn idle_secs() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` is a properly sized LASTINPUTINFO the call fills in.
+    if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        return 0;
+    }
+    // Both are milliseconds since boot in a u32 that wraps every 49.7 days;
+    // wrapping_sub keeps the difference right across the wrap.
+    u64::from(unsafe { GetTickCount() }.wrapping_sub(info.dwTime)) / 1000
+}
+
+#[cfg(not(windows))]
+fn idle_secs() -> u64 {
+    0
 }

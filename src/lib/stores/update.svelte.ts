@@ -41,6 +41,8 @@ let lastCheck = 0;
 let started = false;
 /** Installed through a package manager, which owns the version. */
 let managed = false;
+/** Who owns updates when we don't (fork): "msi" — IT pushes the next MSI. */
+let managedBy: string | null = null;
 let momentTimer: ReturnType<typeof setInterval> | null = null;
 
 /** Stream the installer into memory (nothing touches disk, so a quit before
@@ -158,8 +160,9 @@ export const updater = {
       state.installed = settings.update_installed;
       void api.setSetting("update_installed", "").catch(() => {});
     }
-    if (settings.update_managed === "1") {
+    if (settings.update_managed) {
       managed = true;
+      managedBy = settings.update_managed;
       return;
     }
     dismissed = settings.update_dismissed ?? "";
@@ -195,6 +198,11 @@ export const updater = {
   /** Whether a check makes sense here at all (fork addition). */
   get checkable() {
     return !managed;
+  },
+
+  /** "msi" on a copy IT installed from the MSI (fork). */
+  get managedBy() {
+    return managedBy;
   },
 
   /** "Check for updates" in Settings (fork addition). Asks GitHub now rather

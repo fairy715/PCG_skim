@@ -34,11 +34,20 @@ const ALLOWED: &[&str] = &[
 /// to the exe. Our NSIS updater would install a *second* copy under
 /// %LOCALAPPDATA% behind its back, so the marker turns self-updating off and
 /// leaves the job to `scoop update`.
-fn updates_managed() -> bool {
+///
+/// Fork: the same goes for a copy installed from the MSI. That one lives in
+/// Program Files, put there by IT, and IT updates it by pushing the next MSI —
+/// the self-updater only knows the per-user setup.exe, which would land a
+/// second copy beside it. Returns who owns updates, if anyone.
+fn updates_managed() -> Option<&'static str> {
+    if tauri::utils::platform::bundle_type() == Some(tauri::utils::config::BundleType::Msi) {
+        return Some("msi");
+    }
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(".managed-updates")))
         .is_some_and(|marker| marker.exists())
+        .then_some("1")
 }
 
 #[tauri::command]
@@ -55,8 +64,8 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, 
             }
             // Derived, not stored: read-only for the frontend (set_setting
             // rejects it, since it isn't in ALLOWED).
-            if managed {
-                map.insert("update_managed".to_string(), "1".to_string());
+            if let Some(by) = managed {
+                map.insert("update_managed".to_string(), by.to_string());
             }
             Ok(map)
         })

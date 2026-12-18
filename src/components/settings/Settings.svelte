@@ -1801,6 +1801,13 @@
                     </button>
                   {/if}
                 </div>
+              {:else if updater.managedBy === "msi"}
+                <div class="srow">
+                  <div class="slabel">
+                    <span class="sname">{t("settings.updates")}</span>
+                    <span class="shint">{t("settings.updates_by_it")}</span>
+                  </div>
+                </div>
               {/if}
             </div>
           {/if}

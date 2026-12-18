@@ -389,6 +389,7 @@
   "settings.advanced_claude": "Advanced: let the Claude desktop app read your mail",
   "settings.updates": "Updates",
   "settings.updates_hint": "New versions download in the background and install while you're away",
+  "settings.updates_by_it": "Installed by your IT team — they roll out new versions",
   "settings.status_ok": "Connected · checked {time}",
   "settings.status_error": "Can't connect",
   "settings.status_offline": "Offline",

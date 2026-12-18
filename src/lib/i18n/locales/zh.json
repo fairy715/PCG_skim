@@ -363,6 +363,7 @@
   "settings.advanced_claude": "高级：让 Claude 桌面版读取邮件",
   "settings.updates": "更新",
   "settings.updates_hint": "新版会在后台下载，你离开座位时自动安装",
+  "settings.updates_by_it": "这台电脑的 Shiba Mail 由公司 IT 安装，新版也由 IT 统一推送",
   "settings.status_ok": "连接正常 · {time} 收信",
   "settings.status_error": "连接有问题",
   "settings.status_offline": "离线",

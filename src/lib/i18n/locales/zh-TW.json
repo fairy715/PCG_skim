@@ -387,6 +387,7 @@
   "settings.advanced_claude": "進階：讓 Claude 桌面版讀取郵件",
   "settings.updates": "更新",
   "settings.updates_hint": "新版會在背景下載，你離開座位時自動安裝",
+  "settings.updates_by_it": "這台電腦的 Shiba Mail 由公司 IT 安裝，新版也由 IT 統一推送",
   "settings.status_ok": "連線正常 · {time} 收信",
   "settings.status_error": "連線有問題",
   "settings.status_offline": "離線",

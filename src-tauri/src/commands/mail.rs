@@ -114,6 +114,7 @@ pub async fn list_threads(
     offset: i64,
     limit: i64,
     sort: Option<queries::ListSort>,
+    filter: Option<queries::ListFilter>,
 ) -> Result<Vec<ThreadRow>> {
     state
         .db
@@ -124,6 +125,7 @@ pub async fn list_threads(
                 offset,
                 limit.clamp(1, 200),
                 sort.unwrap_or_default(),
+                filter.unwrap_or_default(),
             )
         })
         .await
@@ -137,6 +139,7 @@ pub async fn list_messages(
     offset: i64,
     limit: i64,
     sort: Option<queries::ListSort>,
+    filter: Option<queries::ListFilter>,
 ) -> Result<Vec<ThreadRow>> {
     state
         .db
@@ -147,6 +150,7 @@ pub async fn list_messages(
                 offset,
                 limit.clamp(1, 200),
                 sort.unwrap_or_default(),
+                filter.unwrap_or_default(),
             )
         })
         .await
@@ -173,6 +177,7 @@ pub async fn list_unified_threads(
     offset: i64,
     limit: i64,
     sort: Option<queries::ListSort>,
+    filter: Option<queries::ListFilter>,
 ) -> Result<Vec<ThreadRow>> {
     state
         .db
@@ -184,6 +189,7 @@ pub async fn list_unified_threads(
                 offset,
                 limit.clamp(1, 200),
                 sort.unwrap_or_default(),
+                filter.unwrap_or_default(),
             )
         })
         .await
@@ -198,6 +204,7 @@ pub async fn list_unified_messages(
     offset: i64,
     limit: i64,
     sort: Option<queries::ListSort>,
+    filter: Option<queries::ListFilter>,
 ) -> Result<Vec<ThreadRow>> {
     state
         .db
@@ -209,6 +216,7 @@ pub async fn list_unified_messages(
                 offset,
                 limit.clamp(1, 200),
                 sort.unwrap_or_default(),
+                filter.unwrap_or_default(),
             )
         })
         .await

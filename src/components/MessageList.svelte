@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
-  import { api, type ListSort } from "../lib/api";
+  import { api, type ListFilter, type ListSort } from "../lib/api";
   import type { MessageMeta, ThreadRow } from "../lib/types";
   import { folderLabel } from "../lib/folders";
   import { groupOf } from "../lib/listGroups";
@@ -199,6 +199,14 @@
     void mail.setListSort(sort);
   }
 
+  // ---- show only… (fork addition) — the second half of the same menu ------
+  const FILTERS: ListFilter[] = ["all", "unread", "attachments", "starred"];
+
+  function chooseFilter(filter: ListFilter) {
+    sortOpen = false;
+    void mail.setListFilter(filter);
+  }
+
   // Measure the row height for the windowing arithmetic. Rows are NOT perfectly
   // uniform — one with an empty snippet is a line shorter — so as different rows
   // scroll into the measured slot, a two-way `!= rowH` update would flip rowH
@@ -276,6 +284,7 @@
           <button
             class="sort-btn"
             class:open={sortOpen}
+            class:filtered={mail.listFilter !== "all"}
             onclick={() => (sortOpen = !sortOpen)}
             title={t("list.sort")}
             aria-label={t("list.sort")}
@@ -289,6 +298,7 @@
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div class="sort-scrim" onclick={() => (sortOpen = false)} onkeydown={() => {}}></div>
             <div class="sort-menu" role="menu">
+              <div class="menu-label">{t("list.sort_label")}</div>
               {#each SORTS as sort (sort)}
                 <button
                   role="menuitemradio"
@@ -298,6 +308,19 @@
                 >
                   <span class="tick">{mail.listSort === sort ? "✓" : ""}</span>
                   {t(`list.sort_${sort}`)}
+                </button>
+              {/each}
+              <div class="menu-rule"></div>
+              <div class="menu-label">{t("list.filter")}</div>
+              {#each FILTERS as filter (filter)}
+                <button
+                  role="menuitemradio"
+                  aria-checked={mail.listFilter === filter}
+                  class:active={mail.listFilter === filter}
+                  onclick={() => chooseFilter(filter)}
+                >
+                  <span class="tick">{mail.listFilter === filter ? "✓" : ""}</span>
+                  {t(`list.filter_${filter}`)}
                 </button>
               {/each}
             </div>
@@ -315,6 +338,14 @@
       </div>
     {/if}
   </header>
+  {#if mail.listFilter !== "all"}
+    <!-- Said in so many words, with the way back beside it: a filter nobody
+         remembers turning on is mail that looks lost. -->
+    <div class="filter-bar">
+      <span>{t("list.filter_showing", { what: t(`list.filter_${mail.listFilter}`) })}</span>
+      <button onclick={() => void mail.setListFilter("all")}>{t("list.filter_clear")}</button>
+    </div>
+  {/if}
   <div
     class="rows"
     class:selecting={mail.selecting}
@@ -336,7 +367,11 @@
           {:else}
             <img class="mascot" src={shibaEmpty} alt="" />
           {/if}
-          {mail.syncState === "syncing" ? t("sync.syncing") : t("list.empty")}
+          {mail.syncState === "syncing"
+            ? t("sync.syncing")
+            : mail.listFilter !== "all"
+              ? t("list.filter_empty")
+              : t("list.empty")}
         {/if}
       </div>
     {:else}
@@ -524,6 +559,43 @@
   }
   .sort-menu button:hover {
     background: var(--hover);
+  }
+  .sort-menu .menu-label {
+    padding: 6px 10px 2px 8px;
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+  .sort-menu .menu-rule {
+    height: 1px;
+    margin: 4px 6px;
+    background: var(--hairline);
+  }
+  .sort-btn.filtered {
+    color: var(--text);
+    background: var(--hover);
+  }
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 16px;
+    font-size: 12px;
+    color: var(--text-dim);
+    background: var(--hover);
+    border-top: 1px solid var(--hairline);
+    border-bottom: 1px solid var(--hairline);
+  }
+  .filter-bar button {
+    padding: 2px 8px;
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-s);
+    color: var(--text);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .filter-bar button:hover {
+    background: var(--bg);
   }
   .sort-menu .tick {
     width: 14px;

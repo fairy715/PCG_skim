@@ -273,6 +273,35 @@ pub async fn add_draft_attachment(
         .await
 }
 
+/// Stage an image that sits inside the body of the message (fork addition):
+/// pasted or dropped into the text rather than attached to it. Returns its
+/// content id, which the body refers to as `<img src="cid:…">`.
+///
+/// What kind of image it is comes from the bytes, not from the caller, and
+/// only the formats every mail program shows are taken — the composer turns
+/// anything else into one of them first, or attaches it as a file.
+#[tauri::command]
+pub async fn add_draft_inline_image(
+    state: State<'_, AppState>,
+    draft_id: i64,
+    filename: String,
+    data: Vec<u8>,
+) -> Result<DraftAttachment> {
+    if data.len() > MAX_ATTACHMENT_BYTES {
+        return Err(SkimError::other("attach", "file too large"));
+    }
+    let Some(mime_type) = draft_attachments::image_type(&data) else {
+        return Err(SkimError::other("attach", "not an image"));
+    };
+    let content_id = format!("{}@skim.local", uuid::Uuid::new_v4().simple());
+    state
+        .db
+        .call(move |conn| {
+            draft_attachments::add_inline(conn, draft_id, &filename, mime_type, &content_id, &data)
+        })
+        .await
+}
+
 #[tauri::command]
 pub async fn list_draft_attachments(
     state: State<'_, AppState>,

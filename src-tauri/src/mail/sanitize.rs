@@ -311,6 +311,190 @@ pub fn sanitize_email_html(
     }
 }
 
+/// The HTML version of a message being sent (fork addition).
+pub struct OutgoingHtml {
+    /// A complete HTML document, safe to put in the mail.
+    pub html: String,
+    /// The content ids of the draft's own images that the body shows, each
+    /// once, in the order they appear — the images to send with it.
+    pub images: Vec<String>,
+}
+
+/// One piece of serialized HTML: a tag, or the text between two tags.
+enum Piece<'a> {
+    Tag(&'a str),
+    Text(&'a str),
+}
+
+/// Split what the sanitizer wrote into tags and text. Its serializer escapes
+/// `<` and `>` in text and `"` in attribute values (which it always puts in
+/// double quotes), so a tag runs from `<` to the first `>` outside quotes.
+fn pieces(html: &str) -> Vec<Piece<'_>> {
+    let bytes = html.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            let mut quoted = false;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'"' => quoted = !quoted,
+                    b'>' if !quoted => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let end = (j + 1).min(bytes.len());
+            out.push(Piece::Tag(&html[i..end]));
+            i = end;
+        } else {
+            let end = html[i..].find('<').map_or(bytes.len(), |k| i + k);
+            out.push(Piece::Text(&html[i..end]));
+            i = end;
+        }
+    }
+    out
+}
+
+/// Keep runs of spaces the way they were typed. HTML shows any run as one
+/// space and drops the ones that start a line, which would flatten an indented
+/// list or a hand-aligned column that the plain-text version of the same
+/// message keeps. A tab counts as four.
+fn keep_spaces(text: &str, mut line_start: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != ' ' && c != '\t' {
+            out.push(c);
+            line_start = false;
+            continue;
+        }
+        let mut width = if c == '\t' { 4 } else { 1 };
+        while let Some(next) = chars.peek().copied().filter(|n| *n == ' ' || *n == '\t') {
+            width += if next == '\t' { 4 } else { 1 };
+            chars.next();
+        }
+        // An ordinary space first where there is a word before it, so the
+        // line can still wrap there (and an address ends there); hard spaces
+        // for the rest.
+        if !line_start {
+            out.push(' ');
+            width -= 1;
+        }
+        for _ in 0..width {
+            out.push_str("&nbsp;");
+        }
+        line_start = false;
+    }
+    out
+}
+
+/// Clean the HTML body of a draft before it is sent, and wrap it into a
+/// complete document.
+///
+/// The composer's HTML is not trusted any more than a stranger's: this is the
+/// last stop before it leaves under the user's name. The allow-list is far
+/// narrower than the one for reading mail — only what the composer itself
+/// writes: text, line breaks, plain blocks and images.
+///
+/// * Scripts, styles, event handlers, frames, forms, links and every
+///   attribute but an image's `src`/`alt` are dropped.
+/// * An `<img>` survives only when it points at `cid:` + one of `own_images`
+///   (the content ids of the images staged on this very draft). Anything else
+///   — a remote address (pasted web content is full of tracking pixels),
+///   `data:`, a content id from somewhere else — is removed with its tag.
+///
+/// `None` when nothing is left to send as HTML, or when the markup has a
+/// shape that would cost the parser minutes (see `html_budget`): the message
+/// then goes out as the plain text it always carries.
+pub fn outgoing_html(html: &str, own_images: &[&str]) -> Option<OutgoingHtml> {
+    if crate::mail::html_budget::too_costly(html) {
+        return None;
+    }
+    let own: HashSet<String> = own_images.iter().map(|id| id.to_string()).collect();
+
+    let mut builder = ammonia::Builder::empty();
+    builder
+        .tags(["br", "div", "p", "img"].into())
+        .clean_content_tags(
+            [
+                "script", "style", "svg", "math", "head", "title", "iframe", "object", "embed",
+                "noscript", "template", "textarea", "select",
+            ]
+            .into(),
+        )
+        .add_tag_attributes("img", ["src", "alt"])
+        .url_schemes(["cid"].into())
+        .url_relative(ammonia::UrlRelative::Deny)
+        // Mail programs that honour it keep a wide screenshot inside the
+        // reader's window; the rest show it at its own size.
+        .set_tag_attribute_value("img", "style", "max-width:100%;height:auto")
+        .attribute_filter(move |element, attribute, value| {
+            if element == "img" && attribute == "src" {
+                let value = value.trim();
+                let id = value
+                    .get(..4)
+                    .filter(|scheme| scheme.eq_ignore_ascii_case("cid:"))
+                    .map(|_| value[4..].trim())?;
+                return own.contains(id).then(|| Cow::Owned(format!("cid:{id}")));
+            }
+            Some(Cow::Borrowed(value))
+        });
+    let clean = builder.clean(html).to_string();
+
+    let mut body = String::with_capacity(clean.len());
+    let mut images: Vec<String> = Vec::new();
+    // Whether the next text starts a line, where HTML would drop its spaces.
+    let mut line_start = true;
+    // Whether anything a reader would see is left: a word or an image.
+    let mut anything = false;
+    for piece in pieces(&clean) {
+        match piece {
+            Piece::Tag(tag) if tag.starts_with("<img") => {
+                // Without a source it shows nothing (or a broken-image box):
+                // the filter above refused where it pointed.
+                let Some(id) = tag
+                    .split_once(" src=\"cid:")
+                    .and_then(|(_, rest)| rest.split_once('"'))
+                    .map(|(id, _)| id)
+                else {
+                    continue;
+                };
+                if !images.iter().any(|seen| seen == id) {
+                    images.push(id.to_string());
+                }
+                body.push_str(tag);
+                line_start = false;
+                anything = true;
+            }
+            Piece::Tag(tag) => {
+                body.push_str(tag);
+                line_start = true;
+            }
+            Piece::Text(text) => {
+                // No `<a>` gets through the allow-list, so an address in the
+                // text is never already inside a link.
+                body.push_str(&linkify(&keep_spaces(text, line_start)));
+                line_start = false;
+                anything |= !text.trim().is_empty();
+            }
+        }
+    }
+    if !anything {
+        return None;
+    }
+    // A plain default look, on a block of its own: mail programs that ignore
+    // a style on <body> still honour it here.
+    let html = format!(
+        "<!DOCTYPE html>\r\n<html><head><meta http-equiv=\"Content-Type\" \
+         content=\"text/html; charset=utf-8\"></head>\r\n<body><div \
+         style=\"font-family:'Segoe UI','Microsoft JhengHei','Microsoft YaHei',Arial,sans-serif;\
+         font-size:14px\">{body}</div></body></html>\r\n"
+    );
+    Some(OutgoingHtml { html, images })
+}
+
 /// Render a plain-text body as safe HTML: escape, linkify, preserve wrapping.
 pub fn text_to_html(text: &str) -> String {
     let escaped = text
@@ -331,6 +515,14 @@ fn linkify(text: &str) -> String {
             let end = tail
                 .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<')
                 .unwrap_or(tail.len());
+            // The text is already escaped, so the `>` that closes
+            // `<https://example.com>` reads `&gt;` here — and a hard space
+            // after an address reads `&nbsp;`. Neither is part of the address.
+            let end = ["&gt;", "&lt;", "&nbsp;"]
+                .iter()
+                .filter_map(|stop| tail[..end].find(stop))
+                .min()
+                .unwrap_or(end);
             let (url, after) = tail.split_at(end);
             let trimmed = url.trim_end_matches(['.', ',', ')', ']', ';']);
             let extra = &url[trimmed.len()..];
@@ -474,6 +666,179 @@ mod tests {
     fn javascript_links_removed() {
         let s = sanitize_email_html("<a href=\"javascript:alert(1)\">x</a>", 1, true);
         assert!(!s.html.contains("javascript"));
+    }
+
+    const SHOT: &str = "9f1c@skim.local";
+
+    fn sent(html: &str) -> OutgoingHtml {
+        outgoing_html(html, &[SHOT]).expect("something to send")
+    }
+
+    #[test]
+    fn outgoing_html_keeps_what_the_composer_writes() {
+        let out = sent(&format!(
+            "Hi Kiya,<br>the line stopped here:<br><img src=\"cid:{SHOT}\" alt=\"\"><br>\
+             <div>a block</div><p>a paragraph</p>a &lt; b &amp; c"
+        ));
+        assert!(
+            out.html.contains("Hi Kiya,<br>the line stopped here:<br>"),
+            "{}",
+            out.html
+        );
+        assert!(
+            out.html
+                .contains(&format!("<img src=\"cid:{SHOT}\" alt=\"\"")),
+            "{}",
+            out.html
+        );
+        assert!(
+            out.html.contains("<div>a block</div><p>a paragraph</p>"),
+            "{}",
+            out.html
+        );
+        assert!(out.html.contains("a &lt; b &amp; c"), "{}", out.html);
+        assert_eq!(out.images, vec![SHOT.to_string()]);
+        // A whole document, in UTF-8, with a default look.
+        assert!(out.html.starts_with("<!DOCTYPE html>"), "{}", out.html);
+        assert!(out.html.contains("charset=utf-8"), "{}", out.html);
+        assert!(out.html.contains("font-family:"), "{}", out.html);
+        assert!(
+            out.html.trim_end().ends_with("</div></body></html>"),
+            "{}",
+            out.html
+        );
+    }
+
+    #[test]
+    fn outgoing_html_drops_everything_that_could_act_or_phone_home() {
+        let out = sent(&format!(
+            "before<script>alert(1)</script>\
+             <img src=\"cid:{SHOT}\" onerror=\"alert(2)\" onload=\"x()\" class=\"c\" id=\"i\">\
+             <img src=\"https://tracker.example/pixel.gif\">\
+             <img src=\"http://tracker.example/p.png\" alt=\"t\">\
+             <img src=\"//tracker.example/p.png\">\
+             <img src=\"data:image/png;base64,AAAA\">\
+             <img src=\"cid:someone-elses@other.host\">\
+             <img src=\"http://skim-cid.localhost/draft/1/x\">\
+             <img src=\"javascript:alert(3)\">\
+             <img>\
+             <a href=\"javascript:alert(4)\">click</a>\
+             <a href=\"https://ok.example/\" onclick=\"evil()\">link</a>\
+             <iframe src=\"https://evil.example/\">framed</iframe>\
+             <form action=\"https://evil.example/\"><input name=\"q\"><button>go</button></form>\
+             <style>body{{background:url(https://evil.example/s.png)}}</style>\
+             <link rel=\"stylesheet\" href=\"https://evil.example/s.css\">\
+             <p style=\"background:url(https://evil.example/b.png)\" onmouseover=\"x()\">styled</p>\
+             <svg><script>alert(5)</script></svg><object data=\"x\"></object>\
+             <b>bold</b><table><tr><td>cell</td></tr></table>after"
+        ));
+        let html = &out.html;
+        for gone in [
+            "script",
+            "alert",
+            "onerror",
+            "onload",
+            "onclick",
+            "onmouseover",
+            "tracker.example",
+            "evil.example",
+            "data:image",
+            "someone-elses",
+            "skim-cid.localhost",
+            "javascript",
+            "<iframe",
+            "framed",
+            "<form",
+            "<input",
+            "<button",
+            "<style",
+            "<link",
+            "url(",
+            "<svg",
+            "<object",
+            "<a ",
+            "class=",
+            "id=",
+            "<b>",
+            "<table",
+            "<td",
+        ] {
+            assert!(!html.contains(gone), "{gone} survived in {html}");
+        }
+        // The words stay, and so does the one image that is this draft's own.
+        for kept in [
+            "before",
+            "click",
+            "link",
+            "<p>styled</p>",
+            "bold",
+            "cell",
+            "after",
+        ] {
+            assert!(html.contains(kept), "{kept} was lost from {html}");
+        }
+        assert_eq!(html.matches("<img").count(), 1, "{html}");
+        assert_eq!(out.images, vec![SHOT.to_string()]);
+    }
+
+    #[test]
+    fn outgoing_html_sends_each_shown_image_once_in_order() {
+        let out = outgoing_html(
+            "<img src=\"cid:b@x\"><img src=\"CID: a@x \"><img src=\"cid:b@x\"><img src=\"cid:c@x\">",
+            &["a@x", "b@x", "deleted@x"],
+        )
+        .unwrap();
+        assert_eq!(out.images, vec!["b@x".to_string(), "a@x".to_string()]);
+        assert_eq!(out.html.matches("<img").count(), 3, "{}", out.html);
+        assert!(out.html.contains("src=\"cid:a@x\""), "{}", out.html);
+        // A draft with no images of its own shows none, whatever the HTML says.
+        let none = outgoing_html("hello<img src=\"cid:a@x\">", &[]).unwrap();
+        assert!(!none.html.contains("<img"), "{}", none.html);
+        assert!(none.images.is_empty());
+    }
+
+    #[test]
+    fn outgoing_html_keeps_typed_spacing_and_makes_addresses_clickable() {
+        let out = sent(
+            "Items:<br>  - one<br>\tindented<br>a  b   c<br>see https://example.com/a?x=1&amp;y=2  now<br>\
+             &lt;https://example.com/b&gt;",
+        );
+        let html = &out.html;
+        assert!(html.contains("<br>&nbsp;&nbsp;- one<br>"), "{html}");
+        assert!(
+            html.contains("<br>&nbsp;&nbsp;&nbsp;&nbsp;indented<br>"),
+            "{html}"
+        );
+        assert!(html.contains("a &nbsp;b &nbsp;&nbsp;c"), "{html}");
+        assert!(
+            html.contains(
+                "see <a href=\"https://example.com/a?x=1&amp;y=2\" rel=\"noopener noreferrer\">\
+                 https://example.com/a?x=1&amp;y=2</a> &nbsp;now"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains("&lt;<a href=\"https://example.com/b\" rel=\"noopener noreferrer\">https://example.com/b</a>&gt;"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn outgoing_html_is_none_when_nothing_is_left_or_it_costs_too_much() {
+        assert!(outgoing_html("", &[SHOT]).is_none());
+        assert!(outgoing_html("  <script>alert(1)</script> ", &[SHOT]).is_none());
+        assert!(outgoing_html("<img src=\"https://tracker.example/p.gif\">", &[SHOT]).is_none());
+        assert!(outgoing_html(&"<div>".repeat(5000), &[SHOT]).is_none());
+    }
+
+    #[test]
+    fn an_address_in_angle_brackets_links_to_the_address_alone() {
+        let html = text_to_html("see <https://example.com/a> and https://example.com/b\u{a0}ok");
+        assert!(
+            html.contains("&lt;<a href=\"https://example.com/a\" rel=\"noopener noreferrer\">https://example.com/a</a>&gt;"),
+            "{html}"
+        );
+        assert!(html.contains("<a href=\"https://example.com/b\""), "{html}");
     }
 
     #[test]

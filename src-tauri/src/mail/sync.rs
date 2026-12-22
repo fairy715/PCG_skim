@@ -2508,11 +2508,17 @@ impl Engine {
             .call(move |conn| crate::db::draft_attachments::load_for_send(conn, draft_id))
             .await?;
 
+        let inline = self
+            .db
+            .call(move |conn| crate::db::draft_attachments::load_inline(conn, draft_id))
+            .await?;
+
         let raw = smtp::build_message(
             &self.account,
             &draft,
             &refs,
             &attachments,
+            &inline,
             imap_message_id.as_deref(),
             false,
         )?;
@@ -2632,11 +2638,16 @@ impl Engine {
             .db
             .call(move |conn| crate::db::draft_attachments::load_for_send(conn, draft_id))
             .await?;
+        let inline = self
+            .db
+            .call(move |conn| crate::db::draft_attachments::load_inline(conn, draft_id))
+            .await?;
         let raw = smtp::build_message(
             &self.account,
             &draft,
             &refs,
             &attachments,
+            &inline,
             Some(&imap_message_id),
             true,
         )?;

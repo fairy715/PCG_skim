@@ -15,6 +15,13 @@ pub struct Draft {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    /// The body as HTML, present only while it holds something plain text
+    /// cannot say (an image in the text, referred to as `cid:<content id>`).
+    /// `None` is a plain draft: stored and sent as a single `text/plain`,
+    /// exactly as before this field existed. `body` stays the plain-text
+    /// version either way.
+    #[serde(default)]
+    pub body_html: Option<String>,
     /// The local `messages.id` this draft mirrors, when it was opened from the
     /// IMAP Drafts folder; `None` for ordinary local-only drafts. Set once at
     /// creation and never overwritten by `update`.
@@ -33,11 +40,12 @@ fn row_to_draft(r: &rusqlite::Row) -> rusqlite::Result<Draft> {
         subject: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
         body: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
         origin_message_id: r.get(9)?,
+        body_html: r.get(10)?,
     })
 }
 
 const COLS: &str = "id, account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs, \
-     subject, body_text, origin_message_id";
+     subject, body_text, origin_message_id, body_html";
 
 pub fn create(
     conn: &Connection,
@@ -184,7 +192,7 @@ pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<Draft>> {
 pub fn update(conn: &Connection, draft: &Draft) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE drafts SET to_addrs = ?2, cc_addrs = ?3, bcc_addrs = ?4, subject = ?5,
-                           body_text = ?6, updated_at = unixepoch()
+                           body_text = ?6, body_html = ?7, updated_at = unixepoch()
          WHERE id = ?1",
         params![
             draft.id,
@@ -192,7 +200,9 @@ pub fn update(conn: &Connection, draft: &Draft) -> rusqlite::Result<()> {
             draft.cc,
             draft.bcc,
             draft.subject,
-            draft.body
+            draft.body,
+            // An empty string is the same "no formatting" as NULL.
+            draft.body_html.as_deref().filter(|h| !h.trim().is_empty())
         ],
     )?;
     Ok(())
@@ -216,6 +226,51 @@ pub fn list(conn: &Connection, account_id: &str) -> rusqlite::Result<Vec<Draft>>
 #[cfg(test)]
 mod tests {
     use crate::db::Db;
+
+    #[test]
+    fn the_html_body_is_kept_and_a_plain_draft_has_none() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('acc1', 'me@example.com', 'custom', 'imap.example.com', 'smtp.example.com', 0)",
+                [],
+            )?;
+            // Every way a draft comes to exist starts it plain.
+            let mut d = super::create(conn, "acc1", "new", None, "", "", "hello")?;
+            assert_eq!(d.body_html, None);
+            let server = super::create_server_draft(
+                conn, "acc1", "new", None, "", "", "", "s", "b", 7, "x@host",
+            )?;
+            assert_eq!(server.body_html, None);
+
+            // Typing changes the text and nothing else.
+            d.body = "hello there".into();
+            super::update(conn, &d)?;
+            let plain = super::get(conn, d.id)?.unwrap();
+            assert_eq!((plain.body.as_str(), plain.body_html), ("hello there", None));
+
+            // An image in the text: both versions are stored, and read back
+            // by every query that returns a draft.
+            d.body_html = Some("hello there<br><img src=\"cid:a@skim.local\" alt=\"\">".into());
+            super::update(conn, &d)?;
+            let rich = super::get(conn, d.id)?.unwrap();
+            assert_eq!(rich.body, "hello there");
+            assert_eq!(rich.body_html, d.body_html);
+            assert_eq!(super::list(conn, "acc1")?[0].body_html, d.body_html);
+
+            // The image is deleted again: the draft is plain once more.
+            for gone in [None, Some(String::new()), Some("  ".into())] {
+                d.body_html = gone;
+                super::update(conn, &d)?;
+                assert_eq!(super::get(conn, d.id)?.unwrap().body_html, None);
+                d.body_html = Some("x".into());
+                super::update(conn, &d)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn server_draft_roundtrips_and_dedups() {

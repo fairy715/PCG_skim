@@ -410,12 +410,14 @@ Date: Tue, 03 Mar 2026 10:00:00 +0000\r\n\r\nFirst line of the body.\r\n";
                 bcc: String::new(),
                 subject: "Jadwal".into(),
                 body: "Halo".into(),
+                body_html: None,
                 origin_message_id: None,
             },
             &crate::mail::smtp::OutgoingRefs {
                 receipt: true,
                 ..Default::default()
             },
+            &[],
             &[],
             Some("po-1@example.com"),
             false,

@@ -171,6 +171,15 @@ export interface RenderedBody {
   /** Phishing heuristics; absent/null when nothing fired. */
   security?: SecuritySignals | null;
   translate?: TranslateState | null;
+  /** Read receipts (fork addition); absent when the mail involves none. */
+  receipt?: ReceiptView | null;
+}
+
+export interface ReceiptView {
+  /** The sender asked for a read receipt and the user hasn't answered. */
+  asked: boolean;
+  /** For mail we sent: who has opened it, earliest first. */
+  readBy: { reader: string; readAt: number }[];
 }
 
 export interface SearchHit {

@@ -46,9 +46,31 @@ pub fn signature_block(signature: Option<&str>) -> String {
     }
 }
 
+#[derive(Default)]
 pub struct OutgoingRefs {
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
+    /// Ask the recipients' mail programs for a read receipt (fork addition):
+    /// adds `Disposition-Notification-To` with the sender's own address.
+    pub receipt: bool,
+}
+
+/// `Disposition-Notification-To` (RFC 8098): where a read receipt should go.
+#[derive(Clone)]
+struct DispositionNotificationTo(String);
+
+impl lettre::message::header::Header for DispositionNotificationTo {
+    fn name() -> lettre::message::header::HeaderName {
+        lettre::message::header::HeaderName::new_from_ascii_str("Disposition-Notification-To")
+    }
+
+    fn parse(s: &str) -> std::result::Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(Self(s.to_string()))
+    }
+
+    fn display(&self) -> lettre::message::header::HeaderValue {
+        lettre::message::header::HeaderValue::new(Self::name(), self.0.clone())
+    }
 }
 
 /// Build the RFC822 message for a draft. Returns the raw bytes so the same
@@ -128,6 +150,9 @@ pub fn build_message(
     if !refs.references.is_empty() {
         builder = builder.references(refs.references.join(" "));
     }
+    if refs.receipt {
+        builder = builder.header(DispositionNotificationTo(format!("<{}>", account.email)));
+    }
 
     let message = if attachments.is_empty() {
         builder.body(draft.body.clone())
@@ -180,6 +205,100 @@ pub fn build_calendar_reply(
 /// Build a minimal unsubscribe email (RFC 2369 mailto: path): an empty-bodied
 /// message to the list's unsubscribe address. Subject/recipient come from the
 /// `List-Unsubscribe` header, so they are protocol values, not UI copy.
+/// The words of a read receipt, in the reader's own language: the subject's
+/// prefix and the line a person reads. `{}` is where the reader's address and
+/// then the subject go.
+fn receipt_words(locale: &str) -> (&'static str, &'static str, &'static str) {
+    match locale {
+        "zh-TW" => ("已讀：", "您寄給 ", " 的郵件已開啟："),
+        "zh" => ("已读：", "您发给 ", " 的邮件已打开："),
+        "id" => ("Dibaca: ", "Email Anda kepada ", " telah dibuka:"),
+        _ => ("Read: ", "Your message to ", " has been opened:"),
+    }
+}
+
+/// Build a read receipt (an RFC 8098 MDN) for mail the user chose to
+/// acknowledge (fork addition): a line a person can read, and the machine
+/// part other mail programs match back to the message by its Message-ID.
+/// Always "manual-action/MDN-sent-manually" — the app never sends one unasked.
+pub fn build_read_receipt(
+    account: &Account,
+    to: &str,
+    subject: &str,
+    original_message_id: &str,
+    locale: &str,
+) -> Result<Vec<u8>> {
+    let (prefix, before, after) = receipt_words(locale);
+    // The report part is plain ASCII by definition; an id that isn't cannot
+    // be one a mail server issued.
+    let original: String = original_message_id
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && *c != '<' && *c != '>')
+        .collect();
+    let mut report = format!(
+        "Reporting-UA: {}\r\nFinal-Recipient: rfc822; {}\r\n",
+        crate::brand::NAME,
+        account.email
+    );
+    if !original.is_empty() {
+        report.push_str(&format!("Original-Message-ID: <{original}>\r\n"));
+    }
+    report.push_str("Disposition: manual-action/MDN-sent-manually; displayed\r\n");
+
+    let human = format!("{before}{}{after}\r\n\r\n    {subject}\r\n", account.email);
+    let report_type = ContentType::parse("message/disposition-notification")
+        .map_err(|e| SkimError::other("send", format!("cannot build receipt: {e}")))?;
+    let message = Message::builder()
+        .from(from_mailbox(account)?)
+        .to(to
+            .parse()
+            .map_err(|e| SkimError::other("send", format!("invalid recipient {to}: {e}")))?)
+        .subject(format!("{prefix}{subject}"))
+        .multipart(
+            MultiPart::mixed()
+                .singlepart(SinglePart::plain(human))
+                .singlepart(
+                    SinglePart::builder()
+                        .header(report_type)
+                        .header(lettre::message::header::ContentTransferEncoding::SevenBit)
+                        .body(report),
+                ),
+        )
+        .map_err(|e| SkimError::other("send", format!("cannot build receipt: {e}")))?;
+    // lettre has no multipart/report; the two differ only in this one label,
+    // which is what tells the other side this is a receipt and not a letter.
+    let raw = message.formatted();
+    let text = String::from_utf8_lossy(&raw);
+    let Some(at) = text.find("multipart/mixed") else {
+        return Err(SkimError::other("send", "cannot build receipt"));
+    };
+    let mut out = Vec::with_capacity(raw.len() + 48);
+    out.extend_from_slice(&raw[..at]);
+    out.extend_from_slice(b"multipart/report; report-type=disposition-notification");
+    out.extend_from_slice(&raw[at + "multipart/mixed".len()..]);
+    Ok(out)
+}
+
+/// The receipt a queued "receipt" op asks for, or `None` when the payload
+/// names no one to send it to (nothing to do, and nothing to retry).
+pub fn read_receipt_from_payload(
+    account: &Account,
+    payload: &serde_json::Value,
+) -> Result<Option<Vec<u8>>> {
+    let text = |key: &str| payload[key].as_str().unwrap_or_default();
+    if text("to").is_empty() {
+        return Ok(None);
+    }
+    build_read_receipt(
+        account,
+        text("to"),
+        text("subject"),
+        text("originalMessageId"),
+        text("locale"),
+    )
+    .map(Some)
+}
+
 pub fn build_unsubscribe_mail(account: &Account, to: &str, subject: &str) -> Result<Vec<u8>> {
     let from = from_mailbox(account)?;
 
@@ -320,10 +439,7 @@ mod tests {
     }
 
     fn no_refs() -> OutgoingRefs {
-        OutgoingRefs {
-            in_reply_to: None,
-            references: Vec::new(),
-        }
+        OutgoingRefs::default()
     }
 
     #[test]
@@ -332,6 +448,91 @@ mod tests {
         let text = String::from_utf8_lossy(&raw);
         assert!(!text.to_ascii_lowercase().contains("multipart/mixed"));
         assert!(text.contains("Body text"));
+    }
+
+    #[test]
+    fn a_receipt_is_asked_for_only_when_the_draft_says_so() {
+        let plain = build_message(&account(), &draft(), &no_refs(), &[], None, false).unwrap();
+        assert!(!String::from_utf8_lossy(&plain)
+            .to_ascii_lowercase()
+            .contains("disposition-notification"));
+        let refs = OutgoingRefs {
+            receipt: true,
+            ..Default::default()
+        };
+        let asking = build_message(&account(), &draft(), &refs, &[], None, false).unwrap();
+        assert!(
+            String::from_utf8_lossy(&asking)
+                .contains("Disposition-Notification-To: <me@example.com>\r\n"),
+            "{}",
+            String::from_utf8_lossy(&asking)
+        );
+        // And reads back as a request to that address.
+        assert_eq!(
+            crate::mail::parse::receipt_facts(&asking)
+                .wanted_by
+                .as_deref(),
+            Some("me@example.com")
+        );
+    }
+
+    #[test]
+    fn a_receipt_we_send_is_one_any_mail_program_can_match() {
+        let raw = build_read_receipt(
+            &account(),
+            "kiya@asics.com",
+            "Jadwal 開發排程",
+            "<po-1@pci.co.id>",
+            "zh-TW",
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.contains("multipart/report; report-type=disposition-notification;"),
+            "{text}"
+        );
+        assert!(!text.contains("multipart/mixed"), "{text}");
+        assert!(text.contains("To: kiya@asics.com\r\n"), "{text}");
+        assert!(
+            text.contains("Content-Type: message/disposition-notification"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Final-Recipient: rfc822; me@example.com\r\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Original-Message-ID: <po-1@pci.co.id>\r\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Disposition: manual-action/MDN-sent-manually; displayed\r\n"),
+            "{text}"
+        );
+        // Our own reader takes it for what it is — and never as a request.
+        let facts = crate::mail::parse::receipt_facts(&raw);
+        assert_eq!(
+            facts.receipt,
+            Some(crate::mail::parse::ReadReceipt {
+                original_message_id: "po-1@pci.co.id".into(),
+                reader: Some("me@example.com".into()),
+            })
+        );
+        assert_eq!(facts.wanted_by, None);
+        // A whole message a parser accepts, with both parts and the subject.
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(parsed.subject(), Some("已讀：Jadwal 開發排程"));
+        assert!(parsed.body_text(0).unwrap().contains("Jadwal 開發排程"));
+        // An id no server would issue can't smuggle a header in.
+        let odd = build_read_receipt(&account(), "kiya@asics.com", "x", "a@b\r\nBcc: x@y.z", "en")
+            .unwrap();
+        let odd = String::from_utf8_lossy(&odd);
+        assert!(
+            odd.contains("Original-Message-ID: <a@bBcc:x@y.z>\r\n"),
+            "{odd}"
+        );
+        assert!(odd.contains("Subject: Read: x\r\n"), "{odd}");
+        assert!(build_read_receipt(&account(), "not an address", "x", "a@b", "en").is_err());
     }
 
     #[test]

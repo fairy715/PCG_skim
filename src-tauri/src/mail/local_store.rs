@@ -136,7 +136,16 @@ pub fn store_raw(
     let msg = parse::parse_headers(
         account_id, folder_id, 0, raw, None, size, is_read, false, false,
     );
-    store_message(conn, data_dir, msg, parse::parse_body(raw))
+    let stored = store_message(conn, data_dir, msg, parse::parse_body(raw))?;
+    if let Some(message_pk) = stored {
+        // Fork: is it a read receipt, or does it ask for one? Losing that is
+        // no reason to lose the message.
+        let facts = parse::receipt_facts(raw);
+        if let Err(e) = crate::db::receipts::record(conn, message_pk, &facts) {
+            tracing::warn!(message_pk, error = %e, "cannot note the read receipt");
+        }
+    }
+    Ok(stored)
 }
 
 /// Write one already-parsed message into a local folder. `msg.account_id` and
@@ -380,6 +389,95 @@ Date: Tue, 03 Mar 2026 10:00:00 +0000\r\n\r\nFirst line of the body.\r\n";
         })
         .unwrap();
         db
+    }
+
+    #[test]
+    fn storing_mail_notes_what_it_says_about_read_receipts() {
+        let db = db_with_account("pop3");
+        let (inbox, sent) = (folder(&db, "inbox"), folder(&db, "sent"));
+        let dir = temp_dir("receipts");
+        let now = chrono::Utc::now().to_rfc2822();
+        // Mail of ours that asked for a receipt, as the engine files it in Sent.
+        let ours = crate::mail::smtp::build_message(
+            &account(),
+            &crate::db::drafts::Draft {
+                id: 1,
+                account_id: "acc".into(),
+                reply_to_message_id: None,
+                mode: "new".into(),
+                to: "kiya@asics.com".into(),
+                cc: String::new(),
+                bcc: String::new(),
+                subject: "Jadwal".into(),
+                body: "Halo".into(),
+                origin_message_id: None,
+            },
+            &crate::mail::smtp::OutgoingRefs {
+                receipt: true,
+                ..Default::default()
+            },
+            &[],
+            Some("po-1@example.com"),
+            false,
+        )
+        .unwrap();
+        // The receipt Kiya's side sends back, built the way this app builds one.
+        let mut kiya = account();
+        kiya.email = "kiya@asics.com".into();
+        let receipt = crate::mail::smtp::build_read_receipt(
+            &kiya,
+            "me@example.com",
+            "Jadwal",
+            "po-1@example.com",
+            "en",
+        )
+        .unwrap();
+        // And mail from someone asking us.
+        let asking = format!(
+            "From: yesi@asics.com\r\nTo: me@example.com\r\nDate: {now}\r\n\
+             Message-ID: <q-1@asics.com>\r\nDisposition-Notification-To: <yesi@asics.com>\r\n\
+             Subject: Cek\r\n\r\nHalo\r\n"
+        );
+        db.with(|conn| {
+            let ours = store_raw(conn, &dir, "acc", sent, &ours, true)
+                .unwrap()
+                .expect("stored");
+            let view = |conn: &Connection, pk| crate::db::receipts::view(conn, pk);
+            assert!(view(conn, ours)?.is_empty(), "nobody has read it yet");
+
+            let mdn = store_raw(conn, &dir, "acc", inbox, &receipt, false)
+                .unwrap()
+                .expect("stored");
+            let read_by = view(conn, ours)?.read_by;
+            assert_eq!(read_by.len(), 1);
+            assert_eq!(read_by[0].reader, "kiya@asics.com");
+            assert!(!view(conn, mdn)?.asked);
+
+            let asked = store_raw(conn, &dir, "acc", inbox, asking.as_bytes(), false)
+                .unwrap()
+                .expect("stored");
+            assert!(view(conn, asked)?.asked);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn account() -> crate::db::models::Account {
+        crate::db::models::Account {
+            id: "acc".into(),
+            email: "me@example.com".into(),
+            imap_user: None,
+            display_name: None,
+            provider: "pop3".into(),
+            imap_host: "pop.example.com".into(),
+            imap_port: 995,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 587,
+            smtp_security: "tls".into(),
+            auth_kind: "password".into(),
+            signature: None,
+        }
     }
 
     #[test]

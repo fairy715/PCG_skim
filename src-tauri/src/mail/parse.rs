@@ -156,6 +156,137 @@ fn header_text_list(value: &HeaderValue) -> Vec<String> {
     }
 }
 
+/// A read receipt (an RFC 8098 "MDN"): the reader's mail program saying our
+/// message was displayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadReceipt {
+    /// The Message-ID of the mail that was read, bare.
+    pub original_message_id: String,
+    /// Who read it, when the report names them.
+    pub reader: Option<String>,
+}
+
+/// What a message says about read receipts (fork addition).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReceiptFacts {
+    /// The address its sender wants a receipt sent to
+    /// (`Disposition-Notification-To`).
+    pub wanted_by: Option<String>,
+    /// Set when the message is itself a receipt saying mail was displayed.
+    pub receipt: Option<ReadReceipt>,
+}
+
+/// How much of a receipt's body is searched for its report fields. The report
+/// is a few lines right after a short human-readable part.
+const RECEIPT_SCAN: usize = 64 * 1024;
+
+/// Read `ReceiptFacts` off a full RFC822 payload. Cheap by design, since it
+/// runs for every body stored: one pass over the header block, and nothing
+/// more unless that block mentions disposition notifications at all.
+pub fn receipt_facts(raw: &[u8]) -> ReceiptFacts {
+    let head_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..head_end]);
+    if !head
+        .to_ascii_lowercase()
+        .contains("disposition-notification")
+    {
+        return ReceiptFacts::default();
+    }
+    // Unfold the headers: a line starting with a space continues the last.
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in head.lines() {
+        if line.starts_with([' ', '\t']) {
+            if let Some((_, value)) = headers.last_mut() {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+        } else if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    };
+
+    let is_report = header("content-type").is_some_and(|ct| {
+        let ct = ct.to_ascii_lowercase();
+        ct.contains("multipart/report") && ct.contains("disposition-notification")
+    });
+    let receipt = is_report
+        .then(|| {
+            let body = &raw[head_end..raw.len().min(head_end + RECEIPT_SCAN)];
+            let body = String::from_utf8_lossy(body);
+            let field = |name: &str| {
+                body.lines().find_map(|line| {
+                    let (n, v) = line.split_once(':')?;
+                    n.trim()
+                        .eq_ignore_ascii_case(name)
+                        .then(|| v.trim().to_string())
+                })
+            };
+            // "displayed" is the only disposition that means it was opened;
+            // "deleted" and "denied" reports say the opposite.
+            let displayed = field("Disposition")?
+                .to_ascii_lowercase()
+                .rsplit(';')
+                .next()?
+                .trim()
+                .starts_with("displayed");
+            if !displayed {
+                return None;
+            }
+            let original_message_id = field("Original-Message-ID")?
+                .trim_matches(|c: char| c == '<' || c == '>' || c.is_whitespace())
+                .to_string();
+            if original_message_id.is_empty() {
+                return None;
+            }
+            // `Final-Recipient: rfc822; someone@example.com`
+            let reader = field("Final-Recipient")
+                .and_then(|v| v.rsplit(';').next().map(mail_address))
+                .flatten();
+            Some(ReadReceipt {
+                original_message_id,
+                reader,
+            })
+        })
+        .flatten();
+
+    ReceiptFacts {
+        wanted_by: header("disposition-notification-to").and_then(mail_address),
+        receipt,
+    }
+}
+
+/// The one address in a header value like `Name <a@b.c>` or `a@b.c`, lowercased
+/// — or nothing, when what is there isn't a plain address to send mail to.
+fn mail_address(value: &str) -> Option<String> {
+    // Two addresses is a question of which; a receipt goes to exactly one.
+    if value.matches('@').count() != 1 {
+        return None;
+    }
+    let inner = match (value.rfind('<'), value.rfind('>')) {
+        (Some(open), Some(close)) if open < close => &value[open + 1..close],
+        _ => value,
+    };
+    let addr = inner.trim().to_ascii_lowercase();
+    let (local, domain) = addr.split_once('@')?;
+    let plain = |part: &str| {
+        !part.is_empty()
+            && part.is_ascii()
+            && !part
+                .contains(|c: char| c.is_whitespace() || c.is_control() || ",;<>\"()".contains(c))
+    };
+    (plain(local) && plain(domain) && domain.contains('.') && !domain.contains('@')).then_some(addr)
+}
+
 /// Extract plain-text + html bodies and a snippet from a full RFC822 payload.
 pub struct ParsedBody {
     pub text: Option<String>,
@@ -696,6 +827,71 @@ pub fn make_snippet(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ASKING: &str = "From: Kiya <kiya@asics.com>\r\nTo: me@pci.co.id\r\n\
+        Disposition-Notification-To: \"Kiya (ASICS)\"\r\n <Kiya@ASICS.com>\r\n\
+        Subject: Jadwal\r\n\r\nHalo\r\n";
+
+    fn mdn(disposition: &str) -> String {
+        format!(
+            "From: kiya@asics.com\r\nTo: me@pci.co.id\r\nSubject: Read: Jadwal\r\n\
+             Content-Type: multipart/report; report-type=disposition-notification;\r\n\
+             \tboundary=\"b1\"\r\n\r\n\
+             --b1\r\nContent-Type: text/plain\r\n\r\nYour message was displayed.\r\n\
+             --b1\r\nContent-Type: message/disposition-notification\r\n\r\n\
+             Reporting-UA: Outlook\r\n\
+             Final-Recipient: rfc822;Kiya@asics.com\r\n\
+             Original-Message-ID: <po-1@pci.co.id>\r\n\
+             Disposition: {disposition}\r\n\r\n--b1--\r\n"
+        )
+    }
+
+    #[test]
+    fn a_message_can_ask_for_a_read_receipt() {
+        let facts = receipt_facts(ASKING.as_bytes());
+        assert_eq!(facts.wanted_by.as_deref(), Some("kiya@asics.com"));
+        assert_eq!(facts.receipt, None);
+        // Most mail says nothing about receipts — including in its body.
+        let plain = "From: a@b.c\r\nSubject: x\r\n\r\nDisposition-Notification-To: a@b.c\r\n";
+        assert_eq!(receipt_facts(plain.as_bytes()), ReceiptFacts::default());
+        // Not somewhere a receipt could be sent.
+        for bad in [
+            "nobody",
+            "a@b",
+            "a b@c.d",
+            "<a@b.c>, <d@e.f>",
+            "a@b.c\r\nBcc: x@y.z",
+        ] {
+            let raw = format!("Disposition-Notification-To: {bad}\r\nSubject: x\r\n\r\nhi");
+            let got = receipt_facts(raw.as_bytes()).wanted_by;
+            assert!(
+                got.is_none() || got.as_deref() == Some("a@b.c"),
+                "{bad:?} gave {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_receipt_names_the_mail_that_was_opened() {
+        let facts = receipt_facts(mdn("manual-action/MDN-sent-manually; displayed").as_bytes());
+        assert_eq!(
+            facts.receipt,
+            Some(ReadReceipt {
+                original_message_id: "po-1@pci.co.id".into(),
+                reader: Some("kiya@asics.com".into()),
+            })
+        );
+        // Deleted unread is the opposite of read.
+        let deleted =
+            receipt_facts(mdn("automatic-action/MDN-sent-automatically; deleted").as_bytes());
+        assert_eq!(deleted.receipt, None);
+        // Bare newlines, as a POP3 store may hold them.
+        let unix = mdn("manual-action/MDN-sent-manually;displayed").replace("\r\n", "\n");
+        assert!(receipt_facts(unix.as_bytes()).receipt.is_some());
+        // A delivery report is a report too, but not this kind.
+        let dsn = mdn("x; displayed").replace("disposition-notification;", "delivery-status;");
+        assert_eq!(receipt_facts(dsn.as_bytes()).receipt, None);
+    }
 
     fn headers(raw: &str) -> NewMessage {
         parse_headers(

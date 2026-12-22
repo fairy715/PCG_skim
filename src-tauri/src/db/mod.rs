@@ -6,6 +6,7 @@ pub mod follow_ups;
 pub mod maintenance;
 pub mod models;
 pub mod queries;
+pub mod receipts;
 
 use crate::error::{Result, SkimError};
 use rusqlite::Connection;
@@ -32,6 +33,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0017_held_ops.sql"),
     include_str!("migrations/0018_follow_ups.sql"),
     include_str!("migrations/0019_follow_up_notified.sql"),
+    include_str!("migrations/0020_read_receipts.sql"),
 ];
 
 /// A read the user is waiting on has this long to answer before it is worth

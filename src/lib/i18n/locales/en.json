@@ -585,5 +585,14 @@
   "followup.remind": "Remind me",
   "followup.remind_hint": "Remind me if nobody replies",
   "followup.remind_off": "Turn the reply reminder off",
-  "followup.remind_days": "if no reply in {n} d"
+  "followup.remind_days": "if no reply in {n} d",
+  "receipt.ask": "Read receipt",
+  "receipt.ask_on": "Read receipt requested",
+  "receipt.ask_hint": "Ask the recipients to confirm they opened it",
+  "receipt.ask_off": "Don't ask for a read receipt",
+  "receipt.asked": "The sender asked to be told when you read this.",
+  "receipt.send": "Send read receipt",
+  "receipt.decline": "Don't send",
+  "receipt.sent": "Read receipt sent",
+  "receipt.read_by": "Read by"
 }

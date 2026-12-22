@@ -377,7 +377,7 @@
   "settings.group_threads_hint": "Balasan tetap bersama email aslinya",
   "settings.images_hint": "Mencegah pengirim melacak Anda",
   "settings.autostart_hint": "Terbuka saat Windows dimulai",
-  "settings.notifications_hint": "Pemberitahuan saat email baru masuk",
+  "settings.notifications_hint": "Pemberitahuan saat ada email baru, atau pengingat belum dibalas",
   "settings.ai_service": "Layanan AI",
   "settings.provider_other": "Groq / lainnya",
   "settings.ai_status": "Status",

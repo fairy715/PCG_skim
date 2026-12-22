@@ -377,7 +377,7 @@
   "settings.group_threads_hint": "回覆和原信排在一起",
   "settings.images_hint": "防止寄件者追蹤你",
   "settings.autostart_hint": "開機時自動開啟",
-  "settings.notifications_hint": "新信來時跳出通知",
+  "settings.notifications_hint": "新信、未回覆提醒到期時跳出通知",
   "settings.ai_service": "AI 服務",
   "settings.provider_other": "Groq / 其他",
   "settings.ai_status": "狀態",

@@ -568,6 +568,9 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
                     let _ = fetch_tx.send(SyncCommand::Keepalive);
                     engine.drain_ops().await;
                     engine.run_sync().await;
+                    // Fork: a reply may just have come in — only then say that
+                    // a reminder is still unanswered.
+                    crate::notify::notify_due_follow_ups(&engine.app, &engine.db).await;
                 }
             }
         }

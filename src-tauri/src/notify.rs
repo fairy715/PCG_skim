@@ -3,6 +3,7 @@
 //! thread. Sent from the sync engine when new inbox mail arrives while the
 //! window is unfocused; the "notifications" setting turns them off.
 
+use crate::db::follow_ups::{self, FollowUp};
 use crate::db::{queries, Db};
 use crate::state::AppState;
 use serde_json::json;
@@ -268,6 +269,89 @@ fn show_toast_xml(xml: &str) -> windows::core::Result<()> {
     notifier.Show(&toast)
 }
 
+fn no_reply_label(locale: &str) -> &'static str {
+    match locale {
+        "zh-TW" => "還沒收到回覆",
+        "zh" => "还没收到回复",
+        "id" => "Belum ada balasan",
+        _ => "No reply yet",
+    }
+}
+
+/// The toast for sent mail that has waited its days without an answer (fork
+/// addition): what was sent, to whom, and a click that opens it. Several at
+/// once — a Monday morning — are one toast, not a stack of them.
+fn follow_up_toast_xml(due: &[FollowUp], locale: &str) -> Option<String> {
+    let first = due.first()?;
+    let mut subject = first.subject.clone();
+    if due.len() > 1 {
+        subject.push_str(&format!("  (+{})", due.len() - 1));
+    }
+    let open_uri = match (first.folder_id, first.thread_id, first.message_id) {
+        (Some(folder), Some(thread), Some(message)) => {
+            format!("{URL_SCHEME}://open?folder={folder}&thread={thread}&message={message}")
+        }
+        // The Sent copy isn't synced yet: bring the window up, where the
+        // sidebar lists it.
+        _ => format!("{URL_SCHEME}://open"),
+    };
+    Some(format!(
+        r#"<toast activationType="protocol" launch="{launch}">
+    <visual>
+        <binding template="ToastGeneric">
+            <text>{title}</text>
+            <text>{subject}</text>
+            <text placement="attribution">{to}</text>
+        </binding>
+    </visual>
+</toast>"#,
+        launch = xml_escape(&open_uri),
+        title = xml_escape(no_reply_label(locale)),
+        subject = xml_escape(subject.trim()),
+        to = xml_escape(&first.recipients),
+    ))
+}
+
+/// Say so, once, when a "remind me if there's no reply" comes due (fork
+/// addition) — the app may be in the tray, where its own list can't be seen.
+/// Called from the sync engines' existing poll, so it wakes nothing of its
+/// own; with nothing newly due it is a single indexed lookup.
+pub async fn notify_due_follow_ups(app: &AppHandle, db: &Db) {
+    let found = db
+        .call(|conn| {
+            let due = follow_ups::take_newly_due(conn)?;
+            if due.is_empty() {
+                return Ok(None);
+            }
+            let enabled = queries::get_setting(conn, "notifications")?
+                .map(|v| v != "off")
+                .unwrap_or(true);
+            let locale = queries::get_setting(conn, "locale")?.unwrap_or_else(|| "en".into());
+            Ok(enabled.then_some((due, locale)))
+        })
+        .await
+        .ok()
+        .flatten();
+    let Some((due, locale)) = found else {
+        return;
+    };
+    // In front of the user already: the sidebar's own list has it.
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_focused().unwrap_or(false) {
+            return;
+        }
+    }
+    let Some(xml) = follow_up_toast_xml(&due, &locale) else {
+        return;
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = show_toast_xml(&xml) {
+            tracing::warn!(error = %e, "failed to show toast");
+        }
+    })
+    .await;
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -388,4 +472,47 @@ fn query_value<'a>(query: &'a str, key: &str) -> Option<&'a str> {
         let (k, v) = pair.split_once('=')?;
         (k == key).then_some(v)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn waiting(subject: &str, synced: bool) -> FollowUp {
+        FollowUp {
+            id: 1,
+            account_id: "a1".into(),
+            subject: subject.into(),
+            recipients: "Lukman <lukman@pci.co.id>".into(),
+            sent_at: 0,
+            folder_id: synced.then_some(3),
+            thread_id: synced.then_some(41),
+            message_id: synced.then_some(977),
+        }
+    }
+
+    #[test]
+    fn a_due_reminder_says_what_was_sent_and_opens_it() {
+        let xml = follow_up_toast_xml(&[waiting("Jadwal Q&A <final>", true)], "zh-TW").unwrap();
+        assert!(xml.contains("<text>還沒收到回覆</text>"));
+        assert!(xml.contains("<text>Jadwal Q&amp;A &lt;final&gt;</text>"));
+        assert!(xml.contains(">Lukman &lt;lukman@pci.co.id&gt;</text>"));
+        assert!(xml.contains(&format!(
+            "launch=\"{URL_SCHEME}://open?folder=3&amp;thread=41&amp;message=977\""
+        )));
+    }
+
+    #[test]
+    fn several_due_at_once_are_one_toast() {
+        let due = [waiting("Jadwal", false), waiting("PO 4411", true)];
+        let xml = follow_up_toast_xml(&due, "id").unwrap();
+        assert!(xml.contains("<text>Belum ada balasan</text>"));
+        assert!(xml.contains("<text>Jadwal  (+1)</text>"));
+        // The first one's Sent copy isn't synced yet: just bring the app up.
+        assert!(xml.contains(&format!("launch=\"{URL_SCHEME}://open\"")));
+        assert!(follow_up_toast_xml(&[], "en").is_none());
+        assert!(follow_up_toast_xml(&due, "fr")
+            .unwrap()
+            .contains("No reply yet"));
+    }
 }

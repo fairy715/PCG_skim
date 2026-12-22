@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0016_redecode_cjk.sql"),
     include_str!("migrations/0017_held_ops.sql"),
     include_str!("migrations/0018_follow_ups.sql"),
+    include_str!("migrations/0019_follow_up_notified.sql"),
 ];
 
 /// A read the user is waiting on has this long to answer before it is worth

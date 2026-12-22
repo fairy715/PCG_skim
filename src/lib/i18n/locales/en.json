@@ -379,7 +379,7 @@
   "settings.group_threads_hint": "Replies stay together with the original",
   "settings.images_hint": "Stops senders from tracking you",
   "settings.autostart_hint": "Opens when Windows starts",
-  "settings.notifications_hint": "A notice when new mail arrives",
+  "settings.notifications_hint": "A notice when new mail arrives, or a reminder goes unanswered",
   "settings.ai_service": "AI service",
   "settings.provider_other": "Groq / other",
   "settings.ai_status": "Status",

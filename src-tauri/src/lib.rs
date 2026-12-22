@@ -135,6 +135,8 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("skim-cid", |ctx, request, responder| {
             // Serves cached inline (cid:) images to the message iframe:
             // http://skim-cid.localhost/<message_pk>/<url-encoded content id>
+            // and, to the composer, the images inside a draft being written:
+            // http://skim-cid.localhost/draft/<draft id>/<url-encoded content id>
             // Answered off the UI thread and from the reader connection: a
             // synchronous lookup here would freeze the window for as long as
             // a sync pass held the writer.
@@ -145,14 +147,38 @@ pub fn run() {
                     .expect("static response")
             };
             let path = request.uri().path().trim_start_matches('/').to_string();
-            let Some((pk_str, cid_enc)) = path.split_once('/') else {
+            let Some(target) = cid_target(&path) else {
                 return responder.respond(not_found());
             };
-            let Ok(message_pk) = pk_str.parse::<i64>() else {
-                return responder.respond(not_found());
-            };
-            let content_id = urlencoding_decode(cid_enc);
             let app = ctx.app_handle().clone();
+            let (message_pk, content_id) = match target {
+                CidTarget::Message(message_pk, content_id) => (message_pk, content_id),
+                CidTarget::Draft(draft_id, content_id) => {
+                    tauri::async_runtime::spawn(async move {
+                        let image = app
+                            .state::<AppState>()
+                            .db
+                            .read("draft_image", move |conn| {
+                                db::draft_attachments::inline_image(conn, draft_id, &content_id)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                        responder.respond(match image {
+                            // The type was read off the bytes when the image
+                            // was staged; `nosniff` keeps it at that.
+                            Some((mime, bytes)) => tauri::http::Response::builder()
+                                .status(200)
+                                .header("content-type", mime)
+                                .header("x-content-type-options", "nosniff")
+                                .body(bytes)
+                                .unwrap_or_else(|_| not_found()),
+                            None => not_found(),
+                        });
+                    });
+                    return;
+                }
+            };
             tauri::async_runtime::spawn(async move {
                 let file = app
                     .state::<AppState>()
@@ -453,6 +479,7 @@ pub fn run() {
             commands::directory::save_directory,
             commands::directory::turn_off_directory,
             commands::compose::add_draft_attachment,
+            commands::compose::add_draft_inline_image,
             commands::compose::list_draft_attachments,
             commands::compose::remove_draft_attachment,
             commands::invites::rsvp_invite,
@@ -561,6 +588,27 @@ fn setup_tray(app: &tauri::AppHandle, locale: &str) -> tauri::Result<()> {
     Ok(())
 }
 
+/// What a `skim-cid` address points at.
+#[derive(Debug, PartialEq)]
+enum CidTarget {
+    /// An inline image of a received message: `<message pk>/<content id>`.
+    Message(i64, String),
+    /// An image inside a draft being written: `draft/<draft id>/<content id>`.
+    Draft(i64, String),
+}
+
+fn cid_target(path: &str) -> Option<CidTarget> {
+    let (first, rest) = path.split_once('/')?;
+    if first == "draft" {
+        let (id, cid) = rest.split_once('/')?;
+        return Some(CidTarget::Draft(id.parse().ok()?, urlencoding_decode(cid)));
+    }
+    Some(CidTarget::Message(
+        first.parse().ok()?,
+        urlencoding_decode(rest),
+    ))
+}
+
 fn urlencoding_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
@@ -580,4 +628,38 @@ fn urlencoding_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cid_target, CidTarget};
+
+    #[test]
+    fn a_cid_address_names_a_message_or_a_draft() {
+        assert_eq!(
+            cid_target("42/logo%40corp"),
+            Some(CidTarget::Message(42, "logo@corp".into()))
+        );
+        assert_eq!(
+            cid_target("draft/7/ab12%40skim.local"),
+            Some(CidTarget::Draft(7, "ab12@skim.local".into()))
+        );
+        // A content id may hold a slash of its own; a draft's never does, but
+        // a received message's is whatever its sender wrote.
+        assert_eq!(
+            cid_target("42/a/b"),
+            Some(CidTarget::Message(42, "a/b".into()))
+        );
+        for bad in [
+            "",
+            "42",
+            "draft",
+            "draft/7",
+            "draft/x/y",
+            "x/y",
+            "drafts/7/y",
+        ] {
+            assert_eq!(cid_target(bad), None, "{bad}");
+        }
+    }
 }

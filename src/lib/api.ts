@@ -263,6 +263,10 @@ export const api = {
     data: number[],
   ) =>
     invoke<DraftAttachment>("add_draft_attachment", { draftId, filename, mimeType, data }),
+  /** Stage an image that sits inside the body; the result's `contentId` is
+   *  what the body refers to it by. */
+  addDraftInlineImage: (draftId: number, filename: string, data: number[]) =>
+    invoke<DraftAttachment>("add_draft_inline_image", { draftId, filename, data }),
   listDraftAttachments: (draftId: number) =>
     invoke<DraftAttachment[]>("list_draft_attachments", { draftId }),
   removeDraftAttachment: (attachmentId: number) =>

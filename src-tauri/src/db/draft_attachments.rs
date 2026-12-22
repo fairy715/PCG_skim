@@ -12,6 +12,34 @@ pub struct DraftAttachment {
     pub filename: String,
     pub mime_type: String,
     pub size: i64,
+    /// Set on an image shown inside the body (`<img src="cid:…">`); `None` on
+    /// an ordinary attached file.
+    pub content_id: Option<String>,
+}
+
+/// An image shown inside the body, as the send path needs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineImage {
+    pub content_id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+/// The image formats that may sit inside a message body, told from the bytes
+/// themselves rather than from what the sender of the bytes says they are:
+/// these are the three every mail program shows, and nothing else is ever
+/// served back to the composer as an image.
+pub fn image_type(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if data.starts_with(b"\xFF\xD8\xFF") {
+        Some("image/jpeg")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else {
+        None
+    }
 }
 
 fn row_to_meta(r: &rusqlite::Row) -> rusqlite::Result<DraftAttachment> {
@@ -21,10 +49,11 @@ fn row_to_meta(r: &rusqlite::Row) -> rusqlite::Result<DraftAttachment> {
         filename: r.get(2)?,
         mime_type: r.get(3)?,
         size: r.get(4)?,
+        content_id: r.get(5)?,
     })
 }
 
-const META_COLS: &str = "id, draft_id, filename, mime_type, size";
+const META_COLS: &str = "id, draft_id, filename, mime_type, size, content_id";
 
 pub fn add(
     conn: &Connection,
@@ -33,10 +62,41 @@ pub fn add(
     mime_type: &str,
     data: &[u8],
 ) -> rusqlite::Result<DraftAttachment> {
+    insert(conn, draft_id, filename, mime_type, None, data)
+}
+
+/// Stage an image that is shown inside the body under `content_id`.
+pub fn add_inline(
+    conn: &Connection,
+    draft_id: i64,
+    filename: &str,
+    mime_type: &str,
+    content_id: &str,
+    data: &[u8],
+) -> rusqlite::Result<DraftAttachment> {
+    insert(conn, draft_id, filename, mime_type, Some(content_id), data)
+}
+
+fn insert(
+    conn: &Connection,
+    draft_id: i64,
+    filename: &str,
+    mime_type: &str,
+    content_id: Option<&str>,
+    data: &[u8],
+) -> rusqlite::Result<DraftAttachment> {
     conn.execute(
-        "INSERT INTO draft_attachments (draft_id, filename, mime_type, size, data, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())",
-        params![draft_id, filename, mime_type, data.len() as i64, data],
+        "INSERT INTO draft_attachments
+             (draft_id, filename, mime_type, size, data, content_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())",
+        params![
+            draft_id,
+            filename,
+            mime_type,
+            data.len() as i64,
+            data,
+            content_id
+        ],
     )?;
     let id = conn.last_insert_rowid();
     conn.query_row(
@@ -46,9 +106,12 @@ pub fn add(
     )
 }
 
+/// The files attached to a draft — what the composer lists as chips. Images
+/// inside the body are not among them: they are part of the text.
 pub fn list(conn: &Connection, draft_id: i64) -> rusqlite::Result<Vec<DraftAttachment>> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {META_COLS} FROM draft_attachments WHERE draft_id = ?1 ORDER BY id"
+        "SELECT {META_COLS} FROM draft_attachments
+         WHERE draft_id = ?1 AND content_id IS NULL ORDER BY id"
     ))?;
     let rows = stmt
         .query_map(params![draft_id], row_to_meta)?
@@ -61,18 +124,62 @@ pub fn remove(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Load full attachment payloads (filename, MIME type, bytes) for the send path.
+/// Load full attachment payloads (filename, MIME type, bytes) for the send
+/// path. Ordinary attachments only — images inside the body travel with the
+/// HTML that shows them, see [`load_inline`].
 pub fn load_for_send(
     conn: &Connection,
     draft_id: i64,
 ) -> rusqlite::Result<Vec<(String, String, Vec<u8>)>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT filename, mime_type, data FROM draft_attachments WHERE draft_id = ?1 ORDER BY id",
+        "SELECT filename, mime_type, data FROM draft_attachments
+         WHERE draft_id = ?1 AND content_id IS NULL ORDER BY id",
     )?;
     let rows = stmt
         .query_map(params![draft_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// The images inside a draft's body, for the send path — nothing when the
+/// draft is plain text. An image the user has since deleted from the body is
+/// still here (so that undo can bring it back); the message builder sends only
+/// the ones the body still shows.
+pub fn load_inline(conn: &Connection, draft_id: i64) -> rusqlite::Result<Vec<InlineImage>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.content_id, a.filename, a.mime_type, a.data
+         FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id
+         WHERE a.draft_id = ?1 AND a.content_id IS NOT NULL AND d.body_html IS NOT NULL
+         ORDER BY a.id",
+    )?;
+    let rows = stmt
+        .query_map(params![draft_id], |r| {
+            Ok(InlineImage {
+                content_id: r.get(0)?,
+                filename: r.get(1)?,
+                mime_type: r.get(2)?,
+                data: r.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// One image inside a draft's body, as `(MIME type, bytes)` — what the
+/// composer shows while the message is being written.
+pub fn inline_image(
+    conn: &Connection,
+    draft_id: i64,
+    content_id: &str,
+) -> rusqlite::Result<Option<(String, Vec<u8>)>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT mime_type, data FROM draft_attachments
+         WHERE draft_id = ?1 AND content_id = ?2",
+        params![draft_id, content_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
 }
 
 /// Fork: a forward takes the original's files along. Copies every real
@@ -121,6 +228,79 @@ mod tests {
     use crate::db::models::NewMessage;
     use crate::db::queries::insert_message;
     use crate::db::{drafts, Db};
+
+    #[test]
+    fn an_image_in_the_body_is_kept_apart_from_the_attached_files() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a1', 'me@example.com', 'custom', 'imap.example.com', 'smtp.example.com', 0)",
+                [],
+            )?;
+            let mut draft = drafts::create(conn, "a1", "new", None, "", "", "see below")?;
+            let other = drafts::create(conn, "a1", "new", None, "", "", "")?;
+
+            let file = add(conn, draft.id, "po.pdf", "application/pdf", b"%PDF-1")?;
+            assert_eq!(file.content_id, None);
+            let image = add_inline(conn, draft.id, "shot.png", "image/png", "i1@skim.local", b"png")?;
+            assert_eq!(image.content_id.as_deref(), Some("i1@skim.local"));
+            assert_eq!(image.size, 3);
+
+            // The chips list the file only; so does the attachment part of a send.
+            let chips = list(conn, draft.id)?;
+            assert_eq!(chips.len(), 1);
+            assert_eq!(chips[0].filename, "po.pdf");
+            assert_eq!(load_for_send(conn, draft.id)?.len(), 1);
+
+            // The composer can show the image, by this draft's id only.
+            assert_eq!(
+                inline_image(conn, draft.id, "i1@skim.local")?,
+                Some(("image/png".to_string(), b"png".to_vec()))
+            );
+            assert_eq!(inline_image(conn, other.id, "i1@skim.local")?, None);
+            assert_eq!(inline_image(conn, draft.id, "nope")?, None);
+
+            // While the draft is plain text, nothing inline is sent …
+            assert_eq!(load_inline(conn, draft.id)?, vec![]);
+            // … and once the body shows it, it is.
+            draft.body_html = Some("see below<br><img src=\"cid:i1@skim.local\">".into());
+            drafts::update(conn, &draft)?;
+            assert_eq!(
+                load_inline(conn, draft.id)?,
+                vec![InlineImage {
+                    content_id: "i1@skim.local".into(),
+                    filename: "shot.png".into(),
+                    mime_type: "image/png".into(),
+                    data: b"png".to_vec(),
+                }]
+            );
+
+            // Both go when the draft does.
+            drafts::delete(conn, draft.id)?;
+            let left: i64 =
+                conn.query_row("SELECT COUNT(*) FROM draft_attachments", [], |r| r.get(0))?;
+            assert_eq!(left, 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_image_is_told_by_its_bytes() {
+        assert_eq!(image_type(b"\x89PNG\r\n\x1a\n...."), Some("image/png"));
+        assert_eq!(image_type(b"\xFF\xD8\xFF\xE0..JFIF"), Some("image/jpeg"));
+        assert_eq!(image_type(b"GIF89a...."), Some("image/gif"));
+        assert_eq!(image_type(b"GIF87a...."), Some("image/gif"));
+        // Not what it claims to be, or not something every mail program shows.
+        assert_eq!(
+            image_type(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"),
+            None
+        );
+        assert_eq!(image_type(b"<html><script>"), None);
+        assert_eq!(image_type(b"RIFF....WEBP"), None);
+        assert_eq!(image_type(b""), None);
+    }
 
     #[test]
     fn a_forward_takes_the_files_but_not_the_inline_logo() {

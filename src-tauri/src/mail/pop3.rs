@@ -698,7 +698,19 @@ impl Engine {
             .db
             .call(move |conn| crate::db::draft_attachments::load_for_send(conn, draft_id))
             .await?;
-        let raw = smtp::build_message(&self.account, &draft, &refs, &attachments, None, false)?;
+        let inline = self
+            .db
+            .call(move |conn| crate::db::draft_attachments::load_inline(conn, draft_id))
+            .await?;
+        let raw = smtp::build_message(
+            &self.account,
+            &draft,
+            &refs,
+            &attachments,
+            &inline,
+            None,
+            false,
+        )?;
         self.smtp_send(&raw).await?;
         // The server took it: start waiting for an answer, if one was asked
         // for (fork addition). A failure here costs the reminder, not the mail.

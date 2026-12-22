@@ -10,7 +10,10 @@
   import { ai } from "../lib/stores/ai.svelte";
   import type { Account, Draft, DraftAttachment } from "../lib/types";
   import AddressInput from "./AddressInput.svelte";
+  import BodyEditor from "./BodyEditor.svelte";
   import { mentionsAttachment } from "../lib/attachHint";
+  import { aroundImages, htmlToParts, imagesIn, partsToHtml, partsToText, retext } from "../lib/bodyHtml";
+  import { isInlineImageType, prepareInlineImage } from "../lib/inlineImage";
   import WindowControls from "./WindowControls.svelte";
 
   let {
@@ -72,7 +75,15 @@
       // with the unsaved words rewritten away.
       const moved = await api.setDraftAccount(draft.id, accountId, draft.body);
       draft.accountId = accountId;
-      draft.body = moved.body;
+      if (draft.bodyHtml) {
+        // The backend rewrote the text; the images stay where they are in it.
+        // The HTML is ours to bring in line, and to save.
+        draft.bodyHtml = partsToHtml(retext(htmlToParts(draft.bodyHtml), moved.body));
+        draft.body = moved.body;
+        scheduleSave();
+      } else {
+        draft.body = moved.body;
+      }
     } catch (e) {
       error = errorMessage(e);
     }
@@ -137,10 +148,85 @@
     }
   }
 
+  // ---- The body, and the images in it ----
+  let editor = $state<BodyEditor | null>(null);
+
+  /** The editor's report of an edit: the body as text, and as HTML when it
+   *  holds an image (null otherwise — the draft is then plain, as ever). */
+  function onBodyChange(text: string, html: string | null) {
+    if (!draft) return;
+    draft.body = text;
+    draft.bodyHtml = html;
+    scheduleSave();
+  }
+
+  /** Write the body from outside the editor — the AI co-author's text. The
+   *  text is `above + below`, exactly as it was before bodies could hold
+   *  images. Images in the body are not the co-author's to touch: they are
+   *  kept, in order, under what it wrote and over the tail that must stay
+   *  last (signature, quoted original). */
+  function setBody(above: string, below: string) {
+    if (!draft) return;
+    const images = imagesIn(draft.bodyHtml);
+    if (images.length === 0) {
+      draft.body = above + below;
+      draft.bodyHtml = null;
+      return;
+    }
+    // On a line of their own, not glued to the last word.
+    if (above && !above.endsWith("\n")) above += "\n";
+    const parts = aroundImages(above, images, below);
+    draft.body = partsToText(parts);
+    draft.bodyHtml = partsToHtml(parts);
+  }
+
+  /** Pasted or dropped onto the body: pictures go into the text at the caret,
+   *  anything else is attached as it always was. */
+  async function placeFiles(files: File[]) {
+    if (!draft) return;
+    const others: File[] = [];
+    for (const file of files) {
+      const image = await prepareInlineImage(file);
+      if (!image) {
+        others.push(file);
+        continue;
+      }
+      if (image.bytes.length > MAX_ATTACHMENT_BYTES) {
+        error = t("compose.attach_too_large");
+        continue;
+      }
+      try {
+        const meta = await api.addDraftInlineImage(draft.id, image.name, Array.from(image.bytes));
+        if (!meta.contentId) throw new Error("no content id");
+        editor?.insertImage(meta.contentId);
+      } catch (e) {
+        error = errorMessage(e);
+      }
+    }
+    if (others.length > 0) await attachFiles(others);
+  }
+
+  /** A picture is being dragged over the body: it will land in the text, so
+   *  the "drop to attach" overlay would be saying the wrong thing. */
+  function imageOverBody(e: DragEvent): boolean {
+    return (
+      !!editor?.contains(e.target) &&
+      Array.from(e.dataTransfer?.items ?? []).some(
+        (it) => it.kind === "file" && isInlineImageType(it.type),
+      )
+    );
+  }
+
   function onDrop(e: DragEvent) {
     e.preventDefault();
     dragActive = false;
-    void attachFiles(e.dataTransfer?.files ?? null);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (editor?.contains(e.target)) {
+      editor.caretAt(e.clientX, e.clientY);
+      void placeFiles(files);
+    } else {
+      void attachFiles(files);
+    }
   }
 
   /** Pasted screenshots and copied images arrive as unnamed blobs — give them a
@@ -153,7 +239,8 @@
   }
 
   /** Ctrl/Cmd+V inside the compose surface: if the clipboard carries files or an
-   *  image (e.g. a screenshot), attach them; otherwise let the paste fall
+   *  image (e.g. a screenshot), take them — a picture pasted into the body goes
+   *  into the text, everything else is attached; otherwise let the paste fall
    *  through so text lands in the field as usual. */
   function onPaste(e: ClipboardEvent) {
     const data = e.clipboardData;
@@ -168,8 +255,12 @@
         .filter((f): f is File => f !== null);
     }
     if (files.length === 0) return; // plain text — leave the paste alone
+    // Cells copied from a spreadsheet, or a paragraph from a word processor,
+    // come with a picture of themselves as well. The words are what was meant.
+    if (data.getData("text/plain").trim()) return;
     e.preventDefault();
-    void attachFiles(files.map(named));
+    if (editor?.contains(e.target)) void placeFiles(files.map(named));
+    else void attachFiles(files.map(named));
   }
 
   // ---- AI drafting ----
@@ -277,7 +368,7 @@
     cancelAi?.();
     aiBusy = true;
     error = "";
-    draft.body = quotedTail;
+    setBody("", quotedTail);
     slowStart.arm();
     let streamed = "";
     // The pending instruction rides along with the settled history for the
@@ -309,7 +400,7 @@
             body = parsed.body;
             if (subjectAuto && parsed.subject !== null) draft.subject = parsed.subject;
           }
-          draft.body = quotedTail ? `${body}\n${quotedTail}` : body;
+          setBody(quotedTail ? `${body}\n` : body, quotedTail);
         },
         done: () => {
           slowStart.clear();
@@ -324,7 +415,7 @@
             // Nothing usable came back — leave the instruction sitting in the
             // input (never committed, never cleared) and just say so.
             error = t("ai.empty_response");
-            if (draft && quotedTail && !draft.body) draft.body = quotedTail;
+            if (draft && quotedTail && !draft.body) setBody("", quotedTail);
           }
           aiBusy = false;
           scheduleSave();
@@ -335,7 +426,7 @@
           error = message;
           // The instruction was never committed or cleared, so it's still in
           // the input for the user to retry or fix — nothing to roll back.
-          if (draft && quotedTail && !draft.body) draft.body = quotedTail;
+          if (draft && quotedTail && !draft.body) setBody("", quotedTail);
         },
       },
     );
@@ -368,7 +459,7 @@
       body = parsed.body;
       if (subjectAuto && parsed.subject !== null) draft.subject = parsed.subject;
     }
-    draft.body = tail ? `${body}\n${tail}` : body;
+    setBody(tail ? `${body}\n` : body, tail);
 
     // Truncate: keep this variant as the new head, discard all following iterations.
     convo = convo.slice(0, ai + 1);
@@ -450,7 +541,9 @@
 
   async function send(anyway = false) {
     if (!draft || sending) return;
-    if (!anyway && attachments.length === 0 && mentionsAttachment(splitTail(draft.body)[0] + "\n" + draft.subject)) {
+    // A picture in the text is not a file attached — but it may well be the
+    // thing the words point at, so with one there the question is not asked.
+    if (!anyway && attachments.length === 0 && !draft.bodyHtml && mentionsAttachment(splitTail(draft.body)[0] + "\n" + draft.subject)) {
       missingAttachment = true;
       return;
     }
@@ -545,7 +638,7 @@
   role="region"
   ondragover={(e) => {
     e.preventDefault();
-    dragActive = true;
+    dragActive = !imageOverBody(e);
   }}
   ondragleave={(e) => {
     // Only clear when the pointer actually leaves the surface, not on child
@@ -683,13 +776,14 @@
       </label>
     </div>
 
-    <textarea
-      class="body"
-      bind:value={draft.body}
-      oninput={scheduleSave}
+    <BodyEditor
+      bind:this={editor}
+      draftId={draft.id}
+      text={draft.body}
+      html={draft.bodyHtml ?? null}
       placeholder={t("compose.body_placeholder")}
-      spellcheck="true"
-    ></textarea>
+      onchange={onBodyChange}
+    />
 
     {#if attachments.length > 0}
       <div class="attach-row">
@@ -849,19 +943,6 @@
   }
   .cc-toggle:hover {
     color: var(--text);
-  }
-
-  .body {
-    flex: 1;
-    resize: none;
-    /* Each line runs (and aligns) the way its own first letter does, so a
-       Persian reply above an English quote reads right in both. */
-    unicode-bidi: plaintext;
-    padding: 16px 20px;
-    font-size: 14px;
-    line-height: 1.6;
-    user-select: text;
-    cursor: text;
   }
 
   /* AI drafting bar — violet accent reserved for AI */

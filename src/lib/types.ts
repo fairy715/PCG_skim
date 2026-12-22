@@ -205,7 +205,12 @@ export interface Draft {
   cc: string;
   bcc: string;
   subject: string;
+  /** The body as plain text — always, whatever else the draft holds. */
   body: string;
+  /** The body as HTML, present only while it holds an image; `null` for a
+   *  plain draft, which is stored and sent exactly as before. Images appear
+   *  in it as `<img src="cid:…">`. */
+  bodyHtml: string | null;
   /** The local message id this draft mirrors, when opened from the Drafts
    *  folder; null for ordinary local-only drafts. */
   originMessageId: number | null;
@@ -218,6 +223,8 @@ export interface DraftAttachment {
   filename: string;
   mimeType: string;
   size: number;
+  /** Set on an image shown inside the body; `null` on an attached file. */
+  contentId: string | null;
 }
 
 export interface SkimError {

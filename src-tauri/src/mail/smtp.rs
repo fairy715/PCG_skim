@@ -1,5 +1,6 @@
 //! Outgoing mail: MIME construction and SMTP submission via lettre.
 
+use crate::db::draft_attachments::InlineImage;
 use crate::db::drafts::Draft;
 use crate::db::models::Account;
 use crate::error::{Result, SkimError};
@@ -80,6 +81,13 @@ impl lettre::message::header::Header for DispositionNotificationTo {
 /// message is a single text/plain part (unchanged from plain mail); with any,
 /// it becomes a `multipart/mixed` of the body plus one part per file.
 ///
+/// A draft with an HTML body (fork addition — an image in the text) sends
+/// both versions: `multipart/alternative` of the plain text and the HTML, the
+/// HTML wrapped in a `multipart/related` together with those of `inline` it
+/// still shows. The HTML is cleaned first (see
+/// [`crate::mail::sanitize::outgoing_html`]). A draft without one never
+/// reaches any of this: it is built exactly as it was before.
+///
 /// `message_id` overrides the RFC822 Message-ID (given without angle brackets);
 /// pass `Some` to keep a stable identity when the same draft is saved back to
 /// the IMAP Drafts folder and later sent, `None` to let lettre generate one.
@@ -92,6 +100,7 @@ pub fn build_message(
     draft: &Draft,
     refs: &OutgoingRefs,
     attachments: &[(String, String, Vec<u8>)],
+    inline: &[InlineImage],
     message_id: Option<&str>,
     allow_empty_recipients: bool,
 ) -> Result<Vec<u8>> {
@@ -154,20 +163,68 @@ pub fn build_message(
         builder = builder.header(DispositionNotificationTo(format!("<{}>", account.email)));
     }
 
-    let message = if attachments.is_empty() {
-        builder.body(draft.body.clone())
-    } else {
-        let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone()));
-        for (filename, mime_type, bytes) in attachments {
-            let content_type = ContentType::parse(mime_type)
-                .unwrap_or(ContentType::parse("application/octet-stream").unwrap());
-            multipart = multipart
-                .singlepart(Attachment::new(filename.clone()).body(bytes.clone(), content_type));
+    let rich = draft.body_html.as_deref().and_then(|html| {
+        let own: Vec<&str> = inline.iter().map(|i| i.content_id.as_str()).collect();
+        crate::mail::sanitize::outgoing_html(html, &own)
+    });
+    let message = match rich {
+        None if attachments.is_empty() => builder.body(draft.body.clone()),
+        None => builder.multipart(with_attachments(
+            MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone())),
+            attachments,
+        )),
+        Some(rich) => {
+            let text = SinglePart::plain(draft.body.clone());
+            let html = SinglePart::html(rich.html);
+            // Only the images the body still shows: one pasted and then
+            // deleted is still staged on the draft, but is not sent.
+            let shown: Vec<&InlineImage> = rich
+                .images
+                .iter()
+                .filter_map(|id| inline.iter().find(|i| &i.content_id == id))
+                .collect();
+            let body = if shown.is_empty() {
+                MultiPart::alternative().singlepart(text).singlepart(html)
+            } else {
+                let mut related = MultiPart::related().singlepart(html);
+                for image in shown {
+                    related = related.singlepart(
+                        Attachment::new_inline_with_name(
+                            image.content_id.clone(),
+                            image.filename.clone(),
+                        )
+                        .body(image.data.clone(), content_type(&image.mime_type)),
+                    );
+                }
+                MultiPart::alternative().singlepart(text).multipart(related)
+            };
+            if attachments.is_empty() {
+                builder.multipart(body)
+            } else {
+                builder.multipart(with_attachments(
+                    MultiPart::mixed().multipart(body),
+                    attachments,
+                ))
+            }
         }
-        builder.multipart(multipart)
     }
     .map_err(|e| SkimError::other("send", format!("cannot build message: {e}")))?;
     Ok(message.formatted())
+}
+
+fn content_type(mime_type: &str) -> ContentType {
+    ContentType::parse(mime_type).unwrap_or(ContentType::parse("application/octet-stream").unwrap())
+}
+
+/// Add one part per attached file to a `multipart/mixed` that already holds
+/// the body.
+fn with_attachments(mut mixed: MultiPart, attachments: &[(String, String, Vec<u8>)]) -> MultiPart {
+    for (filename, mime_type, bytes) in attachments {
+        mixed = mixed.singlepart(
+            Attachment::new(filename.clone()).body(bytes.clone(), content_type(mime_type)),
+        );
+    }
+    mixed
 }
 
 /// Build an iMIP RSVP message: text/plain + text/calendar (method=REPLY)
@@ -434,6 +491,7 @@ mod tests {
             bcc: String::new(),
             subject: "Hi".into(),
             body: "Body text".into(),
+            body_html: None,
             origin_message_id: None,
         }
     }
@@ -444,15 +502,341 @@ mod tests {
 
     #[test]
     fn plain_message_has_no_multipart() {
-        let raw = build_message(&account(), &draft(), &no_refs(), &[], None, false).unwrap();
+        let raw = build_message(&account(), &draft(), &no_refs(), &[], &[], None, false).unwrap();
         let text = String::from_utf8_lossy(&raw);
         assert!(!text.to_ascii_lowercase().contains("multipart/mixed"));
         assert!(text.contains("Body text"));
     }
 
+    /// The smallest PNG there is: one transparent pixel.
+    const PIXEL: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    fn image(content_id: &str) -> InlineImage {
+        InlineImage {
+            content_id: content_id.into(),
+            filename: "pasted-1.png".into(),
+            mime_type: "image/png".into(),
+            data: PIXEL.to_vec(),
+        }
+    }
+
+    /// A draft with a screenshot between two lines of text.
+    fn rich_draft() -> Draft {
+        Draft {
+            body: "Line stopped here:\n\nPlease check. 請確認".into(),
+            body_html: Some(
+                "Line stopped here:<br><img src=\"cid:shot@skim.local\" alt=\"\"><br>Please check. 請確認"
+                    .into(),
+            ),
+            ..draft()
+        }
+    }
+
+    /// The message with its `Date:` line taken out — the one header that
+    /// differs between two builds of the same draft.
+    fn without_date(raw: &[u8]) -> String {
+        String::from_utf8_lossy(raw)
+            .split_inclusive("\r\n")
+            .filter(|line| !line.starts_with("Date: "))
+            .collect()
+    }
+
+    /// The rule everything else rests on: a draft without an HTML body is
+    /// sent exactly as it was before there was such a thing — one text/plain
+    /// part, these bytes.
+    #[test]
+    fn a_plain_draft_goes_out_exactly_as_it_always_has() {
+        let raw = build_message(
+            &account(),
+            &draft(),
+            &no_refs(),
+            &[],
+            &[],
+            Some("skim-abc@example.com"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            without_date(&raw),
+            "From: Me <me@example.com>\r\n\
+             To: you@example.com\r\n\
+             Subject: Hi\r\n\
+             Message-ID: <skim-abc@example.com>\r\n\
+             Content-Transfer-Encoding: 7bit\r\n\
+             MIME-Version: 1.0\r\n\
+             \r\n\
+             Body text"
+        );
+
+        // Images left staged on the draft (pasted, then deleted from the
+        // text) change nothing: without an HTML body they are not looked at.
+        let staged = build_message(
+            &account(),
+            &draft(),
+            &no_refs(),
+            &[],
+            &[image("shot@skim.local")],
+            Some("skim-abc@example.com"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(without_date(&staged), without_date(&raw));
+
+        // An HTML body with nothing in it is no HTML body.
+        for empty in ["", "   ", "<script>alert(1)</script>"] {
+            let d = Draft {
+                body_html: Some(empty.into()),
+                ..draft()
+            };
+            let same = build_message(
+                &account(),
+                &d,
+                &no_refs(),
+                &[],
+                &[],
+                Some("skim-abc@example.com"),
+                false,
+            )
+            .unwrap();
+            assert_eq!(without_date(&same), without_date(&raw), "{empty:?}");
+        }
+
+        // With a file attached it is the body and the file, as before: no
+        // second version of the body, nothing inline.
+        let files = vec![(
+            "report.txt".to_string(),
+            "text/plain".to_string(),
+            b"hello attachment".to_vec(),
+        )];
+        let with_file = build_message(
+            &account(),
+            &draft(),
+            &no_refs(),
+            &files,
+            &[image("shot@skim.local")],
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&with_file).to_ascii_lowercase();
+        assert_eq!(
+            text.matches("content-type: multipart/").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("content-type: multipart/mixed"), "{text}");
+        for absent in [
+            "text/html",
+            "multipart/alternative",
+            "multipart/related",
+            "content-id",
+            "image/png",
+        ] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+    }
+
+    #[test]
+    fn an_image_in_the_body_sends_both_versions_with_the_image_inside() {
+        let files = vec![(
+            "PO 4411.pdf".to_string(),
+            "application/pdf".to_string(),
+            b"%PDF-1".to_vec(),
+        )];
+        // Two images are staged; the body shows only the first.
+        let inline = [image("shot@skim.local"), image("deleted@skim.local")];
+        let raw = build_message(
+            &account(),
+            &rich_draft(),
+            &no_refs(),
+            &files,
+            &inline,
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+
+        // mixed( alternative( text, related( html, image ) ), file )
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {text}"))
+        };
+        let order = [
+            at("Content-Type: multipart/mixed"),
+            at("Content-Type: multipart/alternative"),
+            at("Content-Type: text/plain"),
+            at("Content-Type: multipart/related"),
+            at("Content-Type: text/html"),
+            at("Content-Type: image/png"),
+            at("Content-Type: application/pdf"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?} in {text}");
+        assert!(!text.contains("deleted@skim.local"), "{text}");
+
+        use mail_parser::MimeHeaders;
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        // The text version is the draft's own text, not one derived from the HTML.
+        assert!(matches!(
+            parsed.text_part(0).map(|p| &p.body),
+            Some(mail_parser::PartType::Text(_))
+        ));
+        assert_eq!(
+            parsed
+                .body_text(0)
+                .unwrap()
+                .replace("\r\n", "\n")
+                .trim_end(),
+            "Line stopped here:\n\nPlease check. 請確認"
+        );
+        let html = parsed.body_html(0).unwrap();
+        assert!(html.contains("<!DOCTYPE html>"), "{html}");
+        assert!(
+            html.contains("Line stopped here:<br><img src=\"cid:shot@skim.local\""),
+            "{html}"
+        );
+        assert!(html.contains("<br>Please check. 請確認"), "{html}");
+
+        let parts: Vec<_> = parsed.attachments().collect();
+        assert_eq!(parts.len(), 2, "{text}");
+        let (picture, file) = (parts[0], parts[1]);
+        assert_eq!(picture.content_id(), Some("shot@skim.local"));
+        assert!(picture.content_disposition().is_some_and(|d| d.is_inline()));
+        assert_eq!(picture.content_type().unwrap().ctype(), "image");
+        assert_eq!(picture.content_type().unwrap().subtype(), Some("png"));
+        assert_eq!(picture.attachment_name(), Some("pasted-1.png"));
+        assert_eq!(picture.contents(), PIXEL);
+        assert_eq!(file.attachment_name(), Some("PO 4411.pdf"));
+        assert!(file
+            .content_disposition()
+            .is_some_and(|d| d.is_attachment()));
+        assert_eq!(file.content_id(), None);
+        assert_eq!(file.contents(), b"%PDF-1");
+
+        // What this app makes of its own message when it comes back (the Sent
+        // copy, a reply quoting it): the picture belongs to the text, the PDF
+        // is the one attachment.
+        let ours = crate::mail::parse::parse_body(&raw);
+        assert!(ours
+            .html
+            .as_deref()
+            .is_some_and(|h| h.contains("cid:shot@skim.local")));
+        assert_eq!(
+            ours.text
+                .as_deref()
+                .map(|t| t.replace("\r\n", "\n"))
+                .as_deref()
+                .map(str::trim_end),
+            Some("Line stopped here:\n\nPlease check. 請確認")
+        );
+        let kinds: Vec<(Option<&str>, bool)> = ours
+            .attachments
+            .iter()
+            .map(|a| (a.content_id.as_deref(), a.is_inline))
+            .collect();
+        assert_eq!(kinds, vec![(Some("shot@skim.local"), true), (None, false)]);
+        let shown =
+            crate::mail::sanitize::sanitize_email_html(ours.html.as_deref().unwrap(), 7, false);
+        assert!(
+            shown
+                .html
+                .contains("http://skim-cid.localhost/7/shot%40skim.local"),
+            "{}",
+            shown.html
+        );
+        assert_eq!(shown.blocked_images, 0);
+    }
+
+    #[test]
+    fn an_image_without_attached_files_needs_no_outer_wrapper() {
+        let inline = [image("shot@skim.local")];
+        let raw = build_message(
+            &account(),
+            &rich_draft(),
+            &no_refs(),
+            &[],
+            &inline,
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains("multipart/mixed"), "{text}");
+        let top = text
+            .find("Content-Type: multipart/alternative")
+            .expect("alternative");
+        assert!(
+            top < text.find("\r\n\r\n").unwrap(),
+            "alternative is the message itself: {text}"
+        );
+        assert!(text.contains("Content-Type: multipart/related"), "{text}");
+        assert!(text.contains("Content-ID: <shot@skim.local>"), "{text}");
+        assert!(text.contains("Content-Disposition: inline"), "{text}");
+        // Saved to the Drafts folder it is built the same way, recipient or not.
+        let mut unaddressed = rich_draft();
+        unaddressed.to = String::new();
+        let saved = build_message(
+            &account(),
+            &unaddressed,
+            &no_refs(),
+            &[],
+            &inline,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&saved).contains("Content-ID: <shot@skim.local>"));
+    }
+
+    #[test]
+    fn html_that_shows_none_of_the_drafts_images_is_sent_without_any() {
+        // The body points at an image that is not this draft's, and at the
+        // web: neither is sent, and nothing is wrapped around the HTML.
+        let d = Draft {
+            body: "hello".into(),
+            body_html: Some(
+                "hello<img src=\"cid:not-mine@elsewhere\"><img src=\"https://tracker.example/p.gif\">"
+                    .into(),
+            ),
+            ..draft()
+        };
+        let raw = build_message(
+            &account(),
+            &d,
+            &no_refs(),
+            &[],
+            &[image("shot@skim.local")],
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.contains("Content-Type: multipart/alternative"),
+            "{text}"
+        );
+        assert!(text.contains("Content-Type: text/html"), "{text}");
+        for absent in [
+            "multipart/related",
+            "image/png",
+            "Content-ID",
+            "not-mine",
+            "tracker.example",
+            "<img",
+        ] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+    }
+
     #[test]
     fn a_receipt_is_asked_for_only_when_the_draft_says_so() {
-        let plain = build_message(&account(), &draft(), &no_refs(), &[], None, false).unwrap();
+        let plain = build_message(&account(), &draft(), &no_refs(), &[], &[], None, false).unwrap();
         assert!(!String::from_utf8_lossy(&plain)
             .to_ascii_lowercase()
             .contains("disposition-notification"));
@@ -460,7 +844,7 @@ mod tests {
             receipt: true,
             ..Default::default()
         };
-        let asking = build_message(&account(), &draft(), &refs, &[], None, false).unwrap();
+        let asking = build_message(&account(), &draft(), &refs, &[], &[], None, false).unwrap();
         assert!(
             String::from_utf8_lossy(&asking)
                 .contains("Disposition-Notification-To: <me@example.com>\r\n"),
@@ -542,8 +926,16 @@ mod tests {
             "text/plain".to_string(),
             b"hello attachment".to_vec(),
         )];
-        let raw =
-            build_message(&account(), &draft(), &no_refs(), &attachments, None, false).unwrap();
+        let raw = build_message(
+            &account(),
+            &draft(),
+            &no_refs(),
+            &attachments,
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
         let text = String::from_utf8_lossy(&raw);
         assert!(text.to_ascii_lowercase().contains("multipart/mixed"));
         // The filename appears in the Content-Disposition of the attachment part.
@@ -559,8 +951,16 @@ mod tests {
             vec![0u8, 1, 2, 3],
         )];
         // Must not panic on an unparseable MIME type.
-        let raw =
-            build_message(&account(), &draft(), &no_refs(), &attachments, None, false).unwrap();
+        let raw = build_message(
+            &account(),
+            &draft(),
+            &no_refs(),
+            &attachments,
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
         let text = String::from_utf8_lossy(&raw);
         assert!(text.contains("blob.bin"));
     }
@@ -571,6 +971,7 @@ mod tests {
             &account(),
             &draft(),
             &no_refs(),
+            &[],
             &[],
             Some("skim-abc@example.com"),
             false,
@@ -586,9 +987,9 @@ mod tests {
         let mut d = draft();
         d.to = String::new();
         // The send path refuses a recipient-less message.
-        assert!(build_message(&account(), &d, &no_refs(), &[], None, false).is_err());
+        assert!(build_message(&account(), &d, &no_refs(), &[], &[], None, false).is_err());
         // Saving to the Drafts folder allows it (work-in-progress, no To yet).
-        let raw = build_message(&account(), &d, &no_refs(), &[], None, true).unwrap();
+        let raw = build_message(&account(), &d, &no_refs(), &[], &[], None, true).unwrap();
         let text = String::from_utf8_lossy(&raw);
         assert!(text.contains("Body text"));
         // The throwaway envelope must not leak a To header into the draft.

@@ -104,10 +104,10 @@ different summary, different drafted reply).
 
 Non-obvious things that will bite you when editing `record.mjs`:
 
-- The composer body is a `<textarea>`. Its streamed content is its **value**, not its text —
-  wait with `waitValue`, not `waitText`.
-- `.compose-window textarea` matches the AI instruction box too (it comes first in the DOM).
-  Use `.compose-window > textarea` for the body.
+- The composer body is an editable `<div class="body">`, not a `<textarea>`: its streamed
+  content is its **text** — wait with `waitText(".compose-form .body", …)`. The AI
+  instruction box above it *is* a `<textarea>` (`.ai-input .instruction`); its content is its
+  **value** — `waitValue`.
 - Compose scenes navigate by hash and must call `page.reload()` afterwards — a hash-only
   `goto` doesn't remount the SPA, so the composer never appears.
 - Save the video with `video.saveAs()` *before* `browser.close()`, or it fails with

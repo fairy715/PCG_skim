@@ -581,5 +581,14 @@
   "followup.remind": "Ingatkan saya",
   "followup.remind_hint": "Ingatkan saya jika tidak ada balasan",
   "followup.remind_off": "Matikan pengingat balasan",
-  "followup.remind_days": "jika {n} hari tidak dibalas"
+  "followup.remind_days": "jika {n} hari tidak dibalas",
+  "receipt.ask": "Tanda terima baca",
+  "receipt.ask_on": "Tanda terima baca diminta",
+  "receipt.ask_hint": "Minta penerima mengonfirmasi bahwa email sudah dibuka",
+  "receipt.ask_off": "Jangan minta tanda terima baca",
+  "receipt.asked": "Pengirim ingin tahu apakah Anda sudah membaca email ini.",
+  "receipt.send": "Kirim tanda terima baca",
+  "receipt.decline": "Jangan kirim",
+  "receipt.sent": "Tanda terima baca terkirim",
+  "receipt.read_by": "Dibaca oleh"
 }

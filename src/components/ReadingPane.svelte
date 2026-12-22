@@ -457,6 +457,24 @@
     void api.markRead(allIds, next);
   }
 
+  // Fork addition: answer a sender who asked for a read receipt. The bar
+  // goes at once; "sent" stays up for this viewing as the acknowledgement.
+  let receiptSent = $state<Record<number, boolean>>({});
+  function answerReceipt(messageId: number, send: boolean) {
+    const body = bodies[messageId];
+    if (typeof body !== "object" || !body.receipt) return;
+    bodies = { ...bodies, [messageId]: { ...body, receipt: { ...body.receipt, asked: false } } };
+    if (send) receiptSent = { ...receiptSent, [messageId]: true };
+    void api.answerReceipt(messageId, send).catch(() => {
+      // Not recorded: ask again rather than pretend it went.
+      receiptSent = { ...receiptSent, [messageId]: false };
+      const now = bodies[messageId];
+      if (typeof now === "object" && now.receipt) {
+        bodies = { ...bodies, [messageId]: { ...now, receipt: { ...now.receipt, asked: true } } };
+      }
+    });
+  }
+
   function initial(name: string | null): string {
     return (name ?? "?").charAt(0).toUpperCase() || "?";
   }
@@ -842,6 +860,31 @@
               ✦ {t("security.check_ai")}
             </button>
           {/if}
+        </div>
+      {/if}
+      {#if body.receipt?.asked}
+        <!-- Never sent on its own: telling someone when their mail was opened
+             is the reader's to decide, each time. -->
+        <div class="images-bar receipt-bar">
+          {t("receipt.asked")}
+          <button class="linkish" onclick={() => answerReceipt(message.id, true)}>
+            {t("receipt.send")}
+          </button>
+          <span class="sep">·</span>
+          <button class="linkish" onclick={() => answerReceipt(message.id, false)}>
+            {t("receipt.decline")}
+          </button>
+        </div>
+      {:else if receiptSent[message.id]}
+        <div class="images-bar receipt-bar">✓ {t("receipt.sent")}</div>
+      {/if}
+      {#if body.receipt?.readBy.length}
+        <div class="images-bar receipt-bar">
+          ✓ {t("receipt.read_by")}
+          {#each body.receipt.readBy as r, i (r.reader)}
+            {#if i > 0}<span class="sep">·</span>{/if}
+            <span><bdi>{r.reader}</bdi> <span class="when">{formatFull(r.readAt)}</span></span>
+          {/each}
         </div>
       {/if}
       {#if body.blockedImages > 0}
@@ -1468,6 +1511,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
     pointer-events: none;
+  }
+  .receipt-bar .when {
+    color: var(--text-faint);
   }
   .linkish {
     color: var(--text);

@@ -209,6 +209,10 @@ pub struct RenderedBody {
     /// the wire nothing and the UI shows nothing.
     pub security: Option<SecuritySignals>,
     pub translate: Option<TranslateState>,
+    /// Read receipts (fork addition): the sender asked for one, or — on mail
+    /// we sent — who has opened it. `None` for the mail that involves neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<crate::db::receipts::ReceiptView>,
 }
 
 /// Headers of a message as parsed from the wire, ready for insertion.

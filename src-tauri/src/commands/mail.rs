@@ -417,6 +417,16 @@ pub async fn get_message_body(
         _ => None,
     };
 
+    // Fork: read receipts. Best effort — a mail must open without them.
+    let receipt = state
+        .db
+        .read("receipt_view", move |conn| {
+            crate::db::receipts::view(conn, message_id)
+        })
+        .await
+        .ok()
+        .filter(|view| !view.is_empty());
+
     Ok(RenderedBody {
         message_id,
         html: rendered.html,
@@ -426,7 +436,44 @@ pub async fn get_message_body(
         invite,
         security,
         translate,
+        receipt,
     })
+}
+
+/// The user's answer to a sender who asked for a read receipt (fork
+/// addition). `send: false` just stops the question being asked again.
+/// `send: true` queues the receipt like any other outgoing change, so it
+/// works offline; nothing is ever sent without this call.
+#[tauri::command]
+pub async fn answer_receipt(state: State<'_, AppState>, message_id: i64, send: bool) -> Result<()> {
+    let account_id = state
+        .db
+        .call(move |conn| {
+            let Some(job) = crate::db::receipts::answer(conn, message_id, send)? else {
+                return Ok(None);
+            };
+            let locale = queries::get_setting(conn, "locale")?.unwrap_or_else(|| "en".into());
+            bodies::enqueue_op(
+                conn,
+                &job.account_id,
+                "receipt",
+                &json!({
+                    "to": job.to,
+                    "subject": job.subject,
+                    "originalMessageId": job.original_message_id,
+                    "locale": locale,
+                }),
+            )?;
+            Ok(Some(job.account_id))
+        })
+        .await?;
+    if let Some(account_id) = account_id {
+        let engines = state.engines.lock().await;
+        if let Some(handle) = engines.get(&account_id) {
+            handle.run_ops();
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]

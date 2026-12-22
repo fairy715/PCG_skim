@@ -628,6 +628,12 @@ impl Engine {
             "send" => self.execute_send(payload).await,
             "rsvp" => self.execute_rsvp(payload).await,
             "unsubscribe" => self.execute_unsubscribe(payload).await,
+            // Fork: a read receipt the user agreed to. Not filed under Sent:
+            // it is a notice, not a letter.
+            "receipt" => match smtp::read_receipt_from_payload(&self.account, payload)? {
+                Some(raw) => self.smtp_send(&raw).await,
+                None => Ok(()),
+            },
             // Everything else is an instruction for a server-side mailbox —
             // flags, folders, server drafts. POP3 has none: the command layer
             // has already applied the change locally, and that is all of it.
@@ -681,7 +687,13 @@ impl Engine {
         let Some(draft) = draft else {
             return Ok(()); // already sent or discarded
         };
-        let refs = self.outgoing_refs(draft.reply_to_message_id).await?;
+        let mut refs = self.outgoing_refs(draft.reply_to_message_id).await?;
+        // Fork: "ask for a read receipt", ticked on this draft.
+        refs.receipt = self
+            .db
+            .call(move |conn| crate::db::receipts::draft_receipt(conn, draft_id))
+            .await
+            .unwrap_or(false);
         let attachments = self
             .db
             .call(move |conn| crate::db::draft_attachments::load_for_send(conn, draft_id))
@@ -724,10 +736,7 @@ impl Engine {
     /// In-Reply-To/References for an outgoing reply, from its local parent.
     async fn outgoing_refs(&self, reply_to_message_id: Option<i64>) -> Result<smtp::OutgoingRefs> {
         let Some(parent_id) = reply_to_message_id else {
-            return Ok(smtp::OutgoingRefs {
-                in_reply_to: None,
-                references: Vec::new(),
-            });
+            return Ok(smtp::OutgoingRefs::default());
         };
         self.db
             .call(move |conn| {
@@ -753,6 +762,7 @@ impl Engine {
                 Ok(smtp::OutgoingRefs {
                     in_reply_to,
                     references,
+                    receipt: false,
                 })
             })
             .await

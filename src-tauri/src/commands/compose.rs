@@ -746,6 +746,24 @@ pub async fn set_draft_reminder(
         .await
 }
 
+/// Ask the recipients for a read receipt when this draft is sent (fork
+/// addition), or take the request back.
+#[tauri::command]
+pub async fn set_draft_receipt(state: State<'_, AppState>, draft_id: i64, on: bool) -> Result<()> {
+    state
+        .db
+        .call(move |conn| crate::db::receipts::set_draft_receipt(conn, draft_id, on))
+        .await
+}
+
+#[tauri::command]
+pub async fn draft_receipt(state: State<'_, AppState>, draft_id: i64) -> Result<bool> {
+    state
+        .db
+        .call(move |conn| crate::db::receipts::draft_receipt(conn, draft_id))
+        .await
+}
+
 #[tauri::command]
 pub async fn draft_reminder(state: State<'_, AppState>, draft_id: i64) -> Result<Option<i64>> {
     state

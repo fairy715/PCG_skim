@@ -391,6 +391,7 @@
         showCc = d.cc.length > 0 || d.bcc.length > 0;
         attachments = await api.listDraftAttachments(draftId);
         remindDays = await api.draftReminder(draftId).catch(() => null);
+        wantReceipt = await api.draftReceipt(draftId).catch(() => false);
         accounts = await api.listAccounts();
       } catch (e) {
         error = errorMessage(e);
@@ -433,6 +434,14 @@
   function setRemind(days: number | null) {
     remindDays = days;
     if (draft) void api.setDraftReminder(draft.id, days).catch(() => {});
+  }
+
+  // Fork addition: ask the recipients' mail programs to say when it was
+  // opened. Per message, off until asked — it is a favour to ask of someone.
+  let wantReceipt = $state(false);
+  function toggleReceipt() {
+    wantReceipt = !wantReceipt;
+    if (draft) void api.setDraftReceipt(draft.id, wantReceipt).catch(() => {});
   }
 
   // Fork addition: the text says a file is attached, but none is. Asked once
@@ -744,6 +753,19 @@
           {/each}
         </select>
       {/if}
+      <button
+        class="receipt"
+        class:on={wantReceipt}
+        onclick={toggleReceipt}
+        title={wantReceipt ? t("receipt.ask_off") : t("receipt.ask_hint")}
+        aria-label={t("receipt.ask_hint")}
+        aria-pressed={wantReceipt}
+      >
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M1.5 8.5l3 3 5.5-6.5M7.5 11l.6.5 5.9-7" />
+        </svg>
+        <span class="remind-label">{t(wantReceipt ? "receipt.ask_on" : "receipt.ask")}</span>
+      </button>
       <div class="grow"></div>
       {#if chrome}
         <!-- The window has no discard: closing already drops an unsaved draft.
@@ -1065,7 +1087,8 @@
     background: var(--hover);
     color: var(--text);
   }
-  .remind {
+  .remind,
+  .receipt {
     height: 34px;
     display: flex;
     align-items: center;
@@ -1075,12 +1098,19 @@
     color: var(--text-dim);
     font-size: 12.5px;
   }
-  .remind:hover {
+  .remind:hover,
+  .receipt:hover {
     background: var(--hover);
     color: var(--text);
   }
-  .remind.on {
+  .remind.on,
+  .receipt.on {
     color: var(--text);
+  }
+  /* Nothing else shows this one is on, so the button itself has to. */
+  .receipt.on {
+    background: var(--hover);
+    font-weight: 600;
   }
   .remind-days {
     font: inherit;

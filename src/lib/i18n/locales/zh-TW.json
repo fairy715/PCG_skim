@@ -581,5 +581,14 @@
   "followup.remind": "未回覆提醒",
   "followup.remind_hint": "沒人回覆時提醒我",
   "followup.remind_off": "關閉未回覆提醒",
-  "followup.remind_days": "{n} 天未回覆就提醒"
+  "followup.remind_days": "{n} 天未回覆就提醒",
+  "receipt.ask": "已讀回條",
+  "receipt.ask_on": "已要求已讀回條",
+  "receipt.ask_hint": "請收件者回報已經讀過這封信",
+  "receipt.ask_off": "取消要求已讀回條",
+  "receipt.asked": "寄件者想知道你是否讀了這封信。",
+  "receipt.send": "傳送已讀回條",
+  "receipt.decline": "不傳送",
+  "receipt.sent": "已傳送已讀回條",
+  "receipt.read_by": "已讀："
 }

@@ -246,6 +246,14 @@ export const api = {
   setDraftReminder: (draftId: number, days: number | null) =>
     invoke<void>("set_draft_reminder", { draftId, days }),
   draftReminder: (draftId: number) => invoke<number | null>("draft_reminder", { draftId }),
+  // Fork addition: read receipts.
+  setDraftReceipt: (draftId: number, on: boolean) =>
+    invoke<void>("set_draft_receipt", { draftId, on }),
+  draftReceipt: (draftId: number) => invoke<boolean>("draft_receipt", { draftId }),
+  /** The user's answer to a sender who asked for one; `send: false` only
+   *  stops the question. */
+  answerReceipt: (messageId: number, send: boolean) =>
+    invoke<void>("answer_receipt", { messageId, send }),
   dueFollowUps: () => invoke<FollowUp[]>("due_follow_ups"),
   dismissFollowUp: (id: number) => invoke<void>("dismiss_follow_up", { id }),
   addDraftAttachment: (

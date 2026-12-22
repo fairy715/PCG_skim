@@ -2044,6 +2044,8 @@ impl Engine {
         // first time the body is fetched. NULL-guarded: never overwrite what
         // header sync already stored.
         let hdr = parse::parse_headers("", 0, 0, &raw, None, None, false, false, false);
+        // Fork: is it a read receipt, or does it ask for one?
+        let receipt_facts = parse::receipt_facts(&raw);
         let (reply_to, spf, dkim, dmarc) = (
             hdr.reply_to_addr,
             hdr.auth_spf,
@@ -2070,6 +2072,7 @@ impl Engine {
                      WHERE id = ?1",
                     rusqlite::params![message_pk, reply_to, spf, dkim, dmarc],
                 )?;
+                crate::db::receipts::record(conn, message_pk, &receipt_facts)?;
                 Ok(())
             })
             .await?;
@@ -2281,6 +2284,9 @@ impl Engine {
         if kind == "unsubscribe" {
             return self.execute_unsubscribe(payload).await.map(one);
         }
+        if kind == "receipt" {
+            return self.execute_receipt(payload).await.map(|()| Vec::new());
+        }
         if kind == "save_draft" {
             return self.execute_save_draft(payload).await.map(one);
         }
@@ -2481,7 +2487,13 @@ impl Engine {
         };
 
         // Threading headers from the message being replied to.
-        let refs = self.outgoing_refs(draft.reply_to_message_id).await?;
+        let mut refs = self.outgoing_refs(draft.reply_to_message_id).await?;
+        // Fork: "ask for a read receipt", ticked on this draft.
+        refs.receipt = self
+            .db
+            .call(move |conn| crate::db::receipts::draft_receipt(conn, draft_id))
+            .await
+            .unwrap_or(false);
 
         // A server-backed draft keeps a stable Message-ID so the Sent copy and
         // the draft we're about to remove from the Drafts folder share it.
@@ -2559,10 +2571,7 @@ impl Engine {
         reply_to_message_id: Option<i64>,
     ) -> Result<smtp::OutgoingRefs> {
         let Some(parent_id) = reply_to_message_id else {
-            return Ok(smtp::OutgoingRefs {
-                in_reply_to: None,
-                references: Vec::new(),
-            });
+            return Ok(smtp::OutgoingRefs::default());
         };
         self.db
             .call(move |conn| {
@@ -2588,6 +2597,7 @@ impl Engine {
                 Ok(smtp::OutgoingRefs {
                     in_reply_to,
                     references,
+                    receipt: false,
                 })
             })
             .await
@@ -2710,6 +2720,21 @@ impl Engine {
         smtp::send(&self.account, &creds, &raw).await?;
 
         Ok(self.mirror_to_sent(&raw).await)
+    }
+
+    /// Send a read receipt the user agreed to (fork addition). The payload is
+    /// self-contained, so it survives the mail it answers being moved or
+    /// deleted. Not copied to Sent: it is a notice, not a letter.
+    async fn execute_receipt(&mut self, payload: &serde_json::Value) -> Result<()> {
+        let Some(raw) = smtp::read_receipt_from_payload(&self.account, payload)? else {
+            return Ok(());
+        };
+        let creds = {
+            let cache = self.oauth_token.clone();
+            let mut cache = cache.lock().await;
+            resolve_credentials(&self.account, &mut cache).await?
+        };
+        smtp::send(&self.account, &creds, &raw).await
     }
 
     /// Run a queued unsubscribe op. Either POSTs `List-Unsubscribe=One-Click`

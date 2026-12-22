@@ -326,6 +326,22 @@ pub async fn get_reply_template(
         }
     }
 
+    state
+        .db
+        .call(move |conn| build_reply_draft(conn, message_id, &mode))
+        .await?
+        .ok_or_else(|| SkimError::other("mail", "message not found"))
+}
+
+/// The draft a reply or forward starts from: recipients, subject, the quoted
+/// body under the signature — and, for a forward, the original's attachments.
+/// `None` when the message is gone.
+fn build_reply_draft(
+    conn: &rusqlite::Connection,
+    message_id: i64,
+    mode_for_db: &str,
+) -> rusqlite::Result<Option<Draft>> {
+    use rusqlite::OptionalExtension;
     type SourceRow = (
         String,
         Option<String>,
@@ -335,113 +351,112 @@ pub async fn get_reply_template(
         Option<String>,
         i64,
     );
-    let mode_for_db = mode.clone();
-    state
-        .db
-        .call(move |conn| {
-            use rusqlite::OptionalExtension;
-            let row: Option<SourceRow> = conn
-                .query_row(
-                    "SELECT account_id, subject, from_name, from_addr, to_addrs, cc_addrs, date
+    let row: Option<SourceRow> = conn
+        .query_row(
+            "SELECT account_id, subject, from_name, from_addr, to_addrs, cc_addrs, date
                      FROM messages WHERE id = ?1",
-                    rusqlite::params![message_id],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((account_id, subject, from_name, from_addr, to_json, cc_json, date)) = row
-            else {
-                return Ok(None);
-            };
-            let (account_email, signature): (String, Option<String>) = conn.query_row(
-                "SELECT email, signature FROM accounts WHERE id = ?1",
-                rusqlite::params![account_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            rusqlite::params![message_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((account_id, subject, from_name, from_addr, to_json, cc_json, date)) = row else {
+        return Ok(None);
+    };
+    let (account_email, signature): (String, Option<String>) = conn.query_row(
+        "SELECT email, signature FROM accounts WHERE id = ?1",
+        rusqlite::params![account_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
 
-            // Recipients.
-            let to_field = match mode_for_db.as_str() {
-                "reply" => from_addr.clone().unwrap_or_default(),
-                "reply_all" => {
-                    let mut all: Vec<String> = Vec::new();
-                    if let Some(f) = &from_addr {
-                        all.push(f.clone());
-                    }
-                    for a in crate::db::queries::addresses_from_json(to_json.as_deref())
-                        .iter()
-                        .chain(crate::db::queries::addresses_from_json(cc_json.as_deref()).iter())
-                    {
-                        all.push(a.addr.clone());
-                    }
-                    let own = account_email.to_lowercase();
-                    let mut seen = std::collections::HashSet::new();
-                    all.retain(|a| {
-                        let l = a.to_lowercase();
-                        l != own && seen.insert(l)
-                    });
-                    all.join(", ")
-                }
-                _ => String::new(),
-            };
+    // Recipients.
+    let to_field = match mode_for_db {
+        "reply" => from_addr.clone().unwrap_or_default(),
+        "reply_all" => {
+            let mut all: Vec<String> = Vec::new();
+            if let Some(f) = &from_addr {
+                all.push(f.clone());
+            }
+            for a in crate::db::queries::addresses_from_json(to_json.as_deref())
+                .iter()
+                .chain(crate::db::queries::addresses_from_json(cc_json.as_deref()).iter())
+            {
+                all.push(a.addr.clone());
+            }
+            let own = account_email.to_lowercase();
+            let mut seen = std::collections::HashSet::new();
+            all.retain(|a| {
+                let l = a.to_lowercase();
+                l != own && seen.insert(l)
+            });
+            all.join(", ")
+        }
+        _ => String::new(),
+    };
 
-            // Subject.
-            let base = subject.unwrap_or_default();
-            let norm = threading::normalize_subject(&base).unwrap_or_default();
-            let subject_field = if mode_for_db == "forward" {
-                if base.to_lowercase().starts_with("fwd:") {
-                    base
-                } else {
-                    format!("Fwd: {base}")
-                }
-            } else if !norm.is_empty() && base.to_lowercase().starts_with("re:") {
-                base
-            } else {
-                format!("Re: {base}")
-            };
+    // Subject.
+    let base = subject.unwrap_or_default();
+    let norm = threading::normalize_subject(&base).unwrap_or_default();
+    let subject_field = if mode_for_db == "forward" {
+        if base.to_lowercase().starts_with("fwd:") {
+            base
+        } else {
+            format!("Fwd: {base}")
+        }
+    } else if !norm.is_empty() && base.to_lowercase().starts_with("re:") {
+        base
+    } else {
+        format!("Re: {base}")
+    };
 
-            // Quoted body.
-            let quoted = {
-                let body: Option<(Option<String>, Option<String>)> =
-                    bodies::get_body(conn, message_id)?;
-                let text = body.and_then(|(_, t)| t).unwrap_or_default();
-                let when = format_date(date);
-                let who = match (&from_name, &from_addr) {
-                    (Some(n), Some(a)) => format!("{n} <{a}>"),
-                    (_, Some(a)) => a.clone(),
-                    _ => "unknown sender".into(),
-                };
-                let mut q = format!("\n\nOn {when}, {who} wrote:\n");
-                for line in text.lines() {
-                    q.push_str("> ");
-                    q.push_str(line);
-                    q.push('\n');
-                }
-                q
-            };
+    // Quoted body.
+    let quoted = {
+        let body: Option<(Option<String>, Option<String>)> = bodies::get_body(conn, message_id)?;
+        let text = body.and_then(|(_, t)| t).unwrap_or_default();
+        let when = format_date(date);
+        let who = match (&from_name, &from_addr) {
+            (Some(n), Some(a)) => format!("{n} <{a}>"),
+            (_, Some(a)) => a.clone(),
+            _ => "unknown sender".into(),
+        };
+        let mut q = format!("\n\nOn {when}, {who} wrote:\n");
+        for line in text.lines() {
+            q.push_str("> ");
+            q.push_str(line);
+            q.push('\n');
+        }
+        q
+    };
 
-            let body = reply_body(signature.as_deref(), &quoted);
-            let draft = drafts::create(
-                conn,
-                &account_id,
-                &mode_for_db,
-                Some(message_id),
-                &to_field,
-                &subject_field,
-                &body,
-            )?;
-            Ok(Some(draft))
-        })
-        .await?
-        .ok_or_else(|| SkimError::other("mail", "message not found"))
+    let body = reply_body(signature.as_deref(), &quoted);
+    let draft = drafts::create(
+        conn,
+        &account_id,
+        mode_for_db,
+        Some(message_id),
+        &to_field,
+        &subject_field,
+        &body,
+    )?;
+    // Fork: a forward takes the original's files along — the order,
+    // the drawing, the quote are usually the point of forwarding.
+    if mode_for_db == "forward" {
+        let (copied, left_out) =
+            draft_attachments::copy_from_message(conn, message_id, draft.id, MAX_ATTACHMENT_BYTES)?;
+        if left_out > 0 {
+            tracing::warn!(copied, left_out, "forward left attachments behind");
+        }
+    }
+    Ok(Some(draft))
 }
 
 /// Render a stored `to`/`cc` address JSON array as the raw `Name <addr>`
@@ -805,6 +820,98 @@ pub async fn open_compose_window(app: AppHandle, draft_id: i64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::reword_signature;
+
+    /// One message with a PDF on it, in a fresh database; the file lives in
+    /// `dir`. Returns the message's id.
+    fn message_with_a_file(conn: &mut rusqlite::Connection, dir: &std::path::Path) -> i64 {
+        use crate::db::bodies::{set_body, StoredAttachment};
+        use crate::db::models::NewMessage;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("po.pdf");
+        std::fs::write(&path, b"%PDF-1").unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+             VALUES ('a1', 'me@example.com', 'custom', 'imap.example.com', 'smtp.example.com', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders (account_id, imap_name, role, display_name, unread_count, sort_order)
+             VALUES ('a1', 'INBOX', 'inbox', 'Inbox', 0, 0)",
+            [],
+        )
+        .unwrap();
+        let folder_id = conn.last_insert_rowid();
+        let message = crate::db::queries::insert_message(
+            conn,
+            &NewMessage {
+                account_id: "a1".into(),
+                folder_id,
+                uid: 1,
+                message_id: Some("<po@example.com>".into()),
+                subject: Some("PO 4411".into()),
+                from_name: Some("Buyer".into()),
+                from_addr: Some("buyer@example.com".into()),
+                date: 100,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("stored")
+        .0;
+        set_body(
+            conn,
+            message,
+            None,
+            Some("see attached"),
+            "see attached",
+            &[StoredAttachment {
+                filename: Some("PO 4411.pdf".into()),
+                mime_type: Some("application/pdf".into()),
+                size: 6,
+                content_id: None,
+                is_inline: false,
+                cache_path: path.to_string_lossy().into_owned(),
+            }],
+        )
+        .unwrap();
+        message
+    }
+
+    #[test]
+    fn a_forward_starts_with_the_originals_files_and_a_reply_with_none() {
+        use crate::db::draft_attachments;
+        let dir = std::env::temp_dir().join(format!("skim-fwd-cmd-{}", std::process::id()));
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = message_with_a_file(conn, &dir);
+
+            let forward = super::build_reply_draft(conn, message, "forward")?.expect("draft");
+            assert_eq!(forward.subject, "Fwd: PO 4411");
+            assert_eq!(forward.to, "");
+            assert!(forward.body.contains("> see attached"));
+            // What the send path will read off the draft.
+            assert_eq!(
+                draft_attachments::load_for_send(conn, forward.id)?,
+                vec![(
+                    "PO 4411.pdf".to_string(),
+                    "application/pdf".to_string(),
+                    b"%PDF-1".to_vec()
+                )]
+            );
+
+            for mode in ["reply", "reply_all"] {
+                let reply = super::build_reply_draft(conn, message, mode)?.expect("draft");
+                assert_eq!(reply.to, "buyer@example.com");
+                assert!(draft_attachments::list(conn, reply.id)?.is_empty());
+            }
+
+            assert!(super::build_reply_draft(conn, message + 1, "forward")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_reply_is_signed_above_the_quote() {

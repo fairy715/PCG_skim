@@ -438,6 +438,19 @@ pub async fn get_reply_template(
                 &subject_field,
                 &body,
             )?;
+            // Fork: a forward takes the original's files along — the order,
+            // the drawing, the quote are usually the point of forwarding.
+            if mode_for_db == "forward" {
+                let (copied, left_out) = draft_attachments::copy_from_message(
+                    conn,
+                    message_id,
+                    draft.id,
+                    MAX_ATTACHMENT_BYTES,
+                )?;
+                if left_out > 0 {
+                    tracing::warn!(copied, left_out, "forward left attachments behind");
+                }
+            }
             Ok(Some(draft))
         })
         .await?

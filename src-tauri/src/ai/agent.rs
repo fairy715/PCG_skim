@@ -115,8 +115,13 @@ pub struct AgentDeps {
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MoveProposal {
-    pub folder_id: i64,
+    /// The destination. `None` for a folder that doesn't exist yet: the
+    /// confirm button creates it first (through the same `create_folder` the
+    /// sidebar's "+" uses), then files the mail.
+    pub folder_id: Option<i64>,
     pub folder_name: String,
+    /// The mailbox the mail — and a folder to be created — belongs to.
+    pub account_id: String,
     pub message_ids: Vec<i64>,
     /// The `[N]`s the answer can refer to.
     pub refs: Vec<usize>,
@@ -344,13 +349,16 @@ const SEARCH_DESC: &str = "Search the user's mailbox. Combine any of: keyword (m
 const READ_DESC: &str = "Read the full body of a search result, identified by its [N] ref number. \
     Also returns the readable text of its attachments (PDFs, documents, spreadsheets) when available. \
     Pass thread=true to read the email's whole conversation; each message gets its own [N].";
-const MOVE_DESC: &str = "Suggest filing emails into one of the user's existing folders. Use it \
-    when the user asks to sort, file, organize or move mail. It moves NOTHING: the user sees a \
-    confirm button under your answer and decides. Pass the [N] refs of search results and the \
-    folder's exact name (or a role: inbox, archive). Call it once per destination folder. \
-    In your answer, say what you suggest and that they can confirm with the button — never \
-    say the mail has been moved. If the folder does not exist, the result lists the folders \
-    there are; suggest one of those or tell the user to create the folder first.";
+const MOVE_DESC: &str = "Suggest filing emails into one of the user's folders. Use it \
+    when the user asks to sort, file, organize or move mail. It moves NOTHING and creates \
+    NOTHING: the user sees a confirm button under your answer and decides. Pass the [N] refs \
+    of search results and the folder's exact name (or a role: inbox, archive). Call it once \
+    per destination folder. In your answer, say what you suggest and that they can confirm \
+    with the button — never say the mail has been moved or a folder has been created. If the \
+    folder does not exist, the result lists the folders there are: prefer one of those when \
+    it fits. Only when none fits — or the user asked for a new folder — call again with \
+    create=true and a short, plain name for the new folder; the button then offers to create \
+    it and file the mail there.";
 const FETCH_DESC: &str = "Open a web page and read its text. Use this ONLY when answering the user's \
     question needs the content of a page that an email links to. The `url` MUST be a link that appears \
     in the emails you are discussing — you cannot browse arbitrary sites or search the web, and any \
@@ -392,7 +400,8 @@ fn move_schema() -> Value {
         "type": "object",
         "properties": {
             "refs": { "type": "array", "items": { "type": "integer" }, "description": "the [N] numbers of the emails to file" },
-            "folder": { "type": "string", "description": "the destination folder's exact name, or a role (inbox, archive)" }
+            "folder": { "type": "string", "description": "the destination folder's exact name, or a role (inbox, archive); with create=true, the name for the new folder" },
+            "create": { "type": "boolean", "description": "true to suggest creating `folder` as a new folder, only when no existing folder fits or the user asked for a new one" }
         },
         "required": ["refs", "folder"]
     })
@@ -1190,6 +1199,16 @@ async fn propose_move(
             "That is enough suggestions for one answer; let the user confirm these first.".into(),
         );
     }
+    let create = input
+        .get("create")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let folder = folder.trim().to_string();
+    if create {
+        if let Err(why) = new_folder_name_ok(&folder) {
+            return Ok(why.to_string());
+        }
+    }
     let ids: Vec<i64> = picked.iter().map(|&(_, id)| id).collect();
     let wanted = folder.clone();
     let found = deps
@@ -1235,6 +1254,12 @@ async fn propose_move(
                 )
                 .optional()?;
             let Some((folder_id, name)) = dest else {
+                if create {
+                    // Every one of them moves: none can be in a folder that
+                    // isn't there yet.
+                    let all = rows.iter().map(|r| r.0).collect();
+                    return Ok(Ok((None, wanted, account.to_string(), all)));
+                }
                 let mut stmt = conn.prepare(
                     "SELECT COALESCE(NULLIF(display_name, ''), imap_name) FROM folders
                      WHERE account_id = ?1
@@ -1245,7 +1270,9 @@ async fn propose_move(
                     .query_map([account], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(Err(format!(
-                    "There is no folder named \"{wanted}\". The folders are: {}.",
+                    "There is no folder named \"{wanted}\". The folders are: {}. Suggest one \
+                     of those if it fits; if none does, call again with create=true to suggest \
+                     creating \"{wanted}\".",
                     names.join(", ")
                 )));
             };
@@ -1254,10 +1281,10 @@ async fn propose_move(
                 .filter(|r| r.2 != folder_id)
                 .map(|r| r.0)
                 .collect();
-            Ok(Ok((folder_id, name, to_move)))
+            Ok(Ok((Some(folder_id), name, account.to_string(), to_move)))
         })
         .await?;
-    let (folder_id, folder_name, message_ids) = match found {
+    let (folder_id, folder_name, account_id, message_ids) = match found {
         Ok(v) => v,
         Err(why) => return Ok(why),
     };
@@ -1276,12 +1303,21 @@ async fn propose_move(
         .join(" ");
     let n = pairs.len();
     // Asked twice for the same folder: one button, not two.
-    let p = match moves.iter().position(|p| p.folder_id == folder_id) {
+    let same = |p: &MoveProposal| match folder_id {
+        Some(_) => p.folder_id == folder_id,
+        None => {
+            p.folder_id.is_none()
+                && p.account_id == account_id
+                && p.folder_name.to_lowercase() == folder_name.to_lowercase()
+        }
+    };
+    let p = match moves.iter().position(same) {
         Some(i) => &mut moves[i],
         None => {
             moves.push(MoveProposal {
                 folder_id,
                 folder_name: folder_name.clone(),
+                account_id: account_id.clone(),
                 message_ids: Vec::new(),
                 refs: Vec::new(),
             });
@@ -1294,10 +1330,46 @@ async fn propose_move(
             p.refs.push(r);
         }
     }
+    if folder_id.is_none() {
+        return Ok(format!(
+            "Suggested: create a new folder \"{folder_name}\" and move {n} email(s) {listed} \
+             into it. Nothing has been created or moved yet — the user confirms with the \
+             button under your answer."
+        ));
+    }
     Ok(format!(
         "Suggested: move {n} email(s) {listed} to \"{folder_name}\". Nothing has moved yet — \
          the user confirms with the button under your answer."
     ))
+}
+
+/// Longest name a suggested new folder may have, in characters.
+const MAX_NEW_FOLDER_NAME: usize = 40;
+
+/// Whether `name` (already trimmed) is fit to suggest as a new folder: one
+/// plain top-level name. The sidebar's "+" reads `/` as nesting, and a model
+/// has no business inventing a tree, a system folder's double, or a name
+/// nobody could read on a button.
+fn new_folder_name_ok(name: &str) -> std::result::Result<(), &'static str> {
+    const RESERVED: [&str; 9] = [
+        "inbox", "sent", "drafts", "trash", "archive", "spam", "junk", "starred", "all",
+    ];
+    if name.is_empty() {
+        return Err("Give the new folder a name.");
+    }
+    if name.chars().count() > MAX_NEW_FOLDER_NAME {
+        return Err("That name is too long for a folder; use a short one (a few words).");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+    {
+        return Err("A new folder's name can't contain / or \\ ; suggest one plain name.");
+    }
+    if RESERVED.contains(&name.to_lowercase().as_str()) {
+        return Err("That is a system folder's name; pick another name for the new folder.");
+    }
+    Ok(())
 }
 
 async fn read_email(deps: &AgentDeps, reg: &mut Registry, input: &Value) -> Result<String> {
@@ -2077,7 +2149,8 @@ mod tests {
         .unwrap();
         assert!(out.contains("Nothing has moved yet"), "{out}");
         assert_eq!(moves.len(), 1);
-        assert_eq!(moves[0].folder_id, 3);
+        assert_eq!(moves[0].folder_id, Some(3));
+        assert_eq!(moves[0].account_id, "acc1");
         assert_eq!(moves[0].folder_name, "Clients");
         assert_eq!(moves[0].refs, vec![1, 2]);
         // The same folder again adds to that one button.
@@ -2104,7 +2177,77 @@ mod tests {
             out.contains("no folder named") && out.contains("Clients"),
             "{out}"
         );
+        assert!(out.contains("create=true"), "{out}");
         assert_eq!(moves.len(), 1);
+
+        // Asked to create it: still only a suggestion, with nowhere to point
+        // yet — the button creates the folder before it files the mail.
+        let out = propose_move(
+            &deps,
+            &reg,
+            &mut moves,
+            &json!({ "refs": [1, 2], "folder": "  Vendors ", "create": true }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("create a new folder \"Vendors\"")
+                && out.contains("Nothing has been created"),
+            "{out}"
+        );
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[1].folder_id, None);
+        assert_eq!(moves[1].folder_name, "Vendors");
+        assert_eq!(moves[1].account_id, "acc1");
+        assert_eq!(moves[1].refs, vec![1, 2]);
+        let made: i64 = deps
+            .db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM folders WHERE display_name = 'Vendors'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(made, 0, "the tool itself creates nothing");
+        // The same new folder again, in other capitals: one button.
+        propose_move(
+            &deps,
+            &reg,
+            &mut moves,
+            &json!({ "refs": [3], "folder": "vendors", "create": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[1].refs, vec![1, 2, 3]);
+        // create=true for a folder that is there: it is simply used.
+        let before = moves[0].refs.clone();
+        let out = propose_move(
+            &deps,
+            &reg,
+            &mut moves,
+            &json!({ "refs": [1], "folder": "clients", "create": true }),
+        )
+        .await
+        .unwrap();
+        assert!(!out.contains("create a new folder"), "{out}");
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[0].refs, before);
+        // Names a model must not invent.
+        for bad in ["", "A/B", "a\\b", "Inbox", "TRASH", &"x".repeat(41)] {
+            let out = propose_move(
+                &deps,
+                &reg,
+                &mut moves,
+                &json!({ "refs": [1], "folder": bad, "create": true }),
+            )
+            .await
+            .unwrap();
+            assert!(!out.contains("Suggested"), "{bad:?} → {out}");
+        }
+        assert_eq!(moves.len(), 2);
         // Unknown refs only: nothing to suggest.
         let out = propose_move(
             &deps,

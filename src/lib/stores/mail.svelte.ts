@@ -1,7 +1,7 @@
 // Mail data store: the frontend's mirror of the Rust cache. Refreshed on
 // backend events, mutated optimistically by UI actions later.
 import { listen } from "@tauri-apps/api/event";
-import { api, errorCode, reportError, type ListSort } from "../api";
+import { api, errorCode, reportError, type ListFilter, type ListSort } from "../api";
 import { t } from "../i18n/index.svelte";
 import type { Account, Folder, SyncState, ThreadRow } from "../types";
 
@@ -22,6 +22,9 @@ const state = $state({
   selectedMessageId: null as number | null,
   groupThreads: true,
   listSort: "newest" as ListSort,
+  // What the list is narrowed to (fork addition). Never remembered: a filter
+  // left on is mail that looks missing, so every folder opens showing all.
+  listFilter: "all" as ListFilter,
   syncState: "idle" as SyncState,
   syncMessage: null as string | null,
   syncProgress: null as { done: number; total: number } | null,
@@ -368,12 +371,12 @@ function fetchPage(folderId: number, offset: number, limit = PAGE): Promise<Thre
     if (!virtual) return Promise.resolve([]);
     const label = virtual.role === null ? virtual.displayName : null;
     return state.groupThreads
-      ? api.listUnifiedThreads(virtual.role, label, offset, limit, state.listSort)
-      : api.listUnifiedMessages(virtual.role, label, offset, limit, state.listSort);
+      ? api.listUnifiedThreads(virtual.role, label, offset, limit, state.listSort, state.listFilter)
+      : api.listUnifiedMessages(virtual.role, label, offset, limit, state.listSort, state.listFilter);
   }
   return state.groupThreads
-    ? api.listThreads(folderId, offset, limit, state.listSort)
-    : api.listMessages(folderId, offset, limit, state.listSort);
+    ? api.listThreads(folderId, offset, limit, state.listSort, state.listFilter)
+    : api.listMessages(folderId, offset, limit, state.listSort, state.listFilter);
 }
 
 /** Deepest a refresh will re-read. A list scrolled thousands of rows down does
@@ -393,14 +396,37 @@ async function refreshThreads() {
     Math.max(PAGE, Math.ceil(state.threads.length / PAGE) * PAGE),
     MAX_REFRESH,
   );
+  const filter = state.listFilter;
+  // Reading an unread message makes it read, and under "unread only" this
+  // refresh would then pull its row out from under the reader. The row that
+  // is open stays where it was until they move on to another.
+  const openAt = filter === "unread" ? state.threads.findIndex(isOpenRow) : -1;
+  const open = openAt >= 0 ? state.threads[openAt] : null;
+  const below = new Set(state.threads.slice(openAt + 1).map(rowKey));
   const rows = await guard(() => fetchPage(folderId, 0, depth));
   if (rows === null) return;
+  // Switched folder or filter meanwhile: these rows are for the old view.
+  if (state.selectedFolderId !== folderId || state.listFilter !== filter) return;
   shown(rows);
+  if (open && isOpenRow(open) && !rows.some((r) => rowKey(r) === rowKey(open))) {
+    // Above whatever was below it before, wherever that has moved to.
+    const next = rows.findIndex((r) => below.has(rowKey(r)));
+    const at = next < 0 ? rows.length : next;
+    state.threads = [...rows.slice(0, at), open, ...rows.slice(at)];
+  }
   pruneSelection();
+}
+
+/** The row whose mail is in the reading pane. */
+function isOpenRow(row: ThreadRow): boolean {
+  return row.messageId == null
+    ? state.selectedMessageId === null && row.id === state.selectedThreadId
+    : row.messageId === state.selectedMessageId;
 }
 
 async function selectFolder(id: number) {
   state.selectedFolderId = id;
+  state.listFilter = "all";
   state.selectedThreadId = null;
   state.selectedMessageId = null;
   clearSelection();
@@ -429,6 +455,7 @@ async function loadMoreThreads() {
   const folderId = state.selectedFolderId;
   const grouped = state.groupThreads;
   const sort = state.listSort;
+  const filter = state.listFilter;
   loadingMore = true;
   try {
     const more = await fetchPage(folderId, state.fetched);
@@ -437,7 +464,8 @@ async function loadMoreThreads() {
     if (
       state.selectedFolderId !== folderId ||
       state.groupThreads !== grouped ||
-      state.listSort !== sort
+      state.listSort !== sort ||
+      state.listFilter !== filter
     )
       return;
     state.fetched += more.length;
@@ -533,6 +561,24 @@ async function setListSort(sort: ListSort) {
   }
 }
 
+/** Narrow the list to unread, with files, or starred — or back to all (fork
+ *  addition). Holds until the folder changes. */
+async function setListFilter(filter: ListFilter) {
+  if (state.listFilter === filter) return;
+  state.listFilter = filter;
+  const folderId = state.selectedFolderId;
+  if (folderId === null) return;
+  state.threadsLoading = true;
+  try {
+    const rows = await guard(() => fetchPage(folderId, 0));
+    if (rows === null || state.listFilter !== filter || state.selectedFolderId !== folderId) return;
+    shown(rows);
+    pruneSelection();
+  } finally {
+    state.threadsLoading = false;
+  }
+}
+
 function asListSort(value: string | undefined): ListSort {
   return value === "oldest" || value === "sender" ? value : "newest";
 }
@@ -585,6 +631,9 @@ export const mail = {
   },
   get listSort() {
     return state.listSort;
+  },
+  get listFilter() {
+    return state.listFilter;
   },
   get selectedFolder() {
     return state.folders.find((f) => f.id === state.selectedFolderId) ?? null;
@@ -804,6 +853,7 @@ export const mail = {
   refreshThreads,
   setGroupThreads,
   setListSort,
+  setListFilter,
   switchAccount,
   openLocation,
   // In the unified view the active account is null, so this syncs every engine.

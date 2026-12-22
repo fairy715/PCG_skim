@@ -135,10 +135,20 @@ export const api = {
   // mail
   listFolders: (accountId: string) => invoke<Folder[]>("list_folders", { accountId }),
   folderAccountId: (folderId: number) => invoke<string>("folder_account_id", { folderId }),
-  listThreads: (folderId: number, offset = 0, limit = 100, sort: ListSort = "newest") =>
-    invoke<ThreadRow[]>("list_threads", { folderId, offset, limit, sort }),
-  listMessages: (folderId: number, offset = 0, limit = 100, sort: ListSort = "newest") =>
-    invoke<ThreadRow[]>("list_messages", { folderId, offset, limit, sort }),
+  listThreads: (
+    folderId: number,
+    offset = 0,
+    limit = 100,
+    sort: ListSort = "newest",
+    filter: ListFilter = "all",
+  ) => invoke<ThreadRow[]>("list_threads", { folderId, offset, limit, sort, filter }),
+  listMessages: (
+    folderId: number,
+    offset = 0,
+    limit = 100,
+    sort: ListSort = "newest",
+    filter: ListFilter = "all",
+  ) => invoke<ThreadRow[]>("list_messages", { folderId, offset, limit, sort, filter }),
   listUnifiedFolders: () => invoke<Folder[]>("list_unified_folders"),
   listUnifiedThreads: (
     role: string | null,
@@ -146,14 +156,16 @@ export const api = {
     offset = 0,
     limit = 100,
     sort: ListSort = "newest",
-  ) => invoke<ThreadRow[]>("list_unified_threads", { role, label, offset, limit, sort }),
+    filter: ListFilter = "all",
+  ) => invoke<ThreadRow[]>("list_unified_threads", { role, label, offset, limit, sort, filter }),
   listUnifiedMessages: (
     role: string | null,
     label: string | null,
     offset = 0,
     limit = 100,
     sort: ListSort = "newest",
-  ) => invoke<ThreadRow[]>("list_unified_messages", { role, label, offset, limit, sort }),
+    filter: ListFilter = "all",
+  ) => invoke<ThreadRow[]>("list_unified_messages", { role, label, offset, limit, sort, filter }),
   folderRef: (folderId: number) =>
     invoke<{ role: string | null; displayName: string }>("folder_ref", { folderId }),
   getThread: (threadId: number) => invoke<ThreadDetail>("get_thread", { threadId }),
@@ -309,6 +321,8 @@ export function reportError(where: string, e: unknown): void {
 
 /** How a folder's list is ordered (fork addition). */
 export type ListSort = "newest" | "oldest" | "sender";
+/** What the list is narrowed to (fork addition). */
+export type ListFilter = "all" | "unread" | "attachments" | "starred";
 
 export interface AddressSuggestion {
   name: string | null;

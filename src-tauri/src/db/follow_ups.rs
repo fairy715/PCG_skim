@@ -147,6 +147,29 @@ pub fn due(conn: &Connection) -> rusqlite::Result<Vec<FollowUp>> {
     rows.collect()
 }
 
+/// The reminders that came due since the last look, each handed out once: the
+/// ones to announce with a notification. Costs one indexed probe when nothing
+/// has come due, which is nearly every time.
+pub fn take_newly_due(conn: &Connection) -> rusqlite::Result<Vec<FollowUp>> {
+    const FRESH: &str = "due_at <= unixepoch() AND notified = 0";
+    let mut stmt = conn.prepare_cached(&format!("SELECT id FROM follow_ups WHERE {FRESH}"))?;
+    let fresh: Vec<i64> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    if fresh.is_empty() {
+        return Ok(Vec::new());
+    }
+    conn.execute(
+        &format!("UPDATE follow_ups SET notified = 1 WHERE {FRESH}"),
+        [],
+    )?;
+    // `due` drops the ones an answer has already arrived for.
+    Ok(due(conn)?
+        .into_iter()
+        .filter(|f| fresh.contains(&f.id))
+        .collect())
+}
+
 /// "Don't wait any more."
 pub fn dismiss(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM follow_ups WHERE id = ?1", params![id])?;
@@ -203,6 +226,62 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_reminder_is_announced_once_when_it_comes_due() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let draft = seed(conn);
+            set_draft_reminder(conn, draft, Some(3))?;
+            record_sent(conn, "a1", draft, RAW, "Jadwal", "sup@x.com")?;
+            assert!(take_newly_due(conn)?.is_empty(), "not yet");
+            make_due(conn);
+            let fresh = take_newly_due(conn)?;
+            assert_eq!(fresh.len(), 1);
+            assert_eq!(fresh[0].subject, "Jadwal");
+            assert!(take_newly_due(conn)?.is_empty(), "only once");
+            assert_eq!(due(conn)?.len(), 1, "still listed in the app");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_answered_reminder_is_never_announced() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let draft = seed(conn);
+            set_draft_reminder(conn, draft, Some(1))?;
+            record_sent(conn, "a1", draft, RAW, "Jadwal", "sup@x.com")?;
+            make_due(conn);
+            answer(conn)?;
+            assert!(take_newly_due(conn)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// A message arrives that answers the one sent in `RAW`.
+    fn answer(conn: &Connection) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO folders (account_id, imap_name, role, display_name, unread_count, sort_order)
+             VALUES ('a1', 'INBOX', 'inbox', 'Inbox', 0, 0)",
+            [],
+        )?;
+        let folder = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO messages (account_id, folder_id, uid, date, is_read, is_starred,
+                                   has_attachments, body_state)
+             VALUES ('a1', ?1, 9, 0, 0, 0, 0, 1)",
+            params![folder],
+        )?;
+        let reply = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO message_refs (message_id, ref) VALUES (?1, 'abc.123@pci.co.id')",
+            params![reply],
+        )?;
+        Ok(())
     }
 
     #[test]

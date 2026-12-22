@@ -885,6 +885,9 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
                     // is handled between two batches.
                     let _ = tx.send(SyncCommand::SyncAll);
                 }
+                // Fork: a reply may just have come in — only then say that a
+                // reminder is still unanswered.
+                crate::notify::notify_due_follow_ups(&engine.app, &engine.db).await;
             }
         }
     });

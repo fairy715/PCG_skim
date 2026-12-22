@@ -286,7 +286,7 @@ async function tour(d) {
   await d.type(".ai-input .instruction", "Confirm Thursday works, promise the landing copy by Wednesday, keep it warm");
   await sleep(500);
   await d.click('.ai-input button:has-text("Draft")');
-  await d.waitValue(".compose-window > textarea", "Best,");
+  await d.waitText(".compose-form .body", "Best,");
   await sleep(READ + 1600);
   mark("scene4-reply-done");
 }

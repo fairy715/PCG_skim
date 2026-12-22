@@ -465,6 +465,7 @@ export function createDraft() {
     subject: "",
     body: sigBlock(),
     originMessageId: null,
+    bodyHtml: null,
   };
   DRAFTS[id] = d;
   return d;
@@ -486,6 +487,7 @@ export function replyTemplate(messageId: number, mode: string) {
     subject: (t?.subject ?? "").startsWith("Re:") ? t!.subject : `Re: ${t?.subject ?? "Q3 launch"}`,
     body: sigBlock() + quoted,
     originMessageId: null,
+    bodyHtml: null,
   };
   DRAFTS[id] = d;
   return d;
@@ -522,7 +524,7 @@ export function getDraft(id: number) {
   return DRAFTS[id] ?? createDraftWithId(id);
 }
 function createDraftWithId(id: number) {
-  const d = { id, accountId: "acc-1", replyToMessageId: null, mode: "new", to: "", cc: "", bcc: "", subject: "", body: sigBlock(), originMessageId: null };
+  const d = { id, accountId: "acc-1", replyToMessageId: null, mode: "new", to: "", cc: "", bcc: "", subject: "", body: sigBlock(), originMessageId: null, bodyHtml: null };
   DRAFTS[id] = d;
   return d;
 }
@@ -546,6 +548,7 @@ DRAFTS[7001] = {
   body: "\n\nOn " + new Date((NOW - 2 * H) * 1000).toDateString() +
     ", Anna Weber <anna.weber@northwind.example> wrote:\n> Pulling the last threads together before Thursday…",
   originMessageId: null,
+  bodyHtml: null,
 };
 DRAFTS[7002] = {
   id: 7002,
@@ -558,6 +561,7 @@ DRAFTS[7002] = {
   subject: "",
   body: "",
   originMessageId: null,
+  bodyHtml: null,
 };
 
 // --- Scripted AI output ---------------------------------------------------

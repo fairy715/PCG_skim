@@ -364,8 +364,11 @@ export interface Citation {
 
 /** Fork: a folder move the AI suggested; the user confirms it. */
 export interface MoveProposal {
-  folderId: number;
+  /** `null` for a folder that doesn't exist yet: confirming creates it first. */
+  folderId: number | null;
   folderName: string;
+  /** The mailbox the mail — and a folder to be created — belongs to. */
+  accountId: string;
   messageIds: number[];
   /** The answer's [N] numbers for those emails. */
   refs: number[];

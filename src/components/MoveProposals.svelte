@@ -19,26 +19,39 @@
   }
   let { moves, key }: Props = $props();
 
-  let failed = $state<Record<number, boolean>>({});
+  let failed = $state<Record<string, boolean>>({});
+
+  /** One card per destination: a folder that is there by its id, one still to
+   *  be created by its name. */
+  function cardKey(m: MoveProposal): string {
+    return m.folderId === null ? `new:${m.accountId}:${m.folderName.toLowerCase()}` : `${m.folderId}`;
+  }
 
   function isDone(m: MoveProposal): boolean {
-    return doneKeys.has(`${key}:${m.folderId}`);
+    return doneKeys.has(`${key}:${cardKey(m)}`);
   }
 
   async function confirm(m: MoveProposal) {
-    doneKeys.add(`${key}:${m.folderId}`);
-    failed[m.folderId] = false;
+    const card = cardKey(m);
+    doneKeys.add(`${key}:${card}`);
+    failed[card] = false;
     try {
-      await api.moveMessages(m.messageIds, m.folderId);
+      // A folder the AI suggested creating is made here, on the user's click,
+      // by the same single step the "move to…" menu's create row takes: the
+      // folder and the move go together, and a folder of that name that is
+      // already there (a retry, or the user made it meanwhile) is just used.
+      if (m.folderId === null) await api.moveMessages(m.messageIds, null, m.folderName);
+      else await api.moveMessages(m.messageIds, m.folderId);
     } catch {
-      doneKeys.delete(`${key}:${m.folderId}`);
-        failed[m.folderId] = true;
+      doneKeys.delete(`${key}:${card}`);
+      failed[card] = true;
     }
   }
 </script>
 
 <div class="moves">
-  {#each moves as m (m.folderId)}
+  {#each moves as m (cardKey(m))}
+    {@const fresh = m.folderId === null}
     <div class="move" class:done={isDone(m)}>
       <span class="icon" aria-hidden="true">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4">
@@ -47,16 +60,18 @@
       </span>
       <span class="what">
         {#if isDone(m)}
-          {t("ai.move.done", { n: m.messageIds.length, folder: m.folderName })}
+          {t(fresh ? "ai.move.done_new" : "ai.move.done", { n: m.messageIds.length, folder: m.folderName })}
         {:else}
-          {t("ai.move.suggest", { n: m.messageIds.length, folder: m.folderName })}
+          {t(fresh ? "ai.move.suggest_new" : "ai.move.suggest", { n: m.messageIds.length, folder: m.folderName })}
           <span class="refs">{m.refs.map((r) => `[${r}]`).join(" ")}</span>
         {/if}
       </span>
       {#if !isDone(m)}
-        <button class="go" onclick={() => confirm(m)}>{t("ai.move.confirm")}</button>
+        <button class="go" onclick={() => confirm(m)}>
+          {t(fresh ? "ai.move.confirm_new" : "ai.move.confirm")}
+        </button>
       {/if}
-      {#if failed[m.folderId]}
+      {#if failed[cardKey(m)]}
         <span class="err">{t("ai.move.failed")}</span>
       {/if}
     </div>

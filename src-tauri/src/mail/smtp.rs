@@ -1639,6 +1639,11 @@ mod tests {
             unix(&parsed.body_text(0).unwrap()).trim_end(),
             rich_draft().body
         );
+        // Received by this app: the body and its picture, no quote block.
+        let (shown, files) = as_read(&raw);
+        assert_eq!(files, vec![(Some("shot@skim.local".to_string()), true)]);
+        assert!(!shown.contains("<blockquote"), "{shown}");
+        assert!(shown.contains("Line stopped here:<br>"), "{shown}");
     }
 
     #[test]

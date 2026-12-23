@@ -1,7 +1,8 @@
-use crate::db::draft_attachments::{self, DraftAttachment};
+use crate::db::draft_attachments::{self, DraftAttachment, InlineImage};
 use crate::db::drafts::{self, Draft};
 use crate::db::{accounts as db_accounts, bodies};
 use crate::error::{Result, SkimError};
+use crate::mail::sanitize;
 use crate::mail::smtp::signature_block;
 use crate::mail::threading;
 use crate::state::AppState;
@@ -362,9 +363,98 @@ pub async fn get_reply_template(
         .ok_or_else(|| SkimError::other("mail", "message not found"))
 }
 
+/// The largest original that is quoted with its formatting, in bytes of
+/// cleaned HTML. Past it the original is quoted as text, as it always was:
+/// the quote travels with every reply down the conversation.
+const MAX_QUOTE_HTML_BYTES: usize = 1024 * 1024;
+
+/// A received message as a reply or forward quotes it with its formatting.
+struct RichQuote {
+    /// The original's HTML, cleaned; its pictures are `cid:` + the content
+    /// id of one of `images`.
+    html: String,
+    /// The original's inline pictures that the HTML shows, under content
+    /// ids made here.
+    images: Vec<InlineImage>,
+}
+
+/// Make the formatted quote of a message from its stored HTML (fork
+/// addition — see pcg/寫信格式設計.md, stage 3).
+///
+/// The HTML is cleaned by the rules the reading pane shows it under. Of its
+/// pictures, those the message carried itself (`cid:`) come along — PNG,
+/// JPEG and GIF as told from the bytes, no larger than a hand-picked file
+/// may be — each under a new content id of our own making; one that is
+/// anything else, or is no longer in the cache, and every picture loaded
+/// from the web, is left out of the quote.
+///
+/// `None` when the original is better quoted as text: there is no HTML to
+/// speak of, nothing of it is left once cleaned, it is over
+/// [`MAX_QUOTE_HTML_BYTES`], or it has a shape the parser would choke on.
+fn rich_quote(
+    conn: &rusqlite::Connection,
+    message_id: i64,
+    html: &str,
+) -> rusqlite::Result<Option<RichQuote>> {
+    if html.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut images: Vec<InlineImage> = Vec::new();
+    // The content id the original names a picture by → the one it gets here.
+    let mut renamed: std::collections::HashMap<String, String> = Default::default();
+    for (named, path) in bodies::list_cid_files(conn, message_id)? {
+        let named = named.trim().to_lowercase();
+        let Some(path) = path else {
+            continue;
+        };
+        if renamed.contains_key(&named)
+            || !std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_ATTACHMENT_BYTES as u64)
+        {
+            continue;
+        }
+        let Ok(data) = std::fs::read(&path) else {
+            continue;
+        };
+        let Some(mime_type) = draft_attachments::image_type(&data) else {
+            continue;
+        };
+        // Its content id and its name are made here; neither is the
+        // sender's to choose in a message that goes out under the user's.
+        let content_id = format!("{}@skim.local", uuid::Uuid::new_v4().simple());
+        renamed.insert(named, content_id.clone());
+        let extension = match mime_type {
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            _ => "png",
+        };
+        images.push(InlineImage {
+            content_id,
+            filename: format!("image{}.{extension}", images.len() + 1),
+            mime_type: mime_type.to_string(),
+            data,
+        });
+    }
+    let Some(quote) = sanitize::quote_html(html, &renamed) else {
+        return Ok(None);
+    };
+    if quote.html.len() > MAX_QUOTE_HTML_BYTES {
+        return Ok(None);
+    }
+    images.retain(|image| quote.images.contains(&image.content_id));
+    Ok(Some(RichQuote {
+        html: quote.html,
+        images,
+    }))
+}
+
 /// The draft a reply or forward starts from: recipients, subject, the quoted
-/// body under the signature — and, for a forward, the original's attachments.
-/// `None` when the message is gone.
+/// original — and, for a forward, the original's attachments. `None` when
+/// the message is gone.
+///
+/// An original with an HTML body is quoted with its formatting, apart from
+/// the body the user types: the draft's body is then the signature alone
+/// (see [`rich_quote`], [`drafts::Quote`]). Any other is quoted as it always
+/// was, as `> ` lines in the body, under the signature.
 fn build_reply_draft(
     conn: &rusqlite::Connection,
     message_id: i64,
@@ -448,27 +538,40 @@ fn build_reply_draft(
     };
 
     // Quoted body.
-    let quoted = {
-        let body: Option<(Option<String>, Option<String>)> = bodies::get_body(conn, message_id)?;
-        let text = body.and_then(|(_, t)| t).unwrap_or_default();
+    let (html, text) = bodies::get_body(conn, message_id)?.unwrap_or((None, None));
+    let head = {
         let when = format_date(date);
         let who = match (&from_name, &from_addr) {
             (Some(n), Some(a)) => format!("{n} <{a}>"),
             (_, Some(a)) => a.clone(),
             _ => "unknown sender".into(),
         };
-        let mut q = format!("\n\nOn {when}, {who} wrote:\n");
-        for line in text.lines() {
+        format!("On {when}, {who} wrote:")
+    };
+    let quoted = {
+        let mut q = format!("\n\n{head}\n");
+        for line in text.unwrap_or_default().lines() {
             q.push_str("> ");
             q.push_str(line);
             q.push('\n');
         }
         q
     };
+    let rich = match html.as_deref() {
+        Some(html) => rich_quote(conn, message_id, html)?,
+        None => None,
+    };
 
-    let body = reply_body(signature.as_deref(), &quoted);
-    let draft = drafts::create(
-        conn,
+    // All of it or none: a reply must not come up without its original
+    // because something failed halfway.
+    let tx = conn.unchecked_transaction()?;
+    // With its formatting the original is not part of the body.
+    let body = reply_body(
+        signature.as_deref(),
+        if rich.is_some() { "" } else { &quoted },
+    );
+    let mut draft = drafts::create(
+        &tx,
         &account_id,
         mode_for_db,
         Some(message_id),
@@ -476,16 +579,88 @@ fn build_reply_draft(
         &subject_field,
         &body,
     )?;
+    if let Some(rich) = rich {
+        for image in &rich.images {
+            draft_attachments::add_inline(
+                &tx,
+                draft.id,
+                &image.filename,
+                &image.mime_type,
+                &image.content_id,
+                &image.data,
+            )?;
+        }
+        drafts::set_quote(&tx, draft.id, &rich.html, &quoted, &head)?;
+        draft = drafts::get(&tx, draft.id)?.expect("just inserted");
+    }
     // Fork: a forward takes the original's files along — the order,
     // the drawing, the quote are usually the point of forwarding.
     if mode_for_db == "forward" {
         let (copied, left_out) =
-            draft_attachments::copy_from_message(conn, message_id, draft.id, MAX_ATTACHMENT_BYTES)?;
+            draft_attachments::copy_from_message(&tx, message_id, draft.id, MAX_ATTACHMENT_BYTES)?;
         if left_out > 0 {
             tracing::warn!(copied, left_out, "forward left attachments behind");
         }
     }
+    tx.commit()?;
     Ok(Some(draft))
+}
+
+/// The original a draft quotes with its formatting, as the composer shows
+/// it under the body: cleaned once more, its pictures addressed through the
+/// `skim-cid` protocol. `None` for a draft that quotes nothing this way.
+///
+/// This is the only way the quote reaches the composer, and it comes back
+/// by none: no command takes quote HTML.
+#[tauri::command]
+pub async fn get_draft_quote(state: State<'_, AppState>, draft_id: i64) -> Result<Option<String>> {
+    state
+        .db
+        .call(move |conn| draft_quote_for_display(conn, draft_id))
+        .await
+}
+
+fn draft_quote_for_display(
+    conn: &rusqlite::Connection,
+    draft_id: i64,
+) -> rusqlite::Result<Option<String>> {
+    let Some(quote) = drafts::quote(conn, draft_id)? else {
+        return Ok(None);
+    };
+    let own = draft_attachments::inline_ids(conn, draft_id)?;
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    Ok(sanitize::quote_for_display(&quote.html, &own, draft_id))
+}
+
+/// Send this reply with the original it quotes, or without (the composer's
+/// "don't include original" and its way back). The original stays on the
+/// draft either way.
+#[tauri::command]
+pub async fn set_draft_quote_on(state: State<'_, AppState>, draft_id: i64, on: bool) -> Result<()> {
+    state
+        .db
+        .call(move |conn| drafts::set_quote_on(conn, draft_id, on))
+        .await
+}
+
+/// Turn the original a draft quotes into `> ` text at the end of its body,
+/// where it can be edited line by line — for good: the formatted original
+/// is dropped. Returns the text that was added (empty when the draft quoted
+/// nothing), for the composer to add to the body it holds.
+///
+/// The composer saves what it holds before it asks, so the stored body this
+/// adds to is the one on screen.
+#[tauri::command]
+pub async fn draft_quote_as_text(state: State<'_, AppState>, draft_id: i64) -> Result<String> {
+    state
+        .db
+        .call(move |conn| {
+            let tx = conn.transaction()?;
+            let added = drafts::quote_to_text(&tx, draft_id, sanitize::text_as_html)?;
+            tx.commit()?;
+            Ok(added.unwrap_or_default())
+        })
+        .await
 }
 
 /// Render a stored `to`/`cc` address JSON array as the raw `Name <addr>`
@@ -1021,5 +1196,590 @@ mod tests {
             reword_signature(body, Some("Jane"), Some("Jo")),
             "Look at this\n\n-- \nJane\n> some quote\n\n-- \nJo"
         );
+    }
+
+    // ---- Replies and forwards that keep the original's formatting ----
+
+    use crate::db::bodies::StoredAttachment;
+    use crate::db::{draft_attachments, drafts};
+
+    /// The smallest PNG there is: one transparent pixel.
+    const PIXEL: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    /// A message the way Outlook writes one (the shape of its markup, written
+    /// out by hand): Word's classes and `<o:p>` tags, a stylesheet in the
+    /// head, a bordered table, the sender's logo as an inline part with an
+    /// upper-case content id — and, added to it, everything a quote must not
+    /// carry on: a tracking pixel, a script, a handler, a `javascript:` link,
+    /// a picture that belongs to some other message.
+    const OUTLOOK: &str = "<html xmlns:o=\"urn:schemas-microsoft-com:office:office\"><head>\
+        <meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">\
+        <style><!-- p.MsoNormal{margin:0cm;font-size:11.0pt;font-family:\"Calibri\",sans-serif} --></style>\
+        </head><body lang=\"EN-US\" link=\"#0563C1\" vlink=\"#954F72\"><div class=\"WordSection1\">\
+        <p class=\"MsoNormal\"><span style='font-size:11.0pt;font-family:\"Calibri\",sans-serif'>Dear Alex,<o:p></o:p></span></p>\
+        <p class=\"MsoNormal\" onclick=\"steal()\">Schedule <b>confirmed</b>, \
+        <span style=\"color:#C00000\">ship by Friday</span>:<o:p></o:p></p>\
+        <table class=\"MsoTableGrid\" border=\"1\" cellspacing=\"0\" cellpadding=\"0\" style=\"border-collapse:collapse;border:none\">\
+        <tr><td width=\"120\" valign=\"top\" style=\"width:90.0pt;border:solid windowtext 1.0pt;background:#FFFF00;padding:0cm 5.4pt 0cm 5.4pt\">\
+        <p class=\"MsoNormal\"><b>Item</b></p></td>\
+        <td width=\"64\" valign=\"top\" style=\"width:48.0pt;border:solid windowtext 1.0pt;border-left:none;padding:0cm 5.4pt 0cm 5.4pt\">\
+        <p class=\"MsoNormal\" align=\"right\" style=\"text-align:right\">1,200</p></td></tr></table>\
+        <p class=\"MsoNormal\"><a href=\"https://example.com/po/4411\">PO 4411</a> \
+        <a href=\"javascript:alert(1)\">click</a><o:p></o:p></p>\
+        <p class=\"MsoNormal\"><img width=\"120\" height=\"40\" id=\"Picture_x0020_1\" \
+        src=\"cid:image001.png@01DC7421.5A3B2C10\" alt=\"ASICS\"></p>\
+        <img src=\"https://tracker.example/open.gif?m=42\" width=\"1\" height=\"1\">\
+        <img src=\"cid:someone-elses@other.example\"><img src=\"cid:drawing.svg@01DC7421\">\
+        <img src=\"cid:gone.png@01DC7421\"><img src=\"cid:huge.png@01DC7421\">\
+        <script>alert(1)</script></div></body></html>";
+
+    /// The plain-text part that came with it.
+    const OUTLOOK_TEXT: &str =
+        "Dear Alex,\r\nSchedule confirmed, ship by Friday:\r\nItem\t1,200\r\nPO 4411";
+
+    /// An inbox with one message in it, sent by Kiya; the account signs as
+    /// Alex. `files` are written to `dir`: `(name, content id, bytes)`.
+    fn original(
+        conn: &mut rusqlite::Connection,
+        dir: &std::path::Path,
+        html: Option<&str>,
+        text: Option<&str>,
+        files: &[(&str, Option<&str>, &[u8])],
+    ) -> i64 {
+        use crate::db::models::NewMessage;
+        std::fs::create_dir_all(dir).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, signature, created_at)
+             VALUES ('a1', 'me@example.com', 'custom', 'imap.example.com', 'smtp.example.com', 'Alex', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders (account_id, imap_name, role, display_name, unread_count, sort_order)
+             VALUES ('a1', 'INBOX', 'inbox', 'Inbox', 0, 0)",
+            [],
+        )
+        .unwrap();
+        let folder_id = conn.last_insert_rowid();
+        let message = crate::db::queries::insert_message(
+            conn,
+            &NewMessage {
+                account_id: "a1".into(),
+                folder_id,
+                uid: 1,
+                message_id: Some("<po@asics.com>".into()),
+                subject: Some("Schedule".into()),
+                from_name: Some("Kiya".into()),
+                from_addr: Some("kiya@asics.com".into()),
+                date: 1_797_930_840,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("stored")
+        .0;
+        if html.is_none() && text.is_none() && files.is_empty() {
+            return message; // never fetched
+        }
+        let attachments: Vec<StoredAttachment> = files
+            .iter()
+            .enumerate()
+            .map(|(i, (name, content_id, bytes))| {
+                let path = dir.join(format!("{i}-{name}"));
+                if !bytes.is_empty() {
+                    std::fs::write(&path, bytes).unwrap();
+                }
+                StoredAttachment {
+                    filename: Some((*name).into()),
+                    mime_type: Some(
+                        if name.ends_with(".pdf") {
+                            "application/pdf"
+                        } else {
+                            "image/png"
+                        }
+                        .into(),
+                    ),
+                    size: bytes.len() as i64,
+                    content_id: content_id.map(Into::into),
+                    is_inline: content_id.is_some(),
+                    cache_path: path.to_string_lossy().into_owned(),
+                }
+            })
+            .collect();
+        crate::db::bodies::set_body(conn, message, html, text, "snippet", &attachments).unwrap();
+        message
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("skim-quote-{name}-{}", std::process::id()))
+    }
+
+    /// What the files of the Outlook message are: the logo its HTML shows
+    /// (content id in upper case, as Outlook writes them), a PDF, an SVG
+    /// that calls itself a PNG, an image that is no longer in the cache.
+    fn outlook_files() -> Vec<(&'static str, Option<&'static str>, &'static [u8])> {
+        vec![
+            (
+                "image001.png",
+                Some("image001.png@01DC7421.5A3B2C10"),
+                PIXEL,
+            ),
+            ("PO 4411.pdf", None, b"%PDF-1"),
+            (
+                "drawing.png",
+                Some("drawing.svg@01DC7421"),
+                b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            ),
+            ("gone.png", Some("gone.png@01DC7421"), b""),
+        ]
+    }
+
+    const HEAD: &str = "On 2026-12-22 09:14, Kiya <kiya@asics.com> wrote:";
+    /// The original as a reply has always quoted it.
+    const CLASSIC: &str = "\n\nOn 2026-12-22 09:14, Kiya <kiya@asics.com> wrote:\n\
+        > Dear Alex,\n> Schedule confirmed, ship by Friday:\n> Item\t1,200\n> PO 4411\n";
+    const SIGNED: &str = "\n\n-- \nAlex";
+
+    fn is_our_content_id(id: &str) -> bool {
+        id.strip_suffix("@skim.local").is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+
+    #[test]
+    fn a_reply_to_an_html_message_quotes_it_with_its_formatting() {
+        let dir = scratch("reply");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let mut files = outlook_files();
+            // A picture over the limit a hand-picked file gets: a PNG header
+            // on a file one byte too long.
+            let huge = dir.join("huge.png");
+            std::fs::create_dir_all(&dir).unwrap();
+            let message = original(conn, &dir, Some(OUTLOOK), Some(OUTLOOK_TEXT), &files);
+            {
+                use std::io::Write;
+                let mut f = std::fs::File::create(&huge).unwrap();
+                f.write_all(PIXEL).unwrap();
+                f.set_len(super::MAX_ATTACHMENT_BYTES as u64 + 1).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO attachments (message_id, part_id, filename, mime_type, size, content_id, is_inline, cache_path)
+                 VALUES (?1, '', 'huge.png', 'image/png', 0, 'huge.png@01DC7421', 1, ?2)",
+                rusqlite::params![message, huge.to_string_lossy()],
+            )?;
+            files.clear();
+
+            for mode in ["reply", "reply_all"] {
+                let draft = super::build_reply_draft(conn, message, mode)?.expect("draft");
+                assert_eq!(draft.to, "kiya@asics.com");
+                assert_eq!(draft.subject, "Re: Schedule");
+                // The body is the signature alone: no quote in what is typed.
+                assert_eq!(draft.body, SIGNED);
+                assert!(!draft.body.contains('>') && !draft.body.contains("wrote:"));
+                assert_eq!(draft.body_html, None);
+                assert_eq!(
+                    draft.quote,
+                    Some(drafts::QuoteState { on: true, head: HEAD.into() })
+                );
+
+                let quote = drafts::quote(conn, draft.id)?.expect("a quote");
+                assert_eq!(quote.head, HEAD);
+                assert_eq!(quote.text, CLASSIC);
+                assert!(quote.on);
+
+                // Formatting and the table, as the reading pane shows them.
+                for kept in [
+                    "<span style=\"font-size:11.0pt;font-family:&quot;Calibri&quot;,sans-serif\">Dear Alex,</span>",
+                    "Schedule <b>confirmed</b>, <span style=\"color:#C00000\">ship by Friday</span>:",
+                    "<table border=\"1\" cellspacing=\"0\" cellpadding=\"0\" style=\"border-collapse:collapse;border:none\">",
+                    "<td width=\"120\" valign=\"top\" style=\"width:90.0pt;border:solid windowtext 1.0pt;background:#FFFF00;padding:0cm 5.4pt 0cm 5.4pt\">",
+                    "<a href=\"https://example.com/po/4411\" rel=\"noopener noreferrer\">PO 4411</a>",
+                ] {
+                    assert!(quote.html.contains(kept), "{kept} in {}", quote.html);
+                }
+                // The logo came along under an id made here, and the HTML
+                // points at that id — not at the sender's.
+                let images = draft_attachments::load_inline(conn, draft.id)?;
+                assert_eq!(images.len(), 1, "{:?}", images.iter().map(|i| &i.content_id).collect::<Vec<_>>());
+                let logo = &images[0];
+                assert!(is_our_content_id(&logo.content_id), "{}", logo.content_id);
+                assert_eq!(logo.mime_type, "image/png");
+                assert_eq!(logo.filename, "image1.png");
+                assert_eq!(logo.data, PIXEL);
+                assert!(
+                    quote.html.contains(&format!(
+                        "<img width=\"120\" height=\"40\" src=\"cid:{}\" alt=\"ASICS\">",
+                        logo.content_id
+                    )),
+                    "{}",
+                    quote.html
+                );
+                assert_eq!(quote.html.matches("<img").count(), 1, "{}", quote.html);
+                // Gone: where it phoned home, what could run, what was not
+                // this message's own, what was not a picture, what was lost
+                // or too large — and the sender's content ids themselves.
+                let lower = quote.html.to_lowercase();
+                for gone in [
+                    "tracker.example", "open.gif", "<script", "alert(", "onclick", "steal",
+                    "javascript:", "someone-elses", "drawing.svg", "gone.png", "huge.png",
+                    "image001", "01dc7421", "msonormal", "wordsection", "<style", "<o:p",
+                    "picture_x0020_1", "data:",
+                ] {
+                    assert!(!lower.contains(gone), "{gone} in {}", quote.html);
+                }
+                // A reply carries no files; the logo is not a chip.
+                assert!(draft_attachments::list(conn, draft.id)?.is_empty());
+                assert!(draft_attachments::load_for_send(conn, draft.id)?.is_empty());
+            }
+            // Two replies to one message: each has its own copy of the logo.
+            let ids: Vec<String> = conn
+                .prepare("SELECT content_id FROM draft_attachments ORDER BY id")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(ids.len(), 2);
+            assert_ne!(ids[0], ids[1]);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_forward_keeps_the_files_and_the_quotes_pictures_apart() {
+        let dir = scratch("forward");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(
+                conn,
+                &dir,
+                Some(OUTLOOK),
+                Some(OUTLOOK_TEXT),
+                &outlook_files(),
+            );
+            let draft = super::build_reply_draft(conn, message, "forward")?.expect("draft");
+            assert_eq!(draft.subject, "Fwd: Schedule");
+            assert_eq!(draft.to, "");
+            assert_eq!(draft.body, SIGNED);
+            assert!(draft.quote.is_some());
+
+            // The chips, and the attachment part of a send: the PDF alone.
+            let chips = draft_attachments::list(conn, draft.id)?;
+            assert_eq!(chips.len(), 1);
+            assert_eq!(chips[0].filename, "PO 4411.pdf");
+            assert_eq!(chips[0].content_id, None);
+            assert_eq!(
+                draft_attachments::load_for_send(conn, draft.id)?,
+                vec![(
+                    "PO 4411.pdf".to_string(),
+                    "application/pdf".to_string(),
+                    b"%PDF-1".to_vec()
+                )]
+            );
+            // The pictures that travel with the quote: the logo alone.
+            let images = draft_attachments::load_inline(conn, draft.id)?;
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].data, PIXEL);
+            assert!(is_our_content_id(&images[0].content_id));
+            assert!(drafts::quote(conn, draft.id)?
+                .unwrap()
+                .html
+                .contains(&format!("cid:{}", images[0].content_id)));
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_original_that_cannot_be_quoted_with_its_formatting_is_quoted_as_text() {
+        let over_a_megabyte = format!("<p>{}</p>", "word ".repeat(220_000));
+        let too_deep = "<div>".repeat(4000) + "deep";
+        let cases: [(&str, Option<&str>); 6] = [
+            ("no HTML part", None),
+            ("an empty HTML part", Some("  \r\n ")),
+            (
+                "nothing to see once cleaned",
+                Some("<script>alert(1)</script><img src=\"https://tracker.example/p.gif\">"),
+            ),
+            ("over a megabyte", Some(&over_a_megabyte)),
+            ("too costly to parse", Some(&too_deep)),
+            (
+                "a picture that is not the message's own",
+                Some("<img src=\"cid:someone-elses\">"),
+            ),
+        ];
+        for (why, html) in cases {
+            let dir = scratch("fallback");
+            let db = crate::db::Db::open_in_memory().unwrap();
+            db.with(|conn| {
+                let message = original(conn, &dir, html, Some(OUTLOOK_TEXT), &outlook_files());
+                for (mode, files) in [("reply", 0), ("reply_all", 0), ("forward", 1)] {
+                    let draft = super::build_reply_draft(conn, message, mode)?.expect("draft");
+                    // Exactly the reply of before: signature, then the quote,
+                    // in the body, as text.
+                    assert_eq!(draft.body, format!("{SIGNED}{CLASSIC}"), "{why}, {mode}");
+                    assert_eq!(draft.body_html, None, "{why}");
+                    assert_eq!(draft.quote, None, "{why}");
+                    assert_eq!(drafts::quote(conn, draft.id)?, None, "{why}");
+                    assert!(draft_attachments::inline_ids(conn, draft.id)?.is_empty(), "{why}");
+                    assert_eq!(draft_attachments::list(conn, draft.id)?.len(), files, "{why}, {mode}");
+                    let stored: (Option<String>, Option<String>, Option<String>, i64) = conn.query_row(
+                        "SELECT quote_html, quote_text, quote_head, quote_on FROM drafts WHERE id = ?1",
+                        [draft.id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )?;
+                    assert_eq!(stored, (None, None, None, 1), "{why}");
+                }
+                Ok(())
+            })
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // A body that could not be fetched (offline): the head line, nothing
+        // under it — what it always was.
+        let dir = scratch("unfetched");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(conn, &dir, None, None, &[]);
+            let draft = super::build_reply_draft(conn, message, "reply")?.expect("draft");
+            assert_eq!(
+                draft.body,
+                format!("{SIGNED}\n\nOn 2026-12-22 09:14, Kiya <kiya@asics.com> wrote:\n")
+            );
+            assert_eq!(draft.quote, None);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_composer_is_shown_the_quote_through_the_drafts_own_image_address() {
+        let dir = scratch("display");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(
+                conn,
+                &dir,
+                Some(OUTLOOK),
+                Some(OUTLOOK_TEXT),
+                &outlook_files(),
+            );
+            let draft = super::build_reply_draft(conn, message, "reply")?.expect("draft");
+            let logo = draft_attachments::inline_ids(conn, draft.id)?.remove(0);
+            let shown = super::draft_quote_for_display(conn, draft.id)?.expect("a quote to show");
+            assert!(
+                shown.contains(&format!(
+                    "src=\"http://skim-cid.localhost/draft/{}/{}\"",
+                    draft.id,
+                    logo.replace('@', "%40")
+                )),
+                "{shown}"
+            );
+            assert!(!shown.contains("cid:"), "{shown}");
+            assert!(
+                shown.contains("<b>confirmed</b>") && shown.contains("<table"),
+                "{shown}"
+            );
+            // That address serves this draft's image and no other draft's.
+            assert!(draft_attachments::inline_image(conn, draft.id, &logo)?.is_some());
+            assert!(draft_attachments::inline_image(conn, draft.id + 1, &logo)?.is_none());
+
+            // Switched off it is still there to be shown again.
+            drafts::set_quote_on(conn, draft.id, false)?;
+            assert_eq!(
+                super::draft_quote_for_display(conn, draft.id)?.as_deref(),
+                Some(shown.as_str())
+            );
+            // A draft that quotes nothing has nothing to show.
+            let fresh = drafts::create(conn, "a1", "new", None, "", "", "")?;
+            assert_eq!(super::draft_quote_for_display(conn, fresh.id)?, None);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_quote_made_into_text_is_the_reply_as_it_always_was() {
+        let dir = scratch("as-text");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(
+                conn,
+                &dir,
+                Some(OUTLOOK),
+                Some(OUTLOOK_TEXT),
+                &outlook_files(),
+            );
+            let draft = super::build_reply_draft(conn, message, "forward")?.expect("draft");
+            assert_eq!(draft_attachments::inline_ids(conn, draft.id)?.len(), 1);
+
+            let added = drafts::quote_to_text(conn, draft.id, crate::mail::sanitize::text_as_html)?;
+            assert_eq!(added.as_deref(), Some(CLASSIC));
+            let after = drafts::get(conn, draft.id)?.unwrap();
+            // Untouched, it is byte for byte the draft the text path makes.
+            assert_eq!(after.body, format!("{SIGNED}{CLASSIC}"));
+            assert_eq!(after.body_html, None);
+            assert_eq!(after.quote, None);
+            assert_eq!(drafts::quote(conn, draft.id)?, None);
+            assert_eq!(super::draft_quote_for_display(conn, draft.id)?, None);
+            // The quote's logo left with it; the forwarded file did not.
+            assert!(draft_attachments::inline_ids(conn, draft.id)?.is_empty());
+            assert_eq!(draft_attachments::list(conn, draft.id)?.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole way: a reply is made, typed into, switched off and on, sent
+    /// — and read back by this app's own parser and cleaner, which is how
+    /// the Sent copy and the other side's Shiba Mail will show it.
+    #[test]
+    fn a_reply_that_is_built_and_sent_reads_back_as_a_quoted_original() {
+        use crate::mail::smtp;
+        let dir = scratch("sent");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(conn, &dir, Some(OUTLOOK), Some(OUTLOOK_TEXT), &outlook_files());
+            let mut draft = super::build_reply_draft(conn, message, "reply")?.expect("draft");
+            // The composer saves what was typed; it knows nothing of the quote.
+            draft.body = format!("Noted, will ship Friday.{SIGNED}");
+            draft.quote = None;
+            drafts::update(conn, &draft)?;
+
+            let account = crate::db::accounts::list(conn)?.remove(0);
+            let send = |conn: &rusqlite::Connection| -> rusqlite::Result<Vec<u8>> {
+                let draft = drafts::get(conn, draft.id)?.unwrap();
+                let refs = smtp::OutgoingRefs {
+                    quote: drafts::quote(conn, draft.id)?,
+                    ..Default::default()
+                };
+                Ok(smtp::build_message(
+                    &account,
+                    &draft,
+                    &refs,
+                    &draft_attachments::load_for_send(conn, draft.id)?,
+                    &draft_attachments::load_inline(conn, draft.id)?,
+                    None,
+                    false,
+                )
+                .unwrap())
+            };
+
+            let raw = send(conn)?;
+            let ours = crate::mail::parse::parse_body(&raw);
+            assert_eq!(
+                ours.text.as_deref().map(|t| t.replace("\r\n", "\n")).as_deref().map(str::trim_end),
+                Some(format!("Noted, will ship Friday.{SIGNED}{CLASSIC}").trim_end())
+            );
+            let logo = draft_attachments::inline_ids(conn, draft.id)?.remove(0);
+            let kinds: Vec<(Option<&str>, bool)> = ours
+                .attachments
+                .iter()
+                .map(|a| (a.content_id.as_deref(), a.is_inline))
+                .collect();
+            assert_eq!(kinds, vec![(Some(logo.as_str()), true)]);
+            let shown = crate::mail::sanitize::sanitize_email_html(ours.html.as_deref().unwrap(), 9, false);
+            assert_eq!(shown.blocked_images, 0, "nothing in it loads from the web");
+            let (own, quoted) = shown.html.split_once("<blockquote").expect("a quote block");
+            assert!(own.contains("Noted, will ship Friday.<br><br>-- <br>Alex"), "{own}");
+            assert!(own.contains("On 2026-12-22 09:14, Kiya &lt;kiya@asics.com&gt; wrote:"), "{own}");
+            for kept in [
+                "Schedule <b>confirmed</b>",
+                "<span style=\"color:#C00000\">ship by Friday</span>",
+                "<table border=\"1\" cellspacing=\"0\" cellpadding=\"0\"",
+                "background:#FFFF00",
+                &format!("http://skim-cid.localhost/9/{}", logo.replace('@', "%40")),
+            ] {
+                assert!(quoted.contains(kept), "{kept} in {quoted}");
+            }
+            assert_eq!(
+                crate::mail::sanitize::outside_blockquotes(&shown.html),
+                "Noted, will ship Friday.-- AlexOn 2026-12-22 09:14, Kiya &lt;kiya@asics.com&gt; wrote:"
+            );
+            let all = String::from_utf8_lossy(&raw).to_lowercase();
+            for never in ["tracker.example", "image001", "01dc7421", "steal", "javascript"] {
+                assert!(!all.contains(never), "{never}");
+            }
+
+            // What rides on a draft keeps working on one with a quote: the
+            // read receipt, the reply reminder, taking a send back.
+            crate::db::receipts::set_draft_receipt(conn, draft.id, true)?;
+            assert!(crate::db::receipts::draft_receipt(conn, draft.id)?);
+            crate::db::follow_ups::set_draft_reminder(conn, draft.id, Some(3))?;
+            // (As it is recorded for a message that went out under an id.)
+            let with_id = smtp::build_message(
+                &account,
+                &drafts::get(conn, draft.id)?.unwrap(),
+                &smtp::OutgoingRefs {
+                    quote: drafts::quote(conn, draft.id)?,
+                    ..Default::default()
+                },
+                &[],
+                &draft_attachments::load_inline(conn, draft.id)?,
+                Some("reply-1@example.com"),
+                false,
+            )
+            .unwrap();
+            crate::db::follow_ups::record_sent(
+                conn,
+                "a1",
+                draft.id,
+                &with_id,
+                "Re: Schedule",
+                "kiya@asics.com",
+            )?;
+            conn.execute("UPDATE follow_ups SET due_at = unixepoch() - 1", [])?;
+            assert_eq!(crate::db::follow_ups::due(conn)?.len(), 1);
+            let held = crate::db::bodies::enqueue_held_op(
+                conn,
+                "a1",
+                "send",
+                &serde_json::json!({ "draftId": draft.id }),
+                10,
+            )?;
+            let undone = crate::db::bodies::cancel_held_op(conn, held, "send")?.expect("still held");
+            assert_eq!(undone["draftId"].as_i64(), Some(draft.id));
+            let reopened = drafts::get(conn, draft.id)?.expect("the draft is untouched");
+            assert_eq!(
+                reopened.quote,
+                Some(drafts::QuoteState { on: true, head: HEAD.into() })
+            );
+            assert_eq!(send(conn)?.len(), raw.len(), "and sends the same message again");
+
+            // "Don't include original": a plain message, as if never quoted.
+            drafts::set_quote_on(conn, draft.id, false)?;
+            let raw = send(conn)?;
+            let text = String::from_utf8_lossy(&raw);
+            assert!(!text.contains("multipart/") && !text.contains("text/html"), "{text}");
+            assert!(!text.contains("wrote:") && !text.contains(&logo), "{text}");
+            assert!(text.ends_with("Noted, will ship Friday.\r\n\r\n-- \r\nAlex"), "{text}");
+            // And back.
+            drafts::set_quote_on(conn, draft.id, true)?;
+            assert!(String::from_utf8_lossy(&send(conn)?).contains("multipart/related"));
+
+            // Made into text: plain again, the quote now part of the body.
+            drafts::quote_to_text(conn, draft.id, crate::mail::sanitize::text_as_html)?;
+            let raw = send(conn)?;
+            let text = String::from_utf8_lossy(&raw);
+            assert!(!text.contains("multipart/") && !text.contains("text/html"), "{text}");
+            assert!(text.contains("wrote:\r\n> Dear Alex,\r\n"), "{text}");
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

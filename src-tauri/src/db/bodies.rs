@@ -315,6 +315,23 @@ pub fn get_attachment_by_cid(
     .optional()
 }
 
+/// The parts of a message that carry a content id — the ones its HTML may
+/// show as `cid:` pictures: the id as the message wrote it, and where the
+/// part is cached.
+pub fn list_cid_files(
+    conn: &Connection,
+    message_pk: i64,
+) -> rusqlite::Result<Vec<(String, Option<String>)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT content_id, cache_path FROM attachments
+         WHERE message_id = ?1 AND content_id IS NOT NULL ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![message_pk], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 fn row_to_meta(r: &rusqlite::Row) -> rusqlite::Result<MessageMeta> {
     let to_json: Option<String> = r.get(6)?;
     let cc_json: Option<String> = r.get(7)?;

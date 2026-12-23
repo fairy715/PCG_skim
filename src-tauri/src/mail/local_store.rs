@@ -412,6 +412,7 @@ Date: Tue, 03 Mar 2026 10:00:00 +0000\r\n\r\nFirst line of the body.\r\n";
                 body: "Halo".into(),
                 body_html: None,
                 origin_message_id: None,
+                quote: None,
             },
             &crate::mail::smtp::OutgoingRefs {
                 receipt: true,

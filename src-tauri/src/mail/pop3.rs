@@ -694,6 +694,11 @@ impl Engine {
             .call(move |conn| crate::db::receipts::draft_receipt(conn, draft_id))
             .await
             .unwrap_or(false);
+        // Fork: the original this reply or forward quotes with its formatting.
+        refs.quote = self
+            .db
+            .call(move |conn| crate::db::drafts::quote(conn, draft_id))
+            .await?;
         let attachments = self
             .db
             .call(move |conn| crate::db::draft_attachments::load_for_send(conn, draft_id))
@@ -774,7 +779,7 @@ impl Engine {
                 Ok(smtp::OutgoingRefs {
                     in_reply_to,
                     references,
-                    receipt: false,
+                    ..Default::default()
                 })
             })
             .await

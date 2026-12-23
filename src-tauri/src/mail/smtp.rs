@@ -1,7 +1,7 @@
 //! Outgoing mail: MIME construction and SMTP submission via lettre.
 
 use crate::db::draft_attachments::InlineImage;
-use crate::db::drafts::Draft;
+use crate::db::drafts::{Draft, Quote};
 use crate::db::models::Account;
 use crate::error::{Result, SkimError};
 use crate::mail::imap_client::Credentials;
@@ -54,6 +54,9 @@ pub struct OutgoingRefs {
     /// Ask the recipients' mail programs for a read receipt (fork addition):
     /// adds `Disposition-Notification-To` with the sender's own address.
     pub receipt: bool,
+    /// The original this reply or forward quotes with its formatting (fork
+    /// addition), as stored on the draft; `None` for every other message.
+    pub quote: Option<Quote>,
 }
 
 /// `Disposition-Notification-To` (RFC 8098): where a read receipt should go.
@@ -87,6 +90,14 @@ impl lettre::message::header::Header for DispositionNotificationTo {
 /// still shows. The HTML is cleaned first (see
 /// [`crate::mail::sanitize::outgoing_html`]). A draft without one never
 /// reaches any of this: it is built exactly as it was before.
+///
+/// A reply or forward that quotes its original with its formatting
+/// (`refs.quote`, unless the user switched it off) always sends both
+/// versions, whatever the draft's own body is: the text is the body and then
+/// the original as `> ` lines, the HTML the body, the "On … wrote:" line and
+/// the original in a quote block (see
+/// [`crate::mail::sanitize::outgoing_html_quoting`]), with the images either
+/// of them shows. Switched off, the message is built as if there were none.
 ///
 /// `message_id` overrides the RFC822 Message-ID (given without angle brackets);
 /// pass `Some` to keep a stable identity when the same draft is saved back to
@@ -163,26 +174,45 @@ pub fn build_message(
         builder = builder.header(DispositionNotificationTo(format!("<{}>", account.email)));
     }
 
-    let rich = draft.body_html.as_deref().and_then(|html| {
-        let own: Vec<&str> = inline.iter().map(|i| i.content_id.as_str()).collect();
-        crate::mail::sanitize::outgoing_html(html, &own)
-    });
+    let own: Vec<&str> = inline.iter().map(|i| i.content_id.as_str()).collect();
+    let own_html = || {
+        draft
+            .body_html
+            .as_deref()
+            .and_then(|html| crate::mail::sanitize::outgoing_html(html, &own))
+    };
+    let (body_text, rich) = match refs.quote.as_ref().filter(|quote| quote.on) {
+        None => (draft.body.clone(), own_html()),
+        Some(quote) => (
+            // The text version ends with the original the way a reply
+            // always quoted it.
+            format!("{}{}", draft.body, quote.text),
+            crate::mail::sanitize::outgoing_html_quoting(
+                draft.body_html.as_deref(),
+                &draft.body,
+                &own,
+                &quote.head,
+                &quote.html,
+            )
+            // Nothing of the original can be shown as HTML after all: it
+            // still goes out, as the text above.
+            .or_else(own_html),
+        ),
+    };
     let message = match rich {
         // Said to be UTF-8 text, not left for the reader's program to guess:
         // with no Content-Type a message is US-ASCII by the standard, and a
         // mail program set up for Big5 or GBK shows Chinese sent that way as
         // garbage. Every other shape below already says so on its text part.
-        None if attachments.is_empty() => builder
-            .header(ContentType::TEXT_PLAIN)
-            .body(draft.body.clone()),
+        None if attachments.is_empty() => builder.header(ContentType::TEXT_PLAIN).body(body_text),
         None => builder.multipart(with_attachments(
-            MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone())),
+            MultiPart::mixed().singlepart(SinglePart::plain(body_text)),
             attachments,
         )),
         Some(rich) => {
-            let text = SinglePart::plain(draft.body.clone());
+            let text = SinglePart::plain(body_text);
             let html = SinglePart::html(rich.html);
-            // Only the images the body still shows: one pasted and then
+            // Only the images the message still shows: one pasted and then
             // deleted is still staged on the draft, but is not sent.
             let shown: Vec<&InlineImage> = rich
                 .images
@@ -499,6 +529,7 @@ mod tests {
             body: "Body text".into(),
             body_html: None,
             origin_message_id: None,
+            quote: None,
         }
     }
 
@@ -1263,5 +1294,527 @@ mod tests {
         assert_eq!(signature_block(Some("Jane")), "\n\n-- \nJane");
         // Surrounding whitespace is the composer's business, not the wire's.
         assert_eq!(signature_block(Some("  Jane  ")), "\n\n-- \nJane");
+    }
+
+    // ---- A reply or forward that quotes its original with its formatting ----
+
+    const LOGO: &str = "0123456789abcdef0123456789abcdef@skim.local";
+
+    fn logo() -> InlineImage {
+        InlineImage {
+            content_id: LOGO.into(),
+            filename: "logo.png".into(),
+            mime_type: "image/png".into(),
+            data: PIXEL.to_vec(),
+        }
+    }
+
+    /// The quote of a message with a table and its sender's logo, as it is
+    /// stored on the draft.
+    fn quote() -> Quote {
+        Quote {
+            html: format!(
+                "<p>Dear Alex, schedule <b>confirmed</b>:</p>\
+                 <table border=\"1\" style=\"border-collapse:collapse\"><tbody>\
+                 <tr><th bgcolor=\"#dddddd\">Item</th><th>Qty</th></tr>\
+                 <tr><td>Outsole</td><td align=\"right\">1,200</td></tr></tbody></table>\
+                 <p>Regards,<br>Kiya<br><img src=\"cid:{LOGO}\" alt=\"ASICS\" width=\"120\"></p>"
+            ),
+            text: "\n\nOn 2026-12-23 09:14, Kiya <kiya@asics.com> wrote:\n\
+                   > Dear Alex, schedule confirmed:\n> Item\tQty\n> Outsole\t1,200\n> Regards,\n> Kiya\n"
+                .into(),
+            head: "On 2026-12-23 09:14, Kiya <kiya@asics.com> wrote:".into(),
+            on: true,
+        }
+    }
+
+    fn quoting(quote: Quote) -> OutgoingRefs {
+        OutgoingRefs {
+            in_reply_to: Some("<po-1@asics.com>".into()),
+            references: vec!["<po-0@asics.com>".into(), "<po-1@asics.com>".into()],
+            receipt: false,
+            quote: Some(quote),
+        }
+    }
+
+    /// A reply as typed: plain text over a signature.
+    fn reply_draft() -> Draft {
+        Draft {
+            subject: "Re: Schedule".into(),
+            body: "Noted, thanks. 收到，謝謝\n  - ship Friday\n\n-- \nAlex".into(),
+            ..draft()
+        }
+    }
+
+    /// The text of a part, line ends as `\n`.
+    fn unix(text: &str) -> String {
+        text.replace("\r\n", "\n")
+    }
+
+    /// What this app shows of a message it built, once received: the HTML
+    /// cleaned for the reading pane, and the attachments as it files them.
+    fn as_read(raw: &[u8]) -> (String, Vec<(Option<String>, bool)>) {
+        let ours = crate::mail::parse::parse_body(raw);
+        let shown = crate::mail::sanitize::sanitize_email_html(
+            ours.html.as_deref().expect("an HTML part"),
+            7,
+            false,
+        );
+        assert_eq!(shown.blocked_images, 0, "{}", shown.html);
+        (
+            shown.html,
+            ours.attachments
+                .iter()
+                .map(|a| (a.content_id.clone(), a.is_inline))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_plain_reply_with_a_quote_sends_both_versions() {
+        let raw = build_message(
+            &account(),
+            &reply_draft(),
+            &quoting(quote()),
+            &[],
+            &[logo(), image("staged-and-unused@skim.local")],
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        // alternative( text, related( html, logo ) ) — the body is plain
+        // text, and the message has an HTML version all the same.
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {text}"))
+        };
+        let order = [
+            at("Content-Type: multipart/alternative"),
+            at("Content-Type: text/plain"),
+            at("Content-Type: multipart/related"),
+            at("Content-Type: text/html"),
+            at("Content-Type: image/png"),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?} in {text}");
+        assert!(!text.contains("multipart/mixed"), "{text}");
+        assert!(!text.contains("staged-and-unused"), "{text}");
+        assert!(text.contains("In-Reply-To: <po-1@asics.com>"), "{text}");
+        assert!(
+            text.contains("References: <po-0@asics.com> <po-1@asics.com>"),
+            "{text}"
+        );
+
+        use mail_parser::MimeHeaders;
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        // The text version: what was typed, then the original as `> ` lines.
+        assert_eq!(
+            unix(&parsed.body_text(0).unwrap()).trim_end(),
+            "Noted, thanks. 收到，謝謝\n  - ship Friday\n\n-- \nAlex\n\n\
+             On 2026-12-23 09:14, Kiya <kiya@asics.com> wrote:\n\
+             > Dear Alex, schedule confirmed:\n> Item\tQty\n> Outsole\t1,200\n> Regards,\n> Kiya"
+        );
+        // The HTML version: the typed text written out literally, the head
+        // line, and the original in a quote block.
+        let html = parsed.body_html(0).unwrap();
+        assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+        let (own, quoted) = html.split_once("<blockquote").expect("a quote block");
+        assert!(
+            own.contains(
+                ">Noted, thanks. 收到，謝謝<br>&nbsp;&nbsp;- ship Friday<br><br>-- <br>Alex</div>"
+            ),
+            "{own}"
+        );
+        assert!(
+            own.contains("><br>On 2026-12-23 09:14, Kiya &lt;kiya@asics.com&gt; wrote:</div>"),
+            "{own}"
+        );
+        assert!(!own.contains("&gt; Dear Alex"), "{own}");
+        assert!(
+            quoted.starts_with(
+                " style=\"margin:0 0 0 0.8ex;border-left:1px solid #cccccc;padding-left:1ex;"
+            ),
+            "{quoted}"
+        );
+        for kept in [
+            "<p>Dear Alex, schedule <b>confirmed</b>:</p>",
+            "<table border=\"1\" style=\"border-collapse:collapse\">",
+            "<th bgcolor=\"#dddddd\">Item</th>",
+            "<td align=\"right\">1,200</td>",
+            &format!("<img src=\"cid:{LOGO}\" alt=\"ASICS\" width=\"120\">"),
+        ] {
+            assert!(quoted.contains(kept), "{kept} in {quoted}");
+        }
+        assert!(
+            html.trim_end().ends_with("</blockquote></body></html>"),
+            "{html}"
+        );
+
+        let parts: Vec<_> = parsed.attachments().collect();
+        assert_eq!(parts.len(), 1, "{text}");
+        assert_eq!(parts[0].content_id(), Some(LOGO));
+        assert!(parts[0]
+            .content_disposition()
+            .is_some_and(|d| d.is_inline()));
+        assert_eq!(parts[0].contents(), PIXEL);
+
+        // Received by this app: the quote is a quote, its table a table, its
+        // logo the one picture — inline, not a file.
+        let (shown, files) = as_read(&raw);
+        assert_eq!(files, vec![(Some(LOGO.to_string()), true)]);
+        for kept in [
+            "<blockquote style=\"margin:0 0 0 0.8ex;border-left:1px solid #cccccc;padding-left:1ex;",
+            "<table border=\"1\" style=\"border-collapse:collapse\">",
+            "<b>confirmed</b>",
+            "http://skim-cid.localhost/7/0123456789abcdef0123456789abcdef%40skim.local",
+            "Noted, thanks. 收到，謝謝<br>",
+        ] {
+            assert!(shown.contains(kept), "{kept} in {shown}");
+        }
+        assert_eq!(
+            crate::mail::sanitize::outside_blockquotes(&shown),
+            "Noted, thanks. 收到，謝謝&nbsp;&nbsp;- ship Friday-- Alex\
+             On 2026-12-23 09:14, Kiya &lt;kiya@asics.com&gt; wrote:"
+        );
+    }
+
+    #[test]
+    fn a_reply_with_a_picture_of_its_own_sends_that_and_the_quotes() {
+        let files = vec![(
+            "PO 4411.pdf".to_string(),
+            "application/pdf".to_string(),
+            b"%PDF-1".to_vec(),
+        )];
+        // Staged: the body's screenshot, the quote's logo, one deleted.
+        let inline = [
+            logo(),
+            image("deleted@skim.local"),
+            image("shot@skim.local"),
+        ];
+        let raw = build_message(
+            &account(),
+            &rich_draft(),
+            &quoting(quote()),
+            &files,
+            &inline,
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        // mixed( alternative( text, related( html, shot, logo ) ), file )
+        assert_eq!(
+            text.matches("Content-Type: multipart/").count(),
+            3,
+            "{text}"
+        );
+        assert_eq!(text.matches("Content-Type: image/png").count(), 2, "{text}");
+        assert!(!text.contains("deleted@skim.local"), "{text}");
+
+        use mail_parser::MimeHeaders;
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let parts: Vec<_> = parsed.attachments().collect();
+        // The body's picture first — the order the message shows them in.
+        let ids: Vec<_> = parts.iter().map(|p| p.content_id()).collect();
+        assert_eq!(ids, vec![Some("shot@skim.local"), Some(LOGO), None]);
+        assert!(parts[0]
+            .content_disposition()
+            .is_some_and(|d| d.is_inline()));
+        assert!(parts[1]
+            .content_disposition()
+            .is_some_and(|d| d.is_inline()));
+        assert!(parts[2]
+            .content_disposition()
+            .is_some_and(|d| d.is_attachment()));
+        assert_eq!(parts[2].attachment_name(), Some("PO 4411.pdf"));
+
+        let html = parsed.body_html(0).unwrap();
+        let (own, quoted) = html.split_once("<blockquote").unwrap();
+        assert!(
+            own.contains("Line stopped here:<br><img src=\"cid:shot@skim.local\""),
+            "{own}"
+        );
+        assert!(!own.contains(LOGO), "{own}");
+        assert!(quoted.contains(&format!("cid:{LOGO}")), "{quoted}");
+        assert!(!quoted.contains("shot@skim.local"), "{quoted}");
+        assert_eq!(
+            unix(&parsed.body_text(0).unwrap()).trim_end(),
+            format!("{}{}", rich_draft().body, quote().text).trim_end()
+        );
+
+        let (shown, files) = as_read(&raw);
+        assert_eq!(
+            files,
+            vec![
+                (Some("shot@skim.local".to_string()), true),
+                (Some(LOGO.to_string()), true),
+                (None, false)
+            ]
+        );
+        assert_eq!(
+            shown.matches("http://skim-cid.localhost/7/").count(),
+            2,
+            "{shown}"
+        );
+
+        // A pasted table over a quote: the body's table is the composer's,
+        // the quote's is the original's, both arrive.
+        let raw = build_message(
+            &account(),
+            &table_draft(),
+            &quoting(quote()),
+            &[],
+            &inline,
+            None,
+            false,
+        )
+        .unwrap();
+        let (shown, files) = as_read(&raw);
+        assert_eq!(shown.matches("<table").count(), 2, "{shown}");
+        assert_eq!(files, vec![(Some(LOGO.to_string()), true)]);
+    }
+
+    #[test]
+    fn a_quote_that_is_switched_off_is_not_sent() {
+        let off = Quote {
+            on: false,
+            ..quote()
+        };
+        // Plain body: the very bytes of a plain message — no HTML, no quote
+        // text, no picture, though the logo is still staged on the draft.
+        let build = |draft: &Draft, refs: &OutgoingRefs, inline: &[InlineImage]| {
+            without_date(
+                &build_message(
+                    &account(),
+                    draft,
+                    refs,
+                    &[],
+                    inline,
+                    Some("skim-abc@example.com"),
+                    false,
+                )
+                .unwrap(),
+            )
+        };
+        let plain = build(&draft(), &quoting(off.clone()), &[logo()]);
+        assert_eq!(
+            plain,
+            "From: Me <me@example.com>\r\n\
+             To: you@example.com\r\n\
+             Subject: Hi\r\n\
+             Message-ID: <skim-abc@example.com>\r\n\
+             In-Reply-To: <po-1@asics.com>\r\n\
+             References: <po-0@asics.com> <po-1@asics.com>\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             Content-Transfer-Encoding: 7bit\r\n\
+             MIME-Version: 1.0\r\n\
+             \r\n\
+             Body text"
+        );
+        let unquoted = OutgoingRefs {
+            quote: None,
+            ..quoting(off.clone())
+        };
+        assert_eq!(plain, build(&draft(), &unquoted, &[]));
+
+        // A body with a picture: that picture, and nothing of the quote.
+        let raw = build_message(
+            &account(),
+            &rich_draft(),
+            &quoting(off),
+            &[],
+            &[logo(), image("shot@skim.local")],
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert_eq!(text.matches("Content-Type: image/png").count(), 1, "{text}");
+        assert!(text.contains("Content-ID: <shot@skim.local>"), "{text}");
+        for absent in [LOGO, "blockquote", "wrote:", "Dear Alex", "Outsole"] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(
+            unix(&parsed.body_text(0).unwrap()).trim_end(),
+            rich_draft().body
+        );
+    }
+
+    #[test]
+    fn a_quote_goes_out_with_a_draft_saved_to_the_server_too() {
+        // `save_draft` builds through the same function, recipient or not.
+        let mut unaddressed = reply_draft();
+        unaddressed.to = String::new();
+        let raw = build_message(
+            &account(),
+            &unaddressed,
+            &quoting(quote()),
+            &[],
+            &[logo()],
+            Some("skim-abc@example.com"),
+            true,
+        )
+        .unwrap();
+        let (shown, files) = as_read(&raw);
+        assert!(shown.contains("<blockquote"), "{shown}");
+        assert_eq!(files, vec![(Some(LOGO.to_string()), true)]);
+        // And a read receipt is asked for as on any other message.
+        let refs = OutgoingRefs {
+            receipt: true,
+            ..quoting(quote())
+        };
+        let asking = build_message(
+            &account(),
+            &reply_draft(),
+            &refs,
+            &[],
+            &[logo()],
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&asking)
+            .contains("Disposition-Notification-To: <me@example.com>\r\n"));
+        assert_eq!(
+            crate::mail::parse::receipt_facts(&asking)
+                .wanted_by
+                .as_deref(),
+            Some("me@example.com")
+        );
+    }
+
+    #[test]
+    fn what_is_stored_as_a_quote_is_cleaned_again_before_it_is_sent() {
+        // A row that holds what the cleaner would never have written.
+        let tampered = Quote {
+            html: format!(
+                "<p onclick=\"steal()\">words</p><script>alert(1)</script>\
+                 <img src=\"cid:{LOGO}\"><img src=\"cid:not-this-drafts@skim.local\">\
+                 <img src=\"https://tracker.example/open.gif\">\
+                 <a href=\"javascript:alert(1)\">x</a><iframe src=\"https://evil.example\"></iframe>\
+                 <form action=\"https://evil.example\"><input name=\"p\"></form>\
+                 <style>p{{background:url(https://evil.example/t.png)}}</style>\
+                 <link rel=\"stylesheet\" href=\"https://evil.example/x.css\">\
+                 </blockquote></div></body></html>ESCAPED"
+            ),
+            ..quote()
+        };
+        let raw = build_message(
+            &account(),
+            &reply_draft(),
+            &quoting(tampered),
+            &[],
+            // The other image is staged on some other draft, not this one.
+            &[logo()],
+            None,
+            false,
+        )
+        .unwrap();
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let html = parsed.body_html(0).unwrap().to_lowercase();
+        for never in [
+            "<script",
+            "alert(",
+            "onclick",
+            "steal",
+            "javascript:",
+            "<iframe",
+            "<form",
+            "<input",
+            "<style",
+            "<link",
+            "evil.example",
+            "tracker.example",
+            "not-this-drafts",
+            "url(",
+        ] {
+            assert!(!html.contains(never), "{never} in {html}");
+        }
+        assert_eq!(html.matches("<img").count(), 1, "{html}");
+        use mail_parser::MimeHeaders;
+        let ids: Vec<_> = parsed.attachments().map(|p| p.content_id()).collect();
+        assert_eq!(ids, vec![Some(LOGO)]);
+        // The word after the attempt to close the block is still in it.
+        let outside = crate::mail::sanitize::outside_blockquotes(&parsed.body_html(0).unwrap());
+        assert!(
+            !outside.contains("ESCAPED") && !outside.contains("words"),
+            "{outside}"
+        );
+        assert!(outside.contains("Alex"), "{outside}");
+        // Nothing of it reached the headers or opened a part of its own.
+        let text = String::from_utf8_lossy(&raw);
+        assert_eq!(text.matches("Content-Type: text/html").count(), 1, "{text}");
+        assert_eq!(
+            text.matches("Content-Type: multipart/").count(),
+            2,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_quote_with_nothing_to_show_as_html_still_goes_out_as_text() {
+        let empty = Quote {
+            html: "<script>alert(1)</script>".into(),
+            ..quote()
+        };
+        let raw = build_message(
+            &account(),
+            &reply_draft(),
+            &quoting(empty),
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            !text.contains("text/html") && !text.contains("multipart/"),
+            "{text}"
+        );
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert!(
+            unix(&parsed.body_text(0).unwrap())
+                .contains("Alex\n\nOn 2026-12-23 09:14, Kiya <kiya@asics.com> wrote:\n> Dear Alex"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_sender_cannot_write_headers_or_parts_through_the_quote() {
+        // Lines that would be headers or part boundaries if they ever
+        // reached the message unencoded.
+        let hostile = Quote {
+            html: "<p>x</p>\r\n\r\n--boundary\r\nContent-Type: text/html\r\n\r\n<script>alert(1)</script>\r\nBcc: victim@example.com\r\n<pre>\r\n.\r\nMAIL FROM:&lt;a@b.c&gt;\r\n</pre>".into(),
+            text: "\n\nOn x wrote:\n> x\n> --boundary\n> Bcc: victim@example.com\n".into(),
+            head: "On 2026-12-23, Eve\r\nBcc: victim@example.com\r\n\r\n<eve@evil.example> wrote:".into(),
+            on: true,
+        };
+        let raw = build_message(
+            &account(),
+            &reply_draft(),
+            &quoting(hostile),
+            &[],
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let headers = mail_parser::MessageParser::default()
+            .parse_headers(&raw[..])
+            .unwrap();
+        assert!(headers.bcc().is_none());
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert!(parsed.bcc().is_none());
+        assert_eq!(parsed.attachments().count(), 0);
+        assert_eq!(parsed.text_body.len(), 1);
+        assert_eq!(parsed.html_body.len(), 1);
+        // The envelope the message is submitted with names the one recipient.
+        let envelope = envelope_from_raw(&account(), &raw).unwrap();
+        assert_eq!(envelope.to().len(), 1);
+        assert_eq!(envelope.to()[0].to_string(), "you@example.com");
+        let html = parsed.body_html(0).unwrap();
+        assert!(!html.contains("<script"), "{html}");
     }
 }

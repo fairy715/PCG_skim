@@ -141,15 +141,17 @@ pub fn load_for_send(
     Ok(rows)
 }
 
-/// The images inside a draft's body, for the send path — nothing when the
-/// draft is plain text. An image the user has since deleted from the body is
-/// still here (so that undo can bring it back); the message builder sends only
-/// the ones the body still shows.
+/// The images inside a draft's body, and those of the original it quotes
+/// with its formatting, for the send path — nothing when the draft is plain
+/// text and sends no such original. An image the user has since deleted from
+/// the body is still here (so that undo can bring it back); the message
+/// builder sends only the ones the message still shows.
 pub fn load_inline(conn: &Connection, draft_id: i64) -> rusqlite::Result<Vec<InlineImage>> {
     let mut stmt = conn.prepare_cached(
         "SELECT a.content_id, a.filename, a.mime_type, a.data
          FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id
-         WHERE a.draft_id = ?1 AND a.content_id IS NOT NULL AND d.body_html IS NOT NULL
+         WHERE a.draft_id = ?1 AND a.content_id IS NOT NULL
+           AND (d.body_html IS NOT NULL OR (d.quote_html IS NOT NULL AND d.quote_on = 1))
          ORDER BY a.id",
     )?;
     let rows = stmt
@@ -161,6 +163,18 @@ pub fn load_inline(conn: &Connection, draft_id: i64) -> rusqlite::Result<Vec<Inl
                 data: r.get(3)?,
             })
         })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The content ids of every image staged on a draft.
+pub fn inline_ids(conn: &Connection, draft_id: i64) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT content_id FROM draft_attachments
+         WHERE draft_id = ?1 AND content_id IS NOT NULL ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map(params![draft_id], |r| r.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -276,8 +290,22 @@ mod tests {
                 }]
             );
 
+            // A reply that quotes its original with its formatting sends
+            // the original's images whatever its own body is — unless the
+            // quote is switched off.
+            let reply = drafts::create(conn, "a1", "reply", None, "", "", "noted")?;
+            add_inline(conn, reply.id, "logo.png", "image/png", "l1@skim.local", b"png")?;
+            assert_eq!(load_inline(conn, reply.id)?, vec![]);
+            drafts::set_quote(conn, reply.id, "<img src=\"cid:l1@skim.local\">", "\n\n> x\n", "On x")?;
+            assert_eq!(load_inline(conn, reply.id)?.len(), 1);
+            assert_eq!(inline_ids(conn, reply.id)?, vec!["l1@skim.local".to_string()]);
+            drafts::set_quote_on(conn, reply.id, false)?;
+            assert_eq!(load_inline(conn, reply.id)?, vec![]);
+            assert_eq!(list(conn, reply.id)?.len(), 0, "never a chip");
+
             // Both go when the draft does.
             drafts::delete(conn, draft.id)?;
+            drafts::delete(conn, reply.id)?;
             let left: i64 =
                 conn.query_row("SELECT COUNT(*) FROM draft_attachments", [], |r| r.get(0))?;
             assert_eq!(left, 0);

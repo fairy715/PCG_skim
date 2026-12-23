@@ -26,6 +26,46 @@ pub struct Draft {
     /// IMAP Drafts folder; `None` for ordinary local-only drafts. Set once at
     /// creation and never overwritten by `update`.
     pub origin_message_id: Option<i64>,
+    /// Set on a reply or forward that quotes its original with the
+    /// formatting it came in (see [`Quote`]); `None` on every other draft.
+    /// Told to the composer and never taken back from it: whatever a save
+    /// sends in this place is ignored.
+    #[serde(default, skip_deserializing)]
+    pub quote: Option<QuoteState>,
+}
+
+/// What the composer is told about a draft's quoted original: that there is
+/// one, whether it goes out with the message, and the line that stands above
+/// it. The original itself is not here — it can be a megabyte, and a draft
+/// travels to the composer and back on every keystroke.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuoteState {
+    /// `false` once the user chose to send without the original.
+    pub on: bool,
+    /// "On <date>, <sender> wrote:".
+    pub head: String,
+}
+
+/// The original a reply or forward quotes, kept with its formatting and
+/// apart from the body the user types (fork addition).
+///
+/// Made once, when the draft is created, from the message as it then was,
+/// and written by nothing but the backend: no command takes any of it from
+/// the composer, and [`update`] leaves it alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Quote {
+    /// The original's HTML, cleaned by the rules mail is read under (see
+    /// `sanitize::quote_html`); an image in it is `cid:` + the content id of
+    /// an image staged on this draft.
+    pub html: String,
+    /// The same original as the `> ` text a reply always quoted it as, the
+    /// "On … wrote:" line and the blank line before it included.
+    pub text: String,
+    /// "On <date>, <sender> wrote:".
+    pub head: String,
+    /// `false` once the user chose to send without the original.
+    pub on: bool,
 }
 
 fn row_to_draft(r: &rusqlite::Row) -> rusqlite::Result<Draft> {
@@ -41,11 +81,20 @@ fn row_to_draft(r: &rusqlite::Row) -> rusqlite::Result<Draft> {
         body: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
         origin_message_id: r.get(9)?,
         body_html: r.get(10)?,
+        quote: if r.get::<_, bool>(11)? {
+            Some(QuoteState {
+                on: r.get(12)?,
+                head: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+            })
+        } else {
+            None
+        },
     })
 }
 
 const COLS: &str = "id, account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs, \
-     subject, body_text, origin_message_id, body_html";
+     subject, body_text, origin_message_id, body_html, \
+     quote_html IS NOT NULL, quote_on, quote_head";
 
 pub fn create(
     conn: &Connection,
@@ -208,6 +257,88 @@ pub fn update(conn: &Connection, draft: &Draft) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Give a draft the original it quotes. Called once, where a reply or
+/// forward is created.
+pub fn set_quote(
+    conn: &Connection,
+    draft_id: i64,
+    html: &str,
+    text: &str,
+    head: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE drafts SET quote_html = ?2, quote_text = ?3, quote_head = ?4, quote_on = 1
+         WHERE id = ?1",
+        params![draft_id, html, text, head],
+    )?;
+    Ok(())
+}
+
+/// The original a draft quotes with its formatting, if it has one.
+pub fn quote(conn: &Connection, draft_id: i64) -> rusqlite::Result<Option<Quote>> {
+    conn.query_row(
+        "SELECT quote_html, quote_text, quote_head, quote_on FROM drafts
+         WHERE id = ?1 AND quote_html IS NOT NULL",
+        params![draft_id],
+        |r| {
+            Ok(Quote {
+                html: r.get(0)?,
+                text: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                head: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                on: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Send the draft with its quoted original, or without it. The original
+/// stays on the draft either way, so the choice can be taken back.
+pub fn set_quote_on(conn: &Connection, draft_id: i64, on: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE drafts SET quote_on = ?2, updated_at = unixepoch()
+         WHERE id = ?1 AND quote_html IS NOT NULL",
+        params![draft_id, on],
+    )?;
+    Ok(())
+}
+
+/// Turn the quoted original into the `> ` text a reply always carried, at
+/// the end of the body, where it can be edited — and drop the formatted one
+/// for good. `as_html` is the same text as the HTML body writes text; it is
+/// added to that body where the draft has one.
+///
+/// Returns the text that was added, or `None` when the draft quotes nothing.
+/// The move is one statement, so the original is never in neither place.
+pub fn quote_to_text(
+    conn: &Connection,
+    draft_id: i64,
+    as_html: impl FnOnce(&str) -> String,
+) -> rusqlite::Result<Option<String>> {
+    let Some(quote) = quote(conn, draft_id)? else {
+        return Ok(None);
+    };
+    conn.execute(
+        "UPDATE drafts SET body_text = COALESCE(body_text, '') || ?2,
+                           body_html = body_html || ?3,
+                           quote_html = NULL, quote_text = NULL, quote_head = NULL, quote_on = 1,
+                           updated_at = unixepoch()
+         WHERE id = ?1",
+        params![draft_id, quote.text, as_html(&quote.text)],
+    )?;
+    // The original's images came onto the draft for the formatted quote
+    // alone, and nothing can show them again.
+    conn.execute(
+        "DELETE FROM draft_attachments
+         WHERE draft_id = ?1 AND content_id IS NOT NULL
+           AND instr(?2, 'cid:' || content_id) > 0
+           AND instr(COALESCE((SELECT body_html FROM drafts WHERE id = ?1), ''),
+                     'cid:' || content_id) = 0",
+        params![draft_id, quote.html],
+    )?;
+    Ok(Some(quote.text))
+}
+
 pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM drafts WHERE id = ?1", params![id])?;
     Ok(())
@@ -306,6 +437,248 @@ mod tests {
             super::relink_origin(conn, d.id, 99)?;
             assert!(super::find_by_origin(conn, 42)?.is_none());
             assert_eq!(super::find_by_origin(conn, 99)?.unwrap().id, d.id);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn db_with_account() -> Db {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('acc1', 'me@example.com', 'custom', 'imap.example.com', 'smtp.example.com', 0)",
+                [],
+            )
+        })
+        .unwrap();
+        db
+    }
+
+    const HEAD: &str = "On 2026-12-23 09:14, Kiya <kiya@asics.com> wrote:";
+    const QUOTED: &str = "\n\nOn 2026-12-23 09:14, Kiya <kiya@asics.com> wrote:\n> a < b\n> c\n";
+
+    #[test]
+    fn a_quote_is_kept_apart_from_the_body_and_a_save_never_touches_it() {
+        let db = db_with_account();
+        db.with(|conn| {
+            // Every way a draft comes to exist starts it without one.
+            let plain = super::create(conn, "acc1", "new", None, "", "", "hello")?;
+            assert_eq!(plain.quote, None);
+            assert_eq!(super::quote(conn, plain.id)?, None);
+            let server = super::create_server_draft(
+                conn, "acc1", "new", None, "", "", "", "s", "b", 7, "x@host",
+            )?;
+            assert_eq!(server.quote, None);
+
+            let mut d = super::create(
+                conn,
+                "acc1",
+                "reply",
+                Some(3),
+                "kiya@asics.com",
+                "Re: x",
+                "\n\n-- \nAlex",
+            )?;
+            super::set_quote(conn, d.id, "<p>a &lt; b</p><p>c</p>", QUOTED, HEAD)?;
+            let stored = super::Quote {
+                html: "<p>a &lt; b</p><p>c</p>".into(),
+                text: QUOTED.into(),
+                head: HEAD.into(),
+                on: true,
+            };
+            assert_eq!(super::quote(conn, d.id)?, Some(stored.clone()));
+            // What the composer is told: that it is there, on, and its head
+            // line — by every query that returns a draft.
+            let told = super::QuoteState {
+                on: true,
+                head: HEAD.into(),
+            };
+            assert_eq!(super::get(conn, d.id)?.unwrap().quote, Some(told.clone()));
+            let listed = super::list(conn, "acc1")?;
+            assert_eq!(listed.len(), 3);
+            assert_eq!(
+                listed.iter().find(|l| l.id == d.id).unwrap().quote,
+                Some(told.clone())
+            );
+            assert_eq!(super::get(conn, d.id)?.unwrap().body, "\n\n-- \nAlex");
+
+            // Autosave: the draft as the composer first got it (no quote in
+            // it at all), then as it holds it, then with the field altered.
+            for claimed in [
+                None,
+                Some(told.clone()),
+                Some(super::QuoteState {
+                    on: false,
+                    head: "<script>".into(),
+                }),
+            ] {
+                d.body = format!("typed {claimed:?}\n\n-- \nAlex");
+                d.body_html = Some("typed<br><img src=\"cid:a@skim.local\">".into());
+                d.quote = claimed;
+                super::update(conn, &d)?;
+                assert_eq!(super::quote(conn, d.id)?, Some(stored.clone()));
+                let back = super::get(conn, d.id)?.unwrap();
+                assert_eq!(back.quote, Some(told.clone()));
+                assert_eq!(back.body, d.body);
+            }
+
+            // "Don't include original", and back: only the switch moves.
+            super::set_quote_on(conn, d.id, false)?;
+            assert_eq!(
+                super::quote(conn, d.id)?,
+                Some(super::Quote {
+                    on: false,
+                    ..stored.clone()
+                })
+            );
+            assert_eq!(
+                super::get(conn, d.id)?.unwrap().quote,
+                Some(super::QuoteState {
+                    on: false,
+                    head: HEAD.into()
+                })
+            );
+            super::update(conn, &d)?;
+            assert!(
+                !super::quote(conn, d.id)?.unwrap().on,
+                "a save does not switch it back on"
+            );
+            super::set_quote_on(conn, d.id, true)?;
+            assert_eq!(super::quote(conn, d.id)?, Some(stored));
+            // On a draft that quotes nothing the switch is a no-op.
+            super::set_quote_on(conn, plain.id, false)?;
+            assert_eq!(super::get(conn, plain.id)?.unwrap().quote, None);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_composer_is_told_of_a_quote_and_cannot_tell_one_back() {
+        let told = super::Draft {
+            id: 1,
+            account_id: "acc1".into(),
+            reply_to_message_id: Some(3),
+            mode: "reply".into(),
+            to: String::new(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: String::new(),
+            body: String::new(),
+            body_html: None,
+            origin_message_id: None,
+            quote: Some(super::QuoteState {
+                on: true,
+                head: HEAD.into(),
+            }),
+        };
+        let json = serde_json::to_value(&told).unwrap();
+        assert_eq!(
+            json["quote"],
+            serde_json::json!({ "on": true, "head": HEAD })
+        );
+        // Only those two: no HTML, no text of the original.
+        assert_eq!(json["quote"].as_object().unwrap().len(), 2);
+
+        // Whatever comes back in that place — the same, HTML, nonsense — is
+        // dropped before it is a draft.
+        for sent in [
+            json.clone(),
+            serde_json::json!({ "id": 1, "accountId": "acc1", "replyToMessageId": null, "mode": "new",
+                "to": "", "cc": "", "bcc": "", "subject": "", "body": "", "bodyHtml": null,
+                "originMessageId": null,
+                "quote": { "on": true, "head": "x", "html": "<script>alert(1)</script>" },
+                "quoteHtml": "<script>alert(1)</script>", "quote_html": "<script>" }),
+            serde_json::json!({ "id": 1, "accountId": "acc1", "replyToMessageId": null, "mode": "new",
+                "to": "", "cc": "", "bcc": "", "subject": "", "body": "", "originMessageId": null,
+                "quote": 42 }),
+            serde_json::json!({ "id": 1, "accountId": "acc1", "replyToMessageId": null, "mode": "new",
+                "to": "", "cc": "", "bcc": "", "subject": "", "body": "", "originMessageId": null }),
+        ] {
+            let draft: super::Draft = serde_json::from_value(sent).unwrap();
+            assert_eq!(draft.quote, None);
+        }
+    }
+
+    #[test]
+    fn a_quote_made_into_text_ends_the_body_and_is_gone_for_good() {
+        let db = db_with_account();
+        db.with(|conn| {
+            let as_html = |text: &str| text.replace('<', "&lt;").replace('\n', "<br>");
+            // A plain body.
+            let d = super::create(
+                conn,
+                "acc1",
+                "reply",
+                Some(3),
+                "",
+                "",
+                "Noted.\n\n-- \nAlex",
+            )?;
+            super::set_quote(conn, d.id, "<p>a &lt; b</p>", QUOTED, HEAD)?;
+            assert_eq!(
+                super::quote_to_text(conn, d.id, as_html)?.as_deref(),
+                Some(QUOTED)
+            );
+            let after = super::get(conn, d.id)?.unwrap();
+            assert_eq!(after.body, format!("Noted.\n\n-- \nAlex{QUOTED}"));
+            assert_eq!(after.body_html, None, "a plain body stays plain");
+            assert_eq!(after.quote, None);
+            assert_eq!(super::quote(conn, d.id)?, None);
+            // Asked again there is nothing to add, and nothing is.
+            assert_eq!(super::quote_to_text(conn, d.id, as_html)?, None);
+            assert_eq!(super::get(conn, d.id)?.unwrap().body, after.body);
+
+            // A body with an image: the text goes into both versions; the
+            // quote's own image leaves the draft, the body's stays.
+            let mut d = super::create(conn, "acc1", "reply", Some(3), "", "", "see:")?;
+            d.body_html = Some("see:<img src=\"cid:mine@skim.local\" alt=\"\">".into());
+            super::update(conn, &d)?;
+            for cid in ["mine@skim.local", "logo@skim.local", "unshown@skim.local"] {
+                crate::db::draft_attachments::add_inline(
+                    conn,
+                    d.id,
+                    "i.png",
+                    "image/png",
+                    cid,
+                    b"png",
+                )?;
+            }
+            crate::db::draft_attachments::add(conn, d.id, "po.pdf", "application/pdf", b"%PDF")?;
+            super::set_quote(
+                conn,
+                d.id,
+                "<p>x</p><img src=\"cid:logo@skim.local\">",
+                QUOTED,
+                HEAD,
+            )?;
+            super::set_quote_on(conn, d.id, false)?;
+            assert_eq!(
+                super::quote_to_text(conn, d.id, as_html)?.as_deref(),
+                Some(QUOTED)
+            );
+            let after = super::get(conn, d.id)?.unwrap();
+            assert_eq!(after.body, format!("see:{QUOTED}"));
+            assert_eq!(
+                after.body_html.as_deref(),
+                Some(
+                    "see:<img src=\"cid:mine@skim.local\" alt=\"\"><br><br>\
+                     On 2026-12-23 09:14, Kiya &lt;kiya@asics.com> wrote:<br>> a &lt; b<br>> c<br>"
+                )
+            );
+            assert_eq!(after.quote, None);
+            assert_eq!(
+                crate::db::draft_attachments::inline_ids(conn, d.id)?,
+                vec![
+                    "mine@skim.local".to_string(),
+                    "unshown@skim.local".to_string()
+                ]
+            );
+            assert_eq!(crate::db::draft_attachments::list(conn, d.id)?.len(), 1);
+            // A quote given to the draft afterwards starts switched on.
+            super::set_quote(conn, d.id, "<p>y</p>", QUOTED, HEAD)?;
+            assert!(super::quote(conn, d.id)?.unwrap().on);
             Ok(())
         })
         .unwrap();

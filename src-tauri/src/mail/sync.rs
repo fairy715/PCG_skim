@@ -2494,6 +2494,11 @@ impl Engine {
             .call(move |conn| crate::db::receipts::draft_receipt(conn, draft_id))
             .await
             .unwrap_or(false);
+        // Fork: the original this reply or forward quotes with its formatting.
+        refs.quote = self
+            .db
+            .call(move |conn| crate::db::drafts::quote(conn, draft_id))
+            .await?;
 
         // A server-backed draft keeps a stable Message-ID so the Sent copy and
         // the draft we're about to remove from the Drafts folder share it.
@@ -2603,7 +2608,7 @@ impl Engine {
                 Ok(smtp::OutgoingRefs {
                     in_reply_to,
                     references,
-                    receipt: false,
+                    ..Default::default()
                 })
             })
             .await
@@ -2633,7 +2638,12 @@ impl Engine {
             return Ok(None); // not a server-backed draft; nothing to write
         };
 
-        let refs = self.outgoing_refs(draft.reply_to_message_id).await?;
+        let mut refs = self.outgoing_refs(draft.reply_to_message_id).await?;
+        // Fork: the original this reply or forward quotes with its formatting.
+        refs.quote = self
+            .db
+            .call(move |conn| crate::db::drafts::quote(conn, draft_id))
+            .await?;
         let attachments = self
             .db
             .call(move |conn| crate::db::draft_attachments::load_for_send(conn, draft_id))

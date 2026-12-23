@@ -157,12 +157,22 @@ pub fn build_message(
 
     builder = builder.subject(&draft.subject);
 
-    if let Some(mid) = message_id {
+    // Every message leaves with an id of its own. Without one the server may
+    // add its own, which this app never learns: the copy kept under Sent has
+    // none, so a reply cannot be matched to it — the reply reminder is never
+    // recorded and a read receipt has nothing to point at. (lettre adds none
+    // unless asked to.)
+    let own_id;
+    let bare = match message_id {
         // lettre uses the given value verbatim (unlike its auto-generated id,
         // which it wraps); our ids are stored bare, so add the angle brackets.
-        let bare = mid.trim_matches(|c| c == '<' || c == '>');
-        builder = builder.message_id(Some(format!("<{bare}>")));
-    }
+        Some(mid) => mid.trim_matches(|c| c == '<' || c == '>'),
+        None => {
+            own_id = new_message_id(&account.email);
+            own_id.as_str()
+        }
+    };
+    builder = builder.message_id(Some(format!("<{bare}>")));
 
     if let Some(irt) = &refs.in_reply_to {
         builder = builder.in_reply_to(irt.clone());
@@ -246,6 +256,22 @@ pub fn build_message(
     }
     .map_err(|e| SkimError::other("send", format!("cannot build message: {e}")))?;
     Ok(message.formatted())
+}
+
+/// A fresh Message-ID, bare: random, at the sender's own mail domain — not at
+/// this computer's name, which is nobody's business outside the building.
+fn new_message_id(sender: &str) -> String {
+    let domain: String = sender
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.trim().to_ascii_lowercase())
+        .filter(|domain| {
+            !domain.is_empty()
+                && domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        })
+        .unwrap_or_else(|| "skim.local".into());
+    format!("{}@{domain}", uuid::Uuid::new_v4().simple())
 }
 
 fn content_type(mime_type: &str) -> ContentType {
@@ -1074,6 +1100,58 @@ mod tests {
             shown.html
         );
         assert!(shown.html.contains("<table "), "{}", shown.html);
+    }
+
+    #[test]
+    fn every_message_leaves_with_an_id_of_its_own() {
+        let build =
+            || build_message(&account(), &draft(), &no_refs(), &[], &[], None, false).unwrap();
+        let (first, second) = (build(), build());
+        let id = crate::db::follow_ups::message_id_of(&first).expect("an id");
+        // Ours to recognise later: random, at the sender's mail domain.
+        let (local, domain) = id.split_once('@').expect("local@domain");
+        assert_eq!(domain, "example.com");
+        assert_eq!(local.len(), 32);
+        assert!(local.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        assert!(
+            String::from_utf8_lossy(&first).contains(&format!("Message-ID: <{id}>\r\n")),
+            "{}",
+            String::from_utf8_lossy(&first)
+        );
+        // Exactly one such header, and a different id the next time.
+        assert_eq!(
+            String::from_utf8_lossy(&first)
+                .matches("Message-ID:")
+                .count(),
+            1
+        );
+        assert_ne!(Some(id), crate::db::follow_ups::message_id_of(&second));
+        // An id that was given is kept, not replaced.
+        let given = build_message(
+            &account(),
+            &draft(),
+            &no_refs(),
+            &[],
+            &[],
+            Some("<kept@example.com>"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::db::follow_ups::message_id_of(&given).as_deref(),
+            Some("kept@example.com")
+        );
+        // An address with nothing usable after the @ still gets an id.
+        for (sender, domain) in [
+            ("me@Example.COM", "example.com"),
+            ("nobody", "skim.local"),
+            ("a@b c", "skim.local"),
+        ] {
+            assert!(
+                new_message_id(sender).ends_with(&format!("@{domain}")),
+                "{sender}"
+            );
+        }
     }
 
     #[test]

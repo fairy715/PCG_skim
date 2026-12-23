@@ -301,8 +301,11 @@ pub fn get_attachment_by_cid(
     content_id: &str,
 ) -> rusqlite::Result<Option<AttachmentFile>> {
     conn.query_row(
+        // Content ids are compared without regard to case: the address the
+        // reading pane asks by is lower-cased on its way through the cleaner,
+        // while Outlook writes its ids with capitals (`…@01DC7310.8A2B3C40`).
         "SELECT filename, mime_type, cache_path FROM attachments
-         WHERE message_id = ?1 AND content_id = ?2",
+         WHERE message_id = ?1 AND content_id = ?2 COLLATE NOCASE",
         params![message_pk, content_id],
         |r| {
             Ok(AttachmentFile {
@@ -775,6 +778,61 @@ mod held_op_tests {
             assert_eq!(cancel_held_op(conn, op, "send")?, None);
             assert_eq!(due(conn), Some(op), "still queued for the engine");
             Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cid_tests {
+    use super::*;
+    use crate::db::Db;
+
+    /// The whole way an inline picture is asked for: the cleaner writes the
+    /// address, the protocol handler reads it back, the row is looked up.
+    #[test]
+    fn a_picture_is_found_whatever_case_its_id_was_written_in() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a1', 'me@example.com', 'custom', 'imap.example.com', 'smtp.example.com', 0);
+                 INSERT INTO folders (id, account_id, imap_name, role, display_name, unread_count,
+                                      sort_order)
+                 VALUES (1, 'a1', 'INBOX', 'inbox', 'Inbox', 0, 0);
+                 INSERT INTO messages (id, account_id, folder_id, uid, date, is_read, is_starred,
+                                       has_attachments, body_state)
+                 VALUES (7, 'a1', 1, 1, 0, 0, 0, 1, 1);
+                 INSERT INTO attachments (message_id, part_id, filename, mime_type, size,
+                                          content_id, is_inline, cache_path)
+                 VALUES (7, '2', 'image001.png', 'image/png', 3,
+                         'image001.png@01DC7310.8A2B3C40', 1, '/cache/image001.png');",
+            )?;
+            // As Outlook writes it: capitals in the id.
+            let shown = crate::mail::sanitize::sanitize_email_html(
+                r#"<p><img src="cid:image001.png@01DC7310.8A2B3C40"></p>"#,
+                7,
+                false,
+            )
+            .html;
+            let address = shown
+                .split("http://skim-cid.localhost/")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .expect("an address for the picture");
+            let Some(crate::CidTarget::Message(message, content_id)) = crate::cid_target(address)
+            else {
+                panic!("not a message's picture: {address}");
+            };
+            let found = get_attachment_by_cid(conn, message, &content_id)?;
+            assert_eq!(
+                found.and_then(|f| f.cache_path).as_deref(),
+                Some("/cache/image001.png"),
+                "asked for as {content_id}"
+            );
+            // Another message's picture is still not this one's.
+            assert!(get_attachment_by_cid(conn, 8, &content_id)?.is_none());
+            Ok::<_, rusqlite::Error>(())
         })
         .unwrap();
     }

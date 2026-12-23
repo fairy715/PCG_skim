@@ -32,7 +32,11 @@
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE3NEJCOTRBQzA5MzhGNDgKUldSSWo1UEFTcmxMcDlqNzhCaDFRS3dybGtHREhOV3ZIbEt1MnpzSU9jVGhuQy9Fb3NGZzFQNFgK",
-      "endpoints": ["https://github.com/fairy715/pcg_skim/releases/latest/download/latest.json"],
+      "endpoints": [
+        "https://github.com/fairy715/pcg_skim/releases/latest/download/latest.json",
+        "http://pi.pci.co.id/shiba/latest.json"
+      ],
+      "dangerousInsecureTransportProtocol": true,
       "windows": {
         "installMode": "quiet"
       }

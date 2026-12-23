@@ -3,7 +3,7 @@
 //! sandboxed iframe with a strict CSP.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -390,20 +390,205 @@ fn keep_spaces(text: &str, mut line_start: bool) -> String {
     out
 }
 
+macro_rules! outgoing_font {
+    () => {
+        "font-family:'Segoe UI','Microsoft JhengHei','Microsoft YaHei',Arial,sans-serif;font-size:14px"
+    };
+}
+
+/// The look of a message with an HTML body: the font every part of it is
+/// written in.
+const OUTGOING_FONT: &str = outgoing_font!();
+
+/// What a pasted table carries on its `<table>`: nothing of its own. The
+/// font is said again because some mail programs do not pass the one on the
+/// block around a table down into its cells.
+const OUTGOING_TABLE_STYLE: &str = concat!("border-collapse:collapse;", outgoing_font!());
+
+/// A CSS length a table may use: a number and a unit, a percentage, or zero.
+fn table_length_ok(token: &str) -> bool {
+    const UNITS: [&str; 11] = [
+        "px", "pt", "rem", "em", "ex", "ch", "cm", "mm", "in", "pc", "%",
+    ];
+    if token.is_empty() || token.len() > 12 {
+        return false;
+    }
+    let Some(number) = UNITS.iter().find_map(|unit| token.strip_suffix(unit)) else {
+        return token == "0";
+    };
+    let digits = number.bytes().filter(u8::is_ascii_digit).count();
+    let dots = number.bytes().filter(|b| *b == b'.').count();
+    digits > 0 && dots <= 1 && digits + dots == number.len()
+}
+
+/// A colour a table may use: `#rgb`, `#rrggbb`, a plain name, or `rgb()` /
+/// `rgba()` of numbers. Nothing else that has a bracket in it.
+fn table_colour_ok(token: &str) -> bool {
+    if let Some(hex) = token.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some(inside) = token
+        .strip_prefix("rgba(")
+        .or_else(|| token.strip_prefix("rgb("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let numbers: Vec<&str> = inside.split(',').map(str::trim).collect();
+        return matches!(numbers.len(), 3 | 4)
+            && numbers.iter().all(|n| {
+                let n = n.strip_suffix('%').unwrap_or(n);
+                !n.is_empty()
+                    && n.len() <= 6
+                    && n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && n.bytes().any(|b| b.is_ascii_digit())
+            });
+    }
+    (3..=24).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// Split a value at its spaces, a bracketed group staying whole.
+fn table_tokens(value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (i, c) in value.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if c.is_whitespace() && depth == 0 {
+            if let Some(from) = start.take() {
+                out.push(&value[from..i]);
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(from) = start {
+        out.push(&value[from..]);
+    }
+    out
+}
+
+/// Whether `value` is something `property` may say in a table that is sent.
+/// Each property has its own short grammar; what does not fit is dropped.
+fn table_value_ok(property: &str, value: &str) -> bool {
+    let tokens = table_tokens(value);
+    let all = |ok: fn(&str) -> bool, most: usize| {
+        (1..=most).contains(&tokens.len()) && tokens.iter().all(|t| ok(t))
+    };
+    match property {
+        "color" | "background-color" => tokens.len() == 1 && table_colour_ok(tokens[0]),
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => all(
+            |t| {
+                matches!(
+                    t,
+                    "thin"
+                        | "medium"
+                        | "thick"
+                        | "none"
+                        | "hidden"
+                        | "solid"
+                        | "dashed"
+                        | "dotted"
+                        | "double"
+                        | "groove"
+                        | "ridge"
+                        | "inset"
+                        | "outset"
+                ) || table_length_ok(t)
+                    || table_colour_ok(t)
+            },
+            3,
+        ),
+        "font-weight" => all(
+            |t| {
+                matches!(t, "normal" | "bold" | "bolder" | "lighter")
+                    || (t.len() == 3 && t.ends_with("00") && t.as_bytes()[0].is_ascii_digit())
+            },
+            1,
+        ),
+        "font-style" => all(|t| matches!(t, "normal" | "italic" | "oblique"), 1),
+        "text-decoration" => all(
+            |t| matches!(t, "none" | "underline" | "line-through" | "overline"),
+            3,
+        ),
+        "text-align" => all(
+            |t| matches!(t, "left" | "right" | "center" | "justify" | "start" | "end"),
+            1,
+        ),
+        "vertical-align" => all(|t| matches!(t, "top" | "middle" | "bottom" | "baseline"), 1),
+        "width" => all(|t| t == "auto" || table_length_ok(t), 1),
+        "padding" => all(table_length_ok, 4),
+        _ => false,
+    }
+}
+
+/// The `style` of a cell, a column or a stretch of text inside a pasted
+/// table, reduced to what such a table may say: lines, fill and text colour,
+/// bold, italic, underline and strike, alignment, a width, the padding.
+///
+/// Everything else goes — `position`, `behavior`, `background` and its
+/// images, fonts, sizes. So does any declaration whose value has in it a
+/// backslash (CSS reads `\75rl(` as `url(`), a comment, `@`, a quote,
+/// `url(`, `expression(` or `!important`; and what is left must still fit
+/// the property's own grammar, which has no room for a bracket other than
+/// `rgb()` of numbers.
+fn table_style(value: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    for decl in value.split(';') {
+        let Some((property, val)) = decl.split_once(':') else {
+            continue;
+        };
+        let property = property.trim().to_ascii_lowercase();
+        let val = val.trim().to_ascii_lowercase();
+        if val.is_empty()
+            || val.len() > 80
+            || !val.is_ascii()
+            || val.contains(['\\', '@', '"', '\'', '<', '>', '{', '}', '!'])
+            || val.contains("/*")
+            || val.contains("*/")
+            || val.contains("url(")
+            || val.contains("expression(")
+            || val.contains("import")
+        {
+            continue;
+        }
+        if table_value_ok(&property, &val) {
+            kept.push(format!("{property}:{val}"));
+        }
+    }
+    (!kept.is_empty()).then(|| kept.join(";"))
+}
+
+/// The name of a serialized tag: `td` for `<td style="…">` and for `</td>`.
+fn tag_name(tag: &str) -> &str {
+    let name = tag.trim_start_matches('<').trim_start_matches('/');
+    let end = name
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(name.len());
+    &name[..end]
+}
+
 /// Clean the HTML body of a draft before it is sent, and wrap it into a
 /// complete document.
 ///
 /// The composer's HTML is not trusted any more than a stranger's: this is the
-/// last stop before it leaves under the user's name. The allow-list is far
+/// last stop before it leaves under the user's name, and it stands on its
+/// own, whatever the composer did or did not clean. The allow-list is far
 /// narrower than the one for reading mail — only what the composer itself
-/// writes: text, line breaks, plain blocks and images.
+/// writes: text, line breaks, plain blocks, images, and pasted tables.
 ///
-/// * Scripts, styles, event handlers, frames, forms, links and every
-///   attribute but an image's `src`/`alt` are dropped.
+/// * Scripts, styles, event handlers, frames, forms and every attribute not
+///   named below are dropped.
 /// * An `<img>` survives only when it points at `cid:` + one of `own_images`
 ///   (the content ids of the images staged on this very draft). Anything else
 ///   — a remote address (pasted web content is full of tracking pixels),
 ///   `data:`, a content id from somewhere else — is removed with its tag.
+/// * A table keeps its rows, cells and columns, `colspan`/`rowspan`, and on
+///   cells and columns a `style` cut down by [`table_style`]. Inside a table
+///   — and nowhere else — bold, italic, underline, strike, coloured text and
+///   links to `http`, `https` and `mailto` addresses are kept as well.
 ///
 /// `None` when nothing is left to send as HTML, or when the markup has a
 /// shape that would cost the parser minutes (see `html_budget`): the message
@@ -414,9 +599,27 @@ pub fn outgoing_html(html: &str, own_images: &[&str]) -> Option<OutgoingHtml> {
     }
     let own: HashSet<String> = own_images.iter().map(|id| id.to_string()).collect();
 
+    // The library's own defaults allow a good many attributes (`title`,
+    // `lang`, `align`, `width`, …) on the tags it knows: name every one that
+    // is allowed here instead.
+    let attributes: HashMap<&str, HashSet<&str>> = [
+        ("img", ["src", "alt"].into()),
+        ("td", ["colspan", "rowspan", "style"].into()),
+        ("th", ["colspan", "rowspan", "style"].into()),
+        ("col", ["style"].into()),
+        ("span", ["style"].into()),
+        ("a", ["href"].into()),
+    ]
+    .into();
     let mut builder = ammonia::Builder::empty();
     builder
-        .tags(["br", "div", "p", "img"].into())
+        .tags(
+            [
+                "br", "div", "p", "img", "table", "colgroup", "col", "thead", "tbody", "tfoot",
+                "tr", "td", "th", "b", "i", "u", "s", "span", "a",
+            ]
+            .into(),
+        )
         .clean_content_tags(
             [
                 "script", "style", "svg", "math", "head", "title", "iframe", "object", "embed",
@@ -424,23 +627,44 @@ pub fn outgoing_html(html: &str, own_images: &[&str]) -> Option<OutgoingHtml> {
             ]
             .into(),
         )
-        .add_tag_attributes("img", ["src", "alt"])
-        .url_schemes(["cid"].into())
+        .generic_attributes(HashSet::new())
+        .tag_attributes(attributes)
+        // `cid` for the images; the rest for links in a table. Where each
+        // may be used is decided in the filter below.
+        .url_schemes(["cid", "http", "https", "mailto"].into())
         .url_relative(ammonia::UrlRelative::Deny)
+        .link_rel(Some("noopener noreferrer"))
         // Mail programs that honour it keep a wide screenshot inside the
         // reader's window; the rest show it at its own size.
         .set_tag_attribute_value("img", "style", "max-width:100%;height:auto")
-        .attribute_filter(move |element, attribute, value| {
-            if element == "img" && attribute == "src" {
-                let value = value.trim();
-                let id = value
-                    .get(..4)
-                    .filter(|scheme| scheme.eq_ignore_ascii_case("cid:"))
-                    .map(|_| value[4..].trim())?;
-                return own.contains(id).then(|| Cow::Owned(format!("cid:{id}")));
-            }
-            Some(Cow::Borrowed(value))
-        });
+        .set_tag_attribute_value("table", "style", OUTGOING_TABLE_STYLE)
+        .attribute_filter(
+            move |element, attribute, value| match (element, attribute) {
+                ("img", "src") => {
+                    let value = value.trim();
+                    let id = value
+                        .get(..4)
+                        .filter(|scheme| scheme.eq_ignore_ascii_case("cid:"))
+                        .map(|_| value[4..].trim())?;
+                    own.contains(id).then(|| Cow::Owned(format!("cid:{id}")))
+                }
+                ("a", "href") => {
+                    let lower = value.trim().to_ascii_lowercase();
+                    (lower.starts_with("http://")
+                        || lower.starts_with("https://")
+                        || lower.starts_with("mailto:"))
+                    .then_some(Cow::Borrowed(value))
+                }
+                ("td" | "th" | "col" | "span", "style") => table_style(value).map(Cow::Owned),
+                ("td" | "th", "colspan" | "rowspan") => value
+                    .trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| (1..=1000).contains(n))
+                    .map(|n| Cow::Owned(n.to_string())),
+                _ => Some(Cow::Borrowed(value)),
+            },
+        );
     let clean = builder.clean(html).to_string();
 
     let mut body = String::with_capacity(clean.len());
@@ -449,6 +673,11 @@ pub fn outgoing_html(html: &str, own_images: &[&str]) -> Option<OutgoingHtml> {
     let mut line_start = true;
     // Whether anything a reader would see is left: a word or an image.
     let mut anything = false;
+    // How many tables the walk is inside of, and whether it met any.
+    let mut tables = 0usize;
+    let mut any_table = false;
+    // The links that are open: whether each was kept.
+    let mut links: Vec<bool> = Vec::new();
     for piece in pieces(&clean) {
         match piece {
             Piece::Tag(tag) if tag.starts_with("<img") => {
@@ -469,13 +698,49 @@ pub fn outgoing_html(html: &str, own_images: &[&str]) -> Option<OutgoingHtml> {
                 anything = true;
             }
             Piece::Tag(tag) => {
+                let closing = tag.starts_with("</");
+                match tag_name(tag) {
+                    "table" if closing => tables = tables.saturating_sub(1),
+                    "table" => {
+                        tables += 1;
+                        any_table = true;
+                    }
+                    // Formatting belongs to a pasted table. Typed text has
+                    // none, so none is let through around it.
+                    "b" | "i" | "u" | "s" | "span" if tables == 0 => continue,
+                    "a" if closing => {
+                        if !links.pop().unwrap_or(false) {
+                            continue;
+                        }
+                    }
+                    "a" => {
+                        // One that lost its address is not a link.
+                        let keep = tables > 0 && tag.contains(" href=\"");
+                        links.push(keep);
+                        if !keep {
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
                 body.push_str(tag);
                 line_start = true;
             }
             Piece::Text(text) => {
-                // No `<a>` gets through the allow-list, so an address in the
-                // text is never already inside a link.
-                body.push_str(&linkify(&keep_spaces(text, line_start)));
+                let linked = links.iter().any(|kept| *kept);
+                if tables > 0 {
+                    // A table's text is laid out by its cells: spaces are
+                    // left to HTML (a hard space between rows would be
+                    // thrown out of the table by whatever reads it), and
+                    // what is a link already is not made one twice.
+                    if linked {
+                        body.push_str(text);
+                    } else {
+                        body.push_str(&linkify(text));
+                    }
+                } else {
+                    body.push_str(&linkify(&keep_spaces(text, line_start)));
+                }
                 line_start = false;
                 anything |= !text.trim().is_empty();
             }
@@ -484,13 +749,19 @@ pub fn outgoing_html(html: &str, own_images: &[&str]) -> Option<OutgoingHtml> {
     if !anything {
         return None;
     }
+    // Said once more for the cells themselves, for the mail programs that
+    // take a table's font from neither the block around it nor the table.
+    let head_style = if any_table {
+        format!("<style>table,td,th{{{OUTGOING_FONT}}}</style>")
+    } else {
+        String::new()
+    };
     // A plain default look, on a block of its own: mail programs that ignore
     // a style on <body> still honour it here.
     let html = format!(
         "<!DOCTYPE html>\r\n<html><head><meta http-equiv=\"Content-Type\" \
-         content=\"text/html; charset=utf-8\"></head>\r\n<body><div \
-         style=\"font-family:'Segoe UI','Microsoft JhengHei','Microsoft YaHei',Arial,sans-serif;\
-         font-size:14px\">{body}</div></body></html>\r\n"
+         content=\"text/html; charset=utf-8\">{head_style}</head>\r\n<body><div \
+         style=\"{OUTGOING_FONT}\">{body}</div></body></html>\r\n"
     );
     Some(OutgoingHtml { html, images })
 }
@@ -730,7 +1001,7 @@ mod tests {
              <link rel=\"stylesheet\" href=\"https://evil.example/s.css\">\
              <p style=\"background:url(https://evil.example/b.png)\" onmouseover=\"x()\">styled</p>\
              <svg><script>alert(5)</script></svg><object data=\"x\"></object>\
-             <b>bold</b><table><tr><td>cell</td></tr></table>after"
+             <b>bold</b> <i>it</i> <u>un</u> <s>st</s> <span style=\"color:red\">red</span>after"
         ));
         let html = &out.html;
         for gone in [
@@ -760,6 +1031,10 @@ mod tests {
             "class=",
             "id=",
             "<b>",
+            "<i>",
+            "<u>",
+            "<s>",
+            "<span",
             "<table",
             "<td",
         ] {
@@ -771,9 +1046,7 @@ mod tests {
             "click",
             "link",
             "<p>styled</p>",
-            "bold",
-            "cell",
-            "after",
+            "bold it un st redafter",
         ] {
             assert!(html.contains(kept), "{kept} was lost from {html}");
         }
@@ -829,6 +1102,376 @@ mod tests {
         assert!(outgoing_html("  <script>alert(1)</script> ", &[SHOT]).is_none());
         assert!(outgoing_html("<img src=\"https://tracker.example/p.gif\">", &[SHOT]).is_none());
         assert!(outgoing_html(&"<div>".repeat(5000), &[SHOT]).is_none());
+    }
+
+    /// What the composer writes for a pasted table (lib/tableClean.ts): a
+    /// header row with a fill, a merged cell, two lines in a cell, formatted
+    /// words and two links.
+    const TABLE: &str = "<table style=\"border-collapse:collapse\"><colgroup>\
+        <col style=\"width:90pt\"><col style=\"width:48pt\"><col></colgroup><tbody>\
+        <tr><th style=\"border:0.5pt solid #000000;background-color:#ffff00;color:black;\
+        text-align:center;vertical-align:bottom;width:90pt;padding:3px 6px\">Item</th>\
+        <td colspan=\"2\" style=\"border-top:1.5pt double #000000;border-right:thin dashed red;\
+        background-color:#ddebf7;font-weight:bold;font-style:italic;\
+        text-decoration:underline line-through;text-align:right;padding:3px 6px\">Qty &amp; unit</td></tr>\
+        <tr><td rowspan=\"2\" style=\"border:1px solid #cccccc;vertical-align:top;padding:3px 6px\">\
+        Outsole<br>GEL-KAYANO 31</td>\
+        <td style=\"border:1px solid #cccccc;padding:3px 6px\"><b>1,200</b> <i>pair</i> \
+        <u>net</u> <s>gross</s> <span style=\"color:#c00000;background-color:#ffff00\">late</span></td>\
+        <td style=\"border:1px solid #cccccc;padding:3px 6px\">\
+        <a href=\"https://example.com/po/4411?a=1&amp;b=2\">PO 4411</a> \
+        <a href=\"mailto:kiya@asics.com\">Kiya</a></td></tr>\
+        <tr><td style=\"border:1px solid #cccccc;padding:3px 6px\">x</td>\
+        <td style=\"border:1px solid #cccccc;padding:3px 6px\"></td></tr></tbody></table>";
+
+    #[test]
+    fn outgoing_html_keeps_a_pasted_table() {
+        let out = sent(&format!("Hi Kiya,<br>{TABLE}<br>Thanks"));
+        let html = &out.html;
+        for kept in [
+            "Hi Kiya,<br><table style=\"border-collapse:collapse;font-family:",
+            "<colgroup><col style=\"width:90pt\"><col style=\"width:48pt\"><col></colgroup><tbody><tr>",
+            "<th style=\"border:0.5pt solid #000000;background-color:#ffff00;color:black;\
+             text-align:center;vertical-align:bottom;width:90pt;padding:3px 6px\">Item</th>",
+            "<td colspan=\"2\" style=\"border-top:1.5pt double #000000;border-right:thin dashed red;\
+             background-color:#ddebf7;font-weight:bold;font-style:italic;\
+             text-decoration:underline line-through;text-align:right;padding:3px 6px\">Qty &amp; unit</td>",
+            "<td rowspan=\"2\" style=\"border:1px solid #cccccc;vertical-align:top;padding:3px 6px\">",
+            "Outsole<br>GEL-KAYANO 31</td>",
+            "<b>1,200</b> <i>pair</i> <u>net</u> <s>gross</s> \
+             <span style=\"color:#c00000;background-color:#ffff00\">late</span>",
+            "<a href=\"https://example.com/po/4411?a=1&amp;b=2\" rel=\"noopener noreferrer\">PO 4411</a>",
+            "<a href=\"mailto:kiya@asics.com\" rel=\"noopener noreferrer\">Kiya</a>",
+            "</tbody></table><br>Thanks</div></body></html>",
+        ] {
+            assert!(html.contains(kept), "{kept} was lost from {html}");
+        }
+        assert!(out.images.is_empty());
+        // The message's font is said for the cells too, in the head and on
+        // the table: not every mail program hands it down into a table.
+        assert!(
+            html.contains("</head>") && html.contains("<style>table,td,th{font-family:"),
+            "{html}"
+        );
+        assert_eq!(html.matches("font-size:14px").count(), 3, "{html}");
+        // Nothing in a table is padded with hard spaces or linked by us: its
+        // cells lay the text out, and its links are its own.
+        assert!(!html.contains("&nbsp;"), "{html}");
+        assert_eq!(html.matches("<a ").count(), 2, "{html}");
+        // A body without a table is wrapped exactly as it was before tables:
+        // no style element, nothing else new.
+        assert_eq!(
+            sent("just words").html,
+            "<!DOCTYPE html>\r\n<html><head><meta http-equiv=\"Content-Type\" \
+             content=\"text/html; charset=utf-8\"></head>\r\n<body><div \
+             style=\"font-family:'Segoe UI','Microsoft JhengHei','Microsoft YaHei',Arial,sans-serif;\
+             font-size:14px\">just words</div></body></html>\r\n"
+        );
+    }
+
+    #[test]
+    fn outgoing_html_takes_everything_else_out_of_a_table() {
+        let out = sent(
+            "<table id=\"t\" class=\"grid\" border=\"1\" width=\"9999\" bgcolor=\"red\" \
+             background=\"https://evil.example/bg.png\" onclick=\"alert(1)\" \
+             style=\"position:fixed;top:0;behavior:url(https://evil.example/x.htc)\">\
+             <caption>cap</caption>\
+             <tr onmouseover=\"alert(2)\" style=\"background:url(https://evil.example/tr.png)\">\
+             <td class=\"c\" id=\"i\" title=\"tip\" align=\"right\" height=\"900\" bgcolor=\"#ff0000\" \
+             colspan=\"70000\" rowspan=\"-1\" onclick=\"alert(3)\">one\
+             <script>alert(4)</script><style>td{background:url(https://evil.example/s.png)}</style>\
+             <img src=\"https://evil.example/pixel.gif\"><img src=\"data:image/png;base64,AAAA\">\
+             <img src=\"cid:not-mine@x\"><iframe src=\"https://evil.example/f\">framed</iframe>\
+             <svg onload=\"alert(5)\"><script>alert(6)</script></svg>\
+             <form action=\"https://evil.example/p\"><input value=\"v\"></form></td>\
+             <td><a href=\"javascript:alert(7)\" onclick=\"alert(8)\">js</a> \
+             <a href=\"data:text/html,x\">data</a> <a href=\"//evil.example/rel\">rel</a> \
+             <a href=\"ftp://evil.example/f\">ftp</a> <a name=\"n\">anchor</a> \
+             <a href=\"HTTPS://ok.example/\" target=\"_blank\" style=\"color:red\">ok</a> \
+             <font color=\"red\" face=\"x\">font</font> <span class=\"s\" onclick=\"x()\">span</span></td></tr>\
+             </table>",
+        );
+        let html = &out.html;
+        for gone in [
+            "script",
+            "alert",
+            "onclick",
+            "onmouseover",
+            "onload",
+            "evil.example",
+            "url(",
+            "position",
+            "behavior",
+            "javascript",
+            "data:",
+            "ftp:",
+            "not-mine",
+            "<img",
+            "<iframe",
+            "framed",
+            "<svg",
+            "<form",
+            "<input",
+            "<font",
+            "<caption",
+            "class=",
+            "id=",
+            "title=",
+            "align=",
+            "height=",
+            "width=",
+            "border=",
+            "bgcolor",
+            "background=",
+            "target=",
+            "name=",
+            "colspan",
+            "rowspan",
+            "color:red",
+        ] {
+            assert!(!html.contains(gone), "{gone} survived in {html}");
+        }
+        // The one style element is ours, in the head.
+        assert_eq!(html.matches("<style").count(), 1, "{html}");
+        for kept in [
+            "<td>one",
+            "<td>js data rel ftp anchor ",
+            "<a href=\"HTTPS://ok.example/\" rel=\"noopener noreferrer\">ok</a>",
+            "font <span>span</span></td>",
+            "cap",
+        ] {
+            assert!(html.contains(kept), "{kept} was lost from {html}");
+        }
+    }
+
+    #[test]
+    fn table_styles_keep_only_what_a_table_may_say() {
+        // Every declaration a pasted table is allowed.
+        let fine = "border:0.5pt solid #000000;border-top:1px dashed red;border-right:thin dotted #abc;\
+                    border-bottom:medium double rgb(1, 2, 3);border-left:none;background-color:#ffff00;\
+                    color:rgba(0,0,0,0.5);font-weight:bold;font-style:italic;\
+                    text-decoration:underline line-through;text-align:center;vertical-align:middle;\
+                    width:48pt;padding:3px 6px";
+        assert_eq!(table_style(fine).as_deref(), Some(fine));
+        assert_eq!(
+            table_style(" COLOR : Red ; Width:50% ;font-weight:700; padding: 0 .5em 1px 2pt ")
+                .as_deref(),
+            Some("color:red;width:50%;font-weight:700;padding:0 .5em 1px 2pt")
+        );
+        assert_eq!(
+            table_style("width:1.5rem;padding:0.25em 1ex 2ch 3mm").as_deref(),
+            Some("width:1.5rem;padding:0.25em 1ex 2ch 3mm")
+        );
+
+        // Each of these is dropped whole; the declaration beside it stays.
+        for bad in [
+            // loads something
+            "background-color:url(https://evil.example/a.png)",
+            "background:url(https://evil.example/a.png)",
+            "background:#fff url(https://evil.example/a.png)",
+            "background-image:url(https://evil.example/a.png)",
+            "border:1px solid url(https://evil.example/a.png)",
+            "color:image-set('https://evil.example/a.png' 1x)",
+            "width:attr(data-x url)",
+            "list-style:url(https://evil.example/a.png)",
+            "-moz-binding:url(https://evil.example/x.xml#x)",
+            "behavior:url(https://evil.example/x.htc)",
+            // runs something
+            "color:expression(alert(1))",
+            "width:expression(alert(1))",
+            "width:EXPRESSION(alert(1))",
+            // the same, hidden from a substring check
+            r"color:\75rl(https://evil.example/a.png)",
+            r"border:1px solid \75 rl(https://evil.example/a.png)",
+            r"color:\72 ed",
+            r"wid\74h:10px",
+            "color:url/**/(https://evil.example/a.png)",
+            "color:red/* comment */",
+            "color:/**/red",
+            "col/**/or:red",
+            "@import url(https://evil.example/a.css)",
+            "@import 'https://evil.example/a.css'",
+            "color:@import",
+            "color:red !important",
+            "color:\"red\"",
+            "color:'red'",
+            "color:var(--x)",
+            "width:calc(100% - 1px)",
+            "color:rgb(url(x))",
+            "color:rgb(1,2)",
+            // moves, hides or resizes what is around it
+            "position:fixed",
+            "position:absolute;top:0;left:0",
+            "display:none",
+            "float:left",
+            "z-index:9999",
+            "margin:-100px",
+            "height:9999px",
+            "min-width:9999px",
+            "opacity:0",
+            "visibility:hidden",
+            "overflow:hidden",
+            "white-space:nowrap",
+            "line-height:0",
+            "transform:scale(100)",
+            // not the message's own look
+            "font-family:Comic Sans MS",
+            "font-size:72px",
+            "font:72px serif",
+            // right property, wrong value
+            "width:1e9px",
+            "width:10",
+            "width:-10px",
+            "width:10px 20px",
+            "padding:1px 2px 3px 4px 5px",
+            "border:1px solid red red",
+            "font-weight:1000",
+            "text-align:-webkit-center",
+            "vertical-align:-9999px",
+            "color:#12345",
+            "color:rgb(１,２,３)",
+            "color:",
+            "color",
+        ] {
+            assert_eq!(
+                table_style(&format!("{bad};text-align:left")).as_deref(),
+                Some("text-align:left"),
+                "{bad}"
+            );
+            assert_eq!(table_style(bad), None, "{bad}");
+        }
+
+        assert_eq!(
+            table_style("color:red;@import url(https://evil.example/a.css);}td{color:blue")
+                .as_deref(),
+            Some("color:red")
+        );
+
+        // And through the whole cleaner, on each element that may carry one.
+        let out = sent(
+            "<table><colgroup><col style=\"width:48pt;position:fixed\"></colgroup><tr>\
+             <td style=\"color:red;background:url(https://evil.example/a.png);position:absolute\">a\
+             <span style=\"color:expression(alert(1));background-color:#ffff00\">b</span></td>\
+             <th style=\"border:1px solid \\75rl(x);padding:3px 6px\">c</th>\
+             <td style=\"background-color:url(x)\">d</td></tr></table>",
+        );
+        let html = &out.html;
+        for kept in [
+            "<col style=\"width:48pt\">",
+            "<td style=\"color:red\">a",
+            "<span style=\"background-color:#ffff00\">b</span>",
+            "<th style=\"padding:3px 6px\">c</th>",
+            "<td>d</td>",
+        ] {
+            assert!(html.contains(kept), "{kept} was lost from {html}");
+        }
+        for gone in ["url(", "expression", "position", "evil.example", "\\"] {
+            assert!(!html.contains(gone), "{gone} survived in {html}");
+        }
+    }
+
+    #[test]
+    fn outgoing_html_formats_only_inside_a_table() {
+        let out = sent(
+            "<b>out</b> <a href=\"https://ok.example/out\">link out</a> \
+             <span style=\"color:red\">red out</span>\
+             <b><table><tr><td><b>in</b> <a href=\"https://ok.example/in\">link in</a></td>\
+             <td><table><tr><td><i>deep</i></td></tr></table></td></tr></table></b> <i>after</i>",
+        );
+        let html = &out.html;
+        assert_eq!(html.matches("<b>").count(), 1, "{html}");
+        assert_eq!(html.matches("</b>").count(), 1, "{html}");
+        assert!(html.contains("<td><b>in</b> "), "{html}");
+        assert!(html.contains("<i>deep</i>"), "{html}");
+        assert!(!html.contains("<i>after"), "{html}");
+        assert!(!html.contains("<span"), "{html}");
+        // The address typed outside is text; the one in the cell is a link.
+        assert!(html.contains("out link out red out"), "{html}");
+        assert_eq!(html.matches("<a ").count(), 1, "{html}");
+        assert!(
+            html.contains(
+                "<a href=\"https://ok.example/in\" rel=\"noopener noreferrer\">link in</a>"
+            ),
+            "{html}"
+        );
+        assert_eq!(html.matches("<table").count(), 2, "{html}");
+        assert_eq!(html.matches("</table>").count(), 2, "{html}");
+    }
+
+    #[test]
+    fn outgoing_html_links_an_address_in_a_cell_once() {
+        let out = sent(
+            "see https://example.com/out  now<br>\
+             <table>\n  <tr>\n    <td>a  b   c</td>\n    \
+             <td><a href=\"https://example.com/a\">https://example.com/a</a></td>\n    \
+             <td>plain https://example.com/b.</td>\n    \
+             <td><a href=\"https://example.com/c\"><b>https://example.com/c</b> c</a> https://example.com/d</td>\n  \
+             </tr>\n</table>\n  after  it",
+        );
+        let html = &out.html;
+        // Outside the table: as typed text always was.
+        assert!(
+            html.contains(
+                "see <a href=\"https://example.com/out\" rel=\"noopener noreferrer\">\
+                 https://example.com/out</a> &nbsp;now<br>"
+            ),
+            "{html}"
+        );
+        // A link that is one already is left exactly as it is.
+        assert!(
+            html.contains(
+                "<td><a href=\"https://example.com/a\" rel=\"noopener noreferrer\">\
+                 https://example.com/a</a></td>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<a href=\"https://example.com/c\" rel=\"noopener noreferrer\">\
+                 <b>https://example.com/c</b> c</a> \
+                 <a href=\"https://example.com/d\" rel=\"noopener noreferrer\">https://example.com/d</a>"
+            ),
+            "{html}"
+        );
+        // A bare address in a cell becomes one, once.
+        assert!(
+            html.contains(
+                "<td>plain <a href=\"https://example.com/b\" rel=\"noopener noreferrer\">\
+                 https://example.com/b</a>.</td>"
+            ),
+            "{html}"
+        );
+        for (address, times) in [("/out", 2), ("/a", 2), ("/b", 2), ("/c", 2), ("/d", 2)] {
+            assert_eq!(
+                html.matches(&format!("https://example.com{address}"))
+                    .count(),
+                times,
+                "{address} in {html}"
+            );
+        }
+        assert_eq!(html.matches("<a ").count(), 5, "{html}");
+        assert_eq!(html.matches("</a>").count(), 5, "{html}");
+        // Spaces in and between cells are left to the table.
+        assert!(html.contains("<td>a  b   c</td>"), "{html}");
+        let table = &html[html.find("<table").unwrap()..html.find("</table>").unwrap()];
+        assert!(!table.contains("&nbsp;"), "{table}");
+        // After it, typed spacing is kept again.
+        assert!(html.contains("after &nbsp;it"), "{html}");
+    }
+
+    #[test]
+    fn outgoing_html_carries_a_table_and_an_image_together() {
+        let out = sent(&format!(
+            "see:<br><img src=\"cid:{SHOT}\" alt=\"\"><br>{TABLE}\
+             <table><tr><td><img src=\"cid:{SHOT}\"><img src=\"https://tracker.example/p.gif\">in a cell</td>\
+             <td>2</td></tr></table>"
+        ));
+        assert_eq!(out.images, vec![SHOT.to_string()]);
+        assert_eq!(out.html.matches("<table").count(), 2, "{}", out.html);
+        assert_eq!(out.html.matches("<img").count(), 2, "{}", out.html);
+        assert!(!out.html.contains("tracker.example"), "{}", out.html);
+        // A table with nothing to read in it is nothing to send as HTML.
+        assert!(outgoing_html("<table><tr><td></td><td> </td></tr></table>", &[SHOT]).is_none());
     }
 
     #[test]

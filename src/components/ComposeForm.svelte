@@ -12,8 +12,20 @@
   import AddressInput from "./AddressInput.svelte";
   import BodyEditor from "./BodyEditor.svelte";
   import { mentionsAttachment } from "../lib/attachHint";
-  import { aroundImages, htmlToParts, imagesIn, partsToHtml, partsToText, retext } from "../lib/bodyHtml";
+  import {
+    around,
+    htmlToParts,
+    imagesIn,
+    isTable,
+    objectsIn,
+    partsToHtml,
+    partsToText,
+    retext,
+    shownTable,
+    wordsOf,
+  } from "../lib/bodyHtml";
   import { isInlineImageType, prepareInlineImage } from "../lib/inlineImage";
+  import { pastedParts, type Pasted } from "../lib/tableClean";
   import WindowControls from "./WindowControls.svelte";
 
   let {
@@ -76,10 +88,13 @@
       const moved = await api.setDraftAccount(draft.id, accountId, draft.body);
       draft.accountId = accountId;
       if (draft.bodyHtml) {
-        // The backend rewrote the text; the images stay where they are in it.
-        // The HTML is ours to bring in line, and to save.
-        draft.bodyHtml = partsToHtml(retext(htmlToParts(draft.bodyHtml), moved.body));
-        draft.body = moved.body;
+        // The backend rewrote the text; the images and tables stay where they
+        // are in it. The HTML is ours to bring in line, and to save.
+        const parts = retext(htmlToParts(draft.bodyHtml), moved.body);
+        draft.bodyHtml = partsToHtml(parts);
+        // With a table in it the text is read back off the parts, so that the
+        // two versions agree to the line end; without, it is the backend's.
+        draft.body = parts.some(isTable) ? partsToText(parts) : moved.body;
         scheduleSave();
       } else {
         draft.body = moved.body;
@@ -148,11 +163,12 @@
     }
   }
 
-  // ---- The body, and the images in it ----
+  // ---- The body, and the images and tables in it ----
   let editor = $state<BodyEditor | null>(null);
 
   /** The editor's report of an edit: the body as text, and as HTML when it
-   *  holds an image (null otherwise — the draft is then plain, as ever). */
+   *  holds an image or a table (null otherwise — the draft is then plain, as
+   *  ever). */
   function onBodyChange(text: string, html: string | null) {
     if (!draft) return;
     draft.body = text;
@@ -162,22 +178,33 @@
 
   /** Write the body from outside the editor — the AI co-author's text. The
    *  text is `above + below`, exactly as it was before bodies could hold
-   *  images. Images in the body are not the co-author's to touch: they are
-   *  kept, in order, under what it wrote and over the tail that must stay
-   *  last (signature, quoted original). */
+   *  images. Images and tables in the body are not the co-author's to touch:
+   *  they are kept, in order, under what it wrote and over the tail that must
+   *  stay last (signature, quoted original). */
   function setBody(above: string, below: string) {
     if (!draft) return;
-    const images = imagesIn(draft.bodyHtml);
-    if (images.length === 0) {
+    const objects = objectsIn(draft.bodyHtml);
+    if (objects.length === 0) {
       draft.body = above + below;
       draft.bodyHtml = null;
       return;
     }
     // On a line of their own, not glued to the last word.
     if (above && !above.endsWith("\n")) above += "\n";
-    const parts = aroundImages(above, images, below);
+    const parts = around(above, objects, below);
     draft.body = partsToText(parts);
     draft.bodyHtml = partsToHtml(parts);
+  }
+
+  /** The words of the body — what the co-author reads and rewrites. A table
+   *  is not words: its rows are in `draft.body` (the plain-text version of
+   *  the message) but are left out here, or a rewrite would hand them back
+   *  as text beside the table itself. */
+  function words(): string {
+    if (!draft) return "";
+    if (!draft.bodyHtml) return draft.body;
+    const parts = htmlToParts(draft.bodyHtml);
+    return parts.some(isTable) ? wordsOf(parts) : draft.body;
   }
 
   /** Pasted or dropped onto the body: pictures go into the text at the caret,
@@ -238,13 +265,40 @@
     return new File([file], `pasted-${++pasteSeq}.${ext}`, { type: file.type });
   }
 
-  /** Ctrl/Cmd+V inside the compose surface: if the clipboard carries files or an
-   *  image (e.g. a screenshot), take them — a picture pasted into the body goes
+  // Ctrl+Shift+V: paste as plain text, whatever was copied. The paste event
+  // does not say which keys asked for it, so the moment of the key press is
+  // noted; the paste it causes follows at once.
+  let plainPasteAt = -Infinity;
+
+  /** Ctrl/Cmd+V inside the compose surface: a table pasted into the body goes
+   *  into the text as a table; if the clipboard carries files or an image
+   *  (e.g. a screenshot), take them — a picture pasted into the body goes
    *  into the text, everything else is attached; otherwise let the paste fall
    *  through so text lands in the field as usual. */
   function onPaste(e: ClipboardEvent) {
     const data = e.clipboardData;
     if (!data) return;
+    const plain = performance.now() - plainPasteAt < 1000;
+    plainPasteAt = -Infinity;
+    if (!plain && editor?.contains(e.target)) {
+      // Cells from a spreadsheet, a table from a document or a web page: the
+      // table is kept as one (two cells or more — a single cell is a value).
+      let pasted: Pasted | null = null;
+      try {
+        pasted = pastedParts(data.getData("text/html"), shownTable);
+      } catch {
+        // Whatever is on the clipboard could not be read as a table. Pasting
+        // must never fail for that: it goes in as the text it also is.
+      }
+      if (pasted?.tooBig) {
+        // Too large to keep: say so, and let it go in as the text it also is.
+        error = t("compose.table_too_large");
+      } else if (pasted) {
+        e.preventDefault();
+        editor.insertParts(pasted.parts);
+        return;
+      }
+    }
     // Prefer explicit files; fall back to image/file items (screenshots have no
     // entry in `.files` on some platforms, only in `.items`).
     let files = Array.from(data.files);
@@ -346,7 +400,7 @@
     // Respect manual edits: sync what the user currently sees back into the last
     // assistant turn, so the AI revises exactly that. For new mail the turn
     // carries the subject header too, so a hand-edited subject is fed back.
-    const [current, tail] = splitTail(draft.body);
+    const [current, tail] = splitTail(words());
     quotedTail = tail;
     if (current.trim()) {
       const synced = isReply
@@ -450,7 +504,7 @@
     if (!turn || turn.role !== "assistant") return;
 
     // Preserve whatever quoted original is currently below the editable text.
-    const [, tail] = splitTail(draft.body);
+    const [, tail] = splitTail(words());
     quotedTail = tail;
 
     let body = turn.content;
@@ -543,7 +597,8 @@
     if (!draft || sending) return;
     // A picture in the text is not a file attached — but it may well be the
     // thing the words point at, so with one there the question is not asked.
-    if (!anyway && attachments.length === 0 && !draft.bodyHtml && mentionsAttachment(splitTail(draft.body)[0] + "\n" + draft.subject)) {
+    // A table is neither: with only a table in the text it is asked as ever.
+    if (!anyway && attachments.length === 0 && imagesIn(draft.bodyHtml).length === 0 && mentionsAttachment(splitTail(draft.body)[0] + "\n" + draft.subject)) {
       missingAttachment = true;
       return;
     }
@@ -592,6 +647,9 @@
   }
 
   function onWindowKeydown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.code === "KeyV" || e.key.toLowerCase() === "v")) {
+      plainPasteAt = performance.now();
+    }
     // Ctrl/Cmd+S saves the compose window's draft. `e.code` so it works on any
     // keyboard layout. Only the standalone window handles this (the inline
     // editor lives under App.svelte's global shortcuts).

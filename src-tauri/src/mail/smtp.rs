@@ -841,6 +841,210 @@ mod tests {
         }
     }
 
+    /// A draft with a table pasted between two lines of text, as the composer
+    /// saves it: the cleaned table in the HTML, its rows in the text.
+    fn table_draft() -> Draft {
+        Draft {
+            body: "出貨排程如下：\nItem\tQty\nOutsole GEL-KAYANO 31\t1,200\nPlease confirm. 請確認".into(),
+            body_html: Some(
+                "出貨排程如下：<table style=\"border-collapse:collapse\"><colgroup>\
+                 <col style=\"width:90pt\"><col style=\"width:48pt\"></colgroup><tbody>\
+                 <tr><td style=\"border:0.5pt solid #000000;background-color:#ffff00;\
+                 font-weight:bold;text-align:center;width:90pt;padding:3px 6px\">Item</td>\
+                 <td style=\"border:0.5pt solid #000000;background-color:#ffff00;\
+                 font-weight:bold;text-align:center;width:48pt;padding:3px 6px\">Qty</td></tr>\
+                 <tr><td style=\"border:0.5pt solid #000000;padding:3px 6px\">Outsole<br>GEL-KAYANO 31</td>\
+                 <td style=\"border:0.5pt solid #000000;text-align:right;padding:3px 6px\">\
+                 <a href=\"https://example.com/po/4411\">1,200</a></td></tr>\
+                 </tbody></table>Please confirm. 請確認"
+                    .into(),
+            ),
+            ..draft()
+        }
+    }
+
+    #[test]
+    fn a_table_in_the_body_sends_the_text_and_the_table() {
+        // An image is staged on the draft (pasted, then deleted): the body
+        // does not show it, so it is not sent and nothing is wrapped for it.
+        let raw = build_message(
+            &account(),
+            &table_draft(),
+            &no_refs(),
+            &[],
+            &[image("deleted@skim.local")],
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+
+        // alternative( text, html ) — and that is the whole message.
+        let top = text
+            .find("Content-Type: multipart/alternative")
+            .expect("alternative");
+        assert!(top < text.find("\r\n\r\n").unwrap(), "{text}");
+        assert_eq!(
+            text.matches("Content-Type: multipart/").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.find("Content-Type: text/plain").unwrap()
+                < text.find("Content-Type: text/html").unwrap(),
+            "{text}"
+        );
+        for absent in [
+            "multipart/related",
+            "multipart/mixed",
+            "image/png",
+            "Content-ID",
+            "deleted@skim.local",
+        ] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(parsed.attachments().count(), 0);
+        // The text version: a line per row, a tab between cells.
+        assert_eq!(
+            parsed
+                .body_text(0)
+                .unwrap()
+                .replace("\r\n", "\n")
+                .trim_end(),
+            "出貨排程如下：\nItem\tQty\nOutsole GEL-KAYANO 31\t1,200\nPlease confirm. 請確認"
+        );
+        let html = parsed.body_html(0).unwrap();
+        assert!(html.contains("<!DOCTYPE html>"), "{html}");
+        assert!(html.contains("charset=utf-8"), "{html}");
+        for kept in [
+            "出貨排程如下：<table style=\"border-collapse:collapse;font-family:",
+            "<colgroup><col style=\"width:90pt\"><col style=\"width:48pt\"></colgroup>",
+            "<td style=\"border:0.5pt solid #000000;background-color:#ffff00;\
+             font-weight:bold;text-align:center;width:90pt;padding:3px 6px\">Item</td>",
+            "<td style=\"border:0.5pt solid #000000;padding:3px 6px\">Outsole<br>GEL-KAYANO 31</td>",
+            "<a href=\"https://example.com/po/4411\" rel=\"noopener noreferrer\">1,200</a>",
+            "</tbody></table>Please confirm. 請確認",
+        ] {
+            assert!(html.contains(kept), "{kept} was lost from {html}");
+        }
+
+        // What this app makes of its own message when it comes back (the
+        // Sent copy): the table is there, lines, fill and all.
+        let ours = crate::mail::parse::parse_body(&raw);
+        assert!(ours.attachments.is_empty());
+        assert_eq!(
+            ours.text
+                .as_deref()
+                .map(|t| t.replace("\r\n", "\n"))
+                .as_deref()
+                .map(str::trim_end),
+            Some("出貨排程如下：\nItem\tQty\nOutsole GEL-KAYANO 31\t1,200\nPlease confirm. 請確認")
+        );
+        let shown =
+            crate::mail::sanitize::sanitize_email_html(ours.html.as_deref().unwrap(), 7, false);
+        assert_eq!(shown.blocked_images, 0);
+        for kept in [
+            "出貨排程如下：<table style=\"border-collapse:collapse;font-family:",
+            "<col style=\"width:90pt\">",
+            "<td style=\"border:0.5pt solid #000000;background-color:#ffff00;\
+             font-weight:bold;text-align:center;width:90pt;padding:3px 6px\">Item</td>",
+            "Outsole<br>GEL-KAYANO 31</td>",
+            "<a href=\"https://example.com/po/4411\" rel=\"noopener noreferrer\">1,200</a>",
+            "Please confirm. 請確認",
+        ] {
+            assert!(
+                shown.html.contains(kept),
+                "{kept} was lost from {}",
+                shown.html
+            );
+        }
+        assert!(!shown.html.contains("<style"), "{}", shown.html);
+
+        // Saved to the Drafts folder it is built the same way, recipient or
+        // not; and with a file attached, the file goes around both versions.
+        let mut unaddressed = table_draft();
+        unaddressed.to = String::new();
+        let saved =
+            build_message(&account(), &unaddressed, &no_refs(), &[], &[], None, true).unwrap();
+        assert!(String::from_utf8_lossy(&saved).contains("multipart/alternative"));
+        let files = vec![(
+            "PO 4411.pdf".to_string(),
+            "application/pdf".to_string(),
+            b"%PDF-1".to_vec(),
+        )];
+        let with_file = build_message(
+            &account(),
+            &table_draft(),
+            &no_refs(),
+            &files,
+            &[],
+            None,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&with_file);
+        let order = [
+            text.find("Content-Type: multipart/mixed").unwrap(),
+            text.find("Content-Type: multipart/alternative").unwrap(),
+            text.find("Content-Type: text/plain").unwrap(),
+            text.find("Content-Type: text/html").unwrap(),
+            text.find("Content-Type: application/pdf").unwrap(),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?} in {text}");
+        assert!(!text.contains("multipart/related"), "{text}");
+    }
+
+    #[test]
+    fn a_table_and_an_image_go_out_together() {
+        let mut d = table_draft();
+        d.body_html = Some(format!(
+            "<img src=\"cid:shot@skim.local\" alt=\"\"><br>{}",
+            d.body_html.unwrap()
+        ));
+        let inline = [image("shot@skim.local"), image("deleted@skim.local")];
+        let raw = build_message(&account(), &d, &no_refs(), &[], &inline, None, false).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        // alternative( text, related( html, image ) )
+        let order = [
+            text.find("Content-Type: multipart/alternative").unwrap(),
+            text.find("Content-Type: text/plain").unwrap(),
+            text.find("Content-Type: multipart/related").unwrap(),
+            text.find("Content-Type: text/html").unwrap(),
+            text.find("Content-Type: image/png").unwrap(),
+        ];
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?} in {text}");
+        assert!(!text.contains("multipart/mixed"), "{text}");
+        assert!(!text.contains("deleted@skim.local"), "{text}");
+
+        use mail_parser::MimeHeaders;
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        let html = parsed.body_html(0).unwrap();
+        let picture = html
+            .find("<img src=\"cid:shot@skim.local\"")
+            .expect("image");
+        let table = html.find("<table ").expect("table");
+        assert!(picture < table, "{html}");
+        assert!(html.contains("background-color:#ffff00"), "{html}");
+        let parts: Vec<_> = parsed.attachments().collect();
+        assert_eq!(parts.len(), 1, "{text}");
+        assert_eq!(parts[0].content_id(), Some("shot@skim.local"));
+        assert_eq!(parts[0].contents(), PIXEL);
+
+        let ours = crate::mail::parse::parse_body(&raw);
+        let shown =
+            crate::mail::sanitize::sanitize_email_html(ours.html.as_deref().unwrap(), 7, false);
+        assert!(
+            shown
+                .html
+                .contains("http://skim-cid.localhost/7/shot%40skim.local"),
+            "{}",
+            shown.html
+        );
+        assert!(shown.html.contains("<table "), "{}", shown.html);
+    }
+
     #[test]
     fn plain_mail_says_it_is_utf8() {
         let chinese = Draft {

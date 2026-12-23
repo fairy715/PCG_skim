@@ -326,6 +326,7 @@
   "compose.attach": "附件",
   "compose.attach_remove": "移除",
   "compose.attach_too_large": "文件太大（最大 25 MB）",
+  "compose.table_too_large": "表格太大，无法粘贴为表格，已改为粘贴纯文本。",
   "compose.drop_hint": "拖放文件以添加附件",
   "compose.saved": "草稿已保存",
   "theme.light": "浅色",

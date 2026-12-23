@@ -101,7 +101,8 @@ impl lettre::message::header::Header for DispositionNotificationTo {
 ///
 /// `message_id` overrides the RFC822 Message-ID (given without angle brackets);
 /// pass `Some` to keep a stable identity when the same draft is saved back to
-/// the IMAP Drafts folder and later sent, `None` to let lettre generate one.
+/// the IMAP Drafts folder and later sent, `None` for a fresh one made here
+/// (lettre adds none by itself).
 ///
 /// `allow_empty_recipients` is `true` only when storing a draft in the Drafts
 /// folder (a work-in-progress may legitimately have no `To` yet); the send path

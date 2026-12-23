@@ -1,5 +1,6 @@
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { api } from "../api";
+import { signedAs } from "../updateTrust";
 
 /** Wall-clock gate between real checks against GitHub. The app lives in the
  * tray for days, so the timestamp persists across restarts — a fresh boot
@@ -117,10 +118,26 @@ async function install(show: boolean) {
   state.status = "error";
 }
 
+/** How long one update server gets to answer (fork). The servers are asked in
+ * turn — GitHub, then the one inside the factory network — and a computer
+ * with no way out to the internet must not sit on the first for minutes. */
+const CHECK_TIMEOUT_MS = 15_000;
+
+/** Ask for an update, and believe the answer only when the installers on
+ * offer were signed as the version it claims (see lib/updateTrust.ts) — an
+ * offer that fails that is dropped as if there were none. */
+async function offered(): Promise<Update | null> {
+  const found = await check({ timeout: CHECK_TIMEOUT_MS });
+  if (!found) return null;
+  if (signedAs(found.rawJson, found.version)) return found;
+  void found.close();
+  throw new Error("update offer is not signed as the version it claims");
+}
+
 async function checkNow() {
   if (state.status !== "idle") return;
   try {
-    const found = await check();
+    const found = await offered();
     lastCheck = Date.now();
     void api.setSetting("update_last_check", String(lastCheck)).catch(() => {});
     if (found && found.version !== dismissed) {
@@ -130,8 +147,8 @@ async function checkNow() {
       void download(true);
     }
   } catch {
-    // Offline or a GitHub hiccup — stay quiet; lastCheck was not advanced,
-    // so a later hourly tick simply retries.
+    // Offline, a server hiccup, or an offer that could not be believed —
+    // stay quiet; lastCheck was not advanced, so a later hourly tick retries.
   }
 }
 
@@ -205,7 +222,7 @@ export const updater = {
     if (managed) return "current";
     if (state.status !== "idle" && state.status !== "error") return "available";
     try {
-      const found = await check();
+      const found = await offered();
       lastCheck = Date.now();
       void api.setSetting("update_last_check", String(lastCheck)).catch(() => {});
       if (!found) return "current";

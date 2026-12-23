@@ -214,6 +214,12 @@ export interface Draft {
   /** The local message id this draft mirrors, when opened from the Drafts
    *  folder; null for ordinary local-only drafts. */
   originMessageId: number | null;
+  /** Set on a reply or forward that quotes its original with the formatting
+   *  it came in: whether the original goes out with the message, and the
+   *  "On … wrote:" line above it. The original itself is not here — it is
+   *  fetched for display (`api.draftQuote`) and never sent back; the backend
+   *  ignores this field on a save. Absent or null on every other draft. */
+  quote?: { on: boolean; head: string } | null;
 }
 
 /** A file staged on a draft. Metadata only — the bytes stay in the backend. */

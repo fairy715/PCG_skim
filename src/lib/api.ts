@@ -80,6 +80,10 @@ export interface ContactImportReport {
   skipped: number;
 }
 
+/** A draft as it is saved: without what it was told of its quoted original.
+ *  That is the backend's alone — it never takes it back, and it is not sent. */
+const saved = (draft: Draft): Draft => ({ ...draft, quote: undefined });
+
 export const api = {
   // address book
   listContacts: () => invoke<Contact[]>("list_contacts"),
@@ -229,16 +233,26 @@ export const api = {
   createDraft: (accountId?: string) =>
     invoke<Draft>("create_draft", { accountId: accountId ?? null }),
   getDraft: (draftId: number) => invoke<Draft>("get_draft", { draftId }),
-  updateDraft: (draft: Draft) => invoke<void>("update_draft", { draft }),
+  updateDraft: (draft: Draft) => invoke<void>("update_draft", { draft: saved(draft) }),
   /** Returns the moved draft: the signature travels with the account. `body` is
    *  what the editor holds right now — the debounced save may not have run. */
   setDraftAccount: (draftId: number, accountId: string, body: string) =>
     invoke<Draft>("set_draft_account", { draftId, accountId, body }),
-  saveServerDraft: (draft: Draft) => invoke<void>("save_server_draft", { draft }),
+  saveServerDraft: (draft: Draft) =>
+    invoke<void>("save_server_draft", { draft: saved(draft) }),
   editDraft: (messageId: number) => invoke<Draft>("edit_draft", { messageId }),
   deleteDraft: (draftId: number) => invoke<void>("delete_draft", { draftId }),
   getReplyTemplate: (messageId: number, mode: "reply" | "reply_all" | "forward") =>
     invoke<Draft>("get_reply_template", { messageId, mode }),
+  /** The original a reply or forward quotes with its formatting, as cleaned
+   *  HTML to show under the body; null when the draft quotes nothing so. */
+  draftQuote: (draftId: number) => invoke<string | null>("get_draft_quote", { draftId }),
+  /** Send the reply with its quoted original, or without it. */
+  setDraftQuoteOn: (draftId: number, on: boolean) =>
+    invoke<void>("set_draft_quote_on", { draftId, on }),
+  /** Turn the quoted original into editable `> ` text at the end of the
+   *  body, for good. Returns the text that was added. */
+  draftQuoteAsText: (draftId: number) => invoke<string>("draft_quote_as_text", { draftId }),
   sendDraft: (draftId: number) => invoke<void>("send_draft", { draftId }),
   /** Take back a send still in its hold; returns the draft to reopen. */
   undoSend: (opId: number) => invoke<number>("undo_send", { opId }),

@@ -11,6 +11,7 @@
   import type { Account, Draft, DraftAttachment } from "../lib/types";
   import AddressInput from "./AddressInput.svelte";
   import BodyEditor from "./BodyEditor.svelte";
+  import HtmlViewer from "./HtmlViewer.svelte";
   import { mentionsAttachment } from "../lib/attachHint";
   import {
     around,
@@ -205,6 +206,78 @@
     if (!draft.bodyHtml) return draft.body;
     const parts = htmlToParts(draft.bodyHtml);
     return parts.some(isTable) ? wordsOf(parts) : draft.body;
+  }
+
+  // ---- The original a reply or forward quotes with its formatting ----
+  // It is no part of the body. The backend made it when the draft was
+  // created, keeps it, and sends it after the body; here it is only shown —
+  // under the editor, in the sandboxed frame the reading pane shows mail in —
+  // and switched off or on, or given up for the editable `> ` text a reply
+  // always quoted its original as. All the composer ever holds of it is
+  // `draft.quote` (is there one, is it on, the line above it) and this, the
+  // cleaned HTML to show; neither is sent back.
+  let quoteHtml = $state<string | null>(null);
+  let quoteBusy = false;
+
+  async function loadQuote() {
+    if (!draft?.quote?.on || quoteHtml !== null) return;
+    try {
+      quoteHtml = await api.draftQuote(draft.id);
+    } catch (e) {
+      error = errorMessage(e);
+    }
+  }
+
+  /** "Don't include original", and its way back. Nothing is lost by it: the
+   *  original stays on the draft. */
+  async function setQuoteOn(on: boolean) {
+    if (!draft?.quote || quoteBusy) return;
+    quoteBusy = true;
+    draft.quote.on = on;
+    markDirty();
+    try {
+      await api.setDraftQuoteOn(draft.id, on);
+      if (on) await loadQuote();
+    } catch (e) {
+      if (draft?.quote) draft.quote.on = !on;
+      error = errorMessage(e);
+    } finally {
+      quoteBusy = false;
+    }
+  }
+
+  /** "Make it editable text": the original becomes `> ` lines at the end of
+   *  the body, to be answered point by point — and its formatted version is
+   *  gone for good. */
+  async function quoteAsText() {
+    if (!draft?.quote || quoteBusy) return;
+    quoteBusy = true;
+    try {
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      // The backend adds the text to the body it has stored, so that nothing
+      // is lost should this window close before the next save: hand it the
+      // body on screen first.
+      await api.updateDraft($state.snapshot(draft) as Draft);
+      const text = await api.draftQuoteAsText(draft.id);
+      draft.quote = null;
+      quoteHtml = null;
+      // The same is added here, to whatever the editor holds by now.
+      if (draft.bodyHtml) {
+        const parts = [...htmlToParts(draft.bodyHtml), text];
+        draft.bodyHtml = partsToHtml(parts);
+        draft.body = partsToText(parts);
+      } else {
+        draft.body += text;
+      }
+      scheduleSave();
+    } catch (e) {
+      error = errorMessage(e);
+    } finally {
+      quoteBusy = false;
+    }
   }
 
   /** Pasted or dropped onto the body: pictures go into the text at the caret,
@@ -534,6 +607,8 @@
         const d = await api.getDraft(draftId);
         draft = d;
         showCc = d.cc.length > 0 || d.bcc.length > 0;
+        quoteHtml = null;
+        void loadQuote();
         attachments = await api.listDraftAttachments(draftId);
         remindDays = await api.draftReminder(draftId).catch(() => null);
         wantReceipt = await api.draftReceipt(draftId).catch(() => false);
@@ -834,14 +909,51 @@
       </label>
     </div>
 
-    <BodyEditor
-      bind:this={editor}
-      draftId={draft.id}
-      text={draft.body}
-      html={draft.bodyHtml ?? null}
-      placeholder={t("compose.body_placeholder")}
-      onchange={onBodyChange}
-    />
+    <!-- The words being written and, under them, the original they answer.
+         Without a quoted original this wrapper is no box at all, and the
+         editor is laid out exactly as it was before the wrapper existed. -->
+    <div class="doc" class:quoted={!!draft.quote}>
+      <BodyEditor
+        bind:this={editor}
+        draftId={draft.id}
+        text={draft.body}
+        html={draft.bodyHtml ?? null}
+        placeholder={t("compose.body_placeholder")}
+        onchange={onBodyChange}
+      />
+      {#if draft.quote}
+        <div class="quote">
+          {#if draft.quote.on}
+            <div class="quote-head">
+              <span class="quote-who" dir="auto">{draft.quote.head}</span>
+              <button type="button" class="quote-act" onclick={() => void setQuoteOn(false)}>
+                {t("compose.quote_leave_out")}
+              </button>
+              <button
+                type="button"
+                class="quote-act"
+                title={t("compose.quote_as_text_hint")}
+                onclick={() => void quoteAsText()}
+              >
+                {t("compose.quote_as_text")}
+              </button>
+            </div>
+            {#if quoteHtml}
+              <!-- Mail from someone else: only ever inside the sandboxed frame. -->
+              <div class="quote-body"><HtmlViewer html={quoteHtml} /></div>
+            {/if}
+          {:else}
+            <div class="quote-head left-out">
+              <span>{t("compose.quote_left_out")}</span>
+              <span aria-hidden="true">·</span>
+              <button type="button" class="quote-act" onclick={() => void setQuoteOn(true)}>
+                {t("compose.quote_put_back")}
+              </button>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
 
     {#if attachments.length > 0}
       <div class="attach-row">
@@ -1150,6 +1262,67 @@
   .tone-chips {
     display: flex;
     gap: 6px;
+  }
+
+  /* The editor and the original quoted under it. With no quoted original
+     this is no box: the editor is the form's own flex child, sized and
+     scrolled exactly as before. */
+  .doc {
+    display: contents;
+  }
+  /* With one, the two are one document: this is what scrolls, the editor is
+     as tall as what is typed in it, and the original follows right under.
+     A line typed at the end of the body pushes the original down — the
+     caret is never under it — and the browser keeps the caret in view by
+     scrolling this box. */
+  .doc.quoted {
+    display: block;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    /* A little room under the line being typed, when the box scrolls to it. */
+    scroll-padding-bottom: 16px;
+  }
+  /* Room to click into and write a few lines before the original begins. */
+  .doc.quoted > :global(.body[contenteditable]) {
+    min-height: 132px;
+  }
+  .quote {
+    padding: 0 20px 16px;
+  }
+  .quote-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 14px;
+    padding: 8px 0;
+    border-top: 1px solid var(--hairline);
+    font-size: 12.5px;
+    color: var(--text-dim);
+  }
+  .quote-head.left-out {
+    column-gap: 6px;
+  }
+  .quote-who {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+    user-select: text;
+  }
+  /* Quiet until wanted, and never the AI's violet. */
+  .quote-act {
+    font-size: 12px;
+    color: var(--text-faint);
+  }
+  .quote-act:hover,
+  .quote-act:focus-visible {
+    color: var(--text);
+    text-decoration: underline;
+  }
+  /* The rule a quote is drawn behind, here as in the message that is sent. */
+  .quote-body {
+    border-left: 2px solid var(--hairline-strong);
+    padding-left: 10px;
   }
 
   .error {

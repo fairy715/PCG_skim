@@ -25,7 +25,7 @@
     wordsOf,
   } from "../lib/bodyHtml";
   import { isInlineImageType, prepareInlineImage } from "../lib/inlineImage";
-  import { pastedParts } from "../lib/tableClean";
+  import { pastedParts, type Pasted } from "../lib/tableClean";
   import WindowControls from "./WindowControls.svelte";
 
   let {
@@ -283,7 +283,13 @@
     if (!plain && editor?.contains(e.target)) {
       // Cells from a spreadsheet, a table from a document or a web page: the
       // table is kept as one (two cells or more — a single cell is a value).
-      const pasted = pastedParts(data.getData("text/html"), shownTable);
+      let pasted: Pasted | null = null;
+      try {
+        pasted = pastedParts(data.getData("text/html"), shownTable);
+      } catch {
+        // Whatever is on the clipboard could not be read as a table. Pasting
+        // must never fail for that: it goes in as the text it also is.
+      }
       if (pasted?.tooBig) {
         // Too large to keep: say so, and let it go in as the text it also is.
         error = t("compose.table_too_large");

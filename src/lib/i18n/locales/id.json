@@ -350,6 +350,7 @@
   "compose.attach": "Lampirkan",
   "compose.attach_remove": "Hapus",
   "compose.attach_too_large": "File terlalu besar (maks. 25 MB)",
+  "compose.table_too_large": "Tabel terlalu besar untuk ditempel sebagai tabel, jadi ditempel sebagai teks biasa.",
   "compose.drop_hint": "Lepaskan file untuk melampirkan",
   "compose.saved": "Draf disimpan",
   "theme.light": "Terang",

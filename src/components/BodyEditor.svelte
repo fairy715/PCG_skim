@@ -5,19 +5,27 @@
   //
   // The element is `contenteditable="plaintext-only"`: Enter is a line break,
   // a paste is the plain text of what was copied, undo/redo, spell check and
-  // the input method are the browser's own. Images are the only elements ever
-  // put into it, and they are put there by `insertImage`.
+  // the input method are the browser's own. Images and pasted tables are the
+  // only elements ever put into it, and they are put there by `insertImage`
+  // and `insertTable`. A table is one thing, like an image: the caret goes
+  // before or after it, never into it.
   //
   // On every change it hands its parent the body twice: as plain text, and as
-  // HTML — which is `null` unless there is an image (see lib/bodyHtml.ts).
+  // HTML — which is `null` unless there is an image or a table (see
+  // lib/bodyHtml.ts).
   import {
     draftImageUrl,
     htmlToParts,
+    isTable,
     partsToHtml,
     partsToText,
     readParts,
+    registerTable,
+    shownTable,
     type BodyPart,
+    type TablePart,
   } from "../lib/bodyHtml";
+  import { tableElement } from "../lib/tableClean";
 
   let {
     draftId,
@@ -29,7 +37,7 @@
     draftId: number;
     /** The body as plain text. */
     text: string;
-    /** The body as HTML when it holds an image, else null. */
+    /** The body as HTML when it holds an image or a table, else null. */
     html: string | null;
     placeholder?: string;
     onchange: (text: string, html: string | null) => void;
@@ -55,13 +63,55 @@
     return img;
   }
 
+  const TABLES = "table[data-table]";
+  // Tables whose rows are in place. One that is not is the empty shell
+  // `insertTable` asked the browser for.
+  const filled = new WeakSet<Element>();
+
+  /** Put a table's rows into its element. Only the rows are locked: with the
+   *  table element itself left editable, the browser treats it as one thing
+   *  in the text — a caret before and after it, selected and deleted whole. */
+  function fill(table: HTMLTableElement, part: TablePart): boolean {
+    const built = tableElement(part);
+    if (!built) return false;
+    table.replaceChildren(...Array.from(built.childNodes));
+    table.style.borderCollapse = "collapse";
+    table.dataset.table = registerTable(part);
+    // Dragging it would move it as text, i.e. delete it.
+    table.draggable = false;
+    filled.add(table);
+    return true;
+  }
+
+  /** The node that shows a table: the one already on screen when there is
+   *  one (`taken` holds those spoken for), else a new one. */
+  function tableNode(part: TablePart, taken: Set<Node>): Node {
+    const key = registerTable(part);
+    for (const table of Array.from(el?.querySelectorAll<HTMLTableElement>(TABLES) ?? [])) {
+      if (table.dataset.table === key && filled.has(table) && !taken.has(table)) {
+        taken.add(table);
+        return table;
+      }
+    }
+    const table = document.createElement("table");
+    taken.add(table);
+    // Its rows, should the table not survive a second cleaning (it always
+    // has: it was cleaned to get here).
+    return fill(table, part) ? table : document.createTextNode(part.text);
+  }
+
   /** Put a body on screen, from outside: the draft as loaded, or text written
    *  by something other than the keyboard (the AI co-author). */
   function show(t: string, h: string | null) {
     if (!el) return;
     const parts: BodyPart[] = h !== null ? htmlToParts(h) : t ? [t] : [];
+    const taken = new Set<Node>();
     const nodes = parts.map((p) =>
-      typeof p === "string" ? document.createTextNode(p) : imageNode(p.cid),
+      typeof p === "string"
+        ? document.createTextNode(p)
+        : isTable(p)
+          ? tableNode(p, taken)
+          : imageNode(p.cid),
     );
     // A line break at the very end shows no line after it unless something
     // follows — the same spare one the browser adds when Enter is pressed.
@@ -154,6 +204,169 @@
     }
     read();
   }
+
+  /** Put the caret right after a node of the body. */
+  function caretAfter(node: Node) {
+    const range = document.createRange();
+    range.setStartAfter(node);
+    range.collapse(true);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  }
+
+  /** Put a cleaned table into the text, at the caret. */
+  export function insertTable(part: TablePart) {
+    if (!el) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) {
+      el.focus();
+      caretToEnd();
+    }
+    const key = registerTable(part);
+    // As for an image: an editing command, so that undo and redo know it.
+    // What the command is given is an empty shell — handed the cells as
+    // markup, the browser "tidies" their styles against the text around
+    // them — and the rows are put into it afterwards, node by node.
+    el.contentEditable = "true";
+    const done = document.execCommand(
+      "insertHTML",
+      false,
+      `<table data-table="${key}"><tbody><tr><td>&nbsp;</td></tr></tbody></table>`,
+    );
+    el.contentEditable = "plaintext-only";
+    let table = done
+      ? Array.from(el.querySelectorAll<HTMLTableElement>(TABLES)).find(
+          (t) => t.dataset.table === key && !filled.has(t),
+        )
+      : undefined;
+    if (table) {
+      fill(table, part);
+    } else {
+      const range = window.getSelection()?.getRangeAt(0);
+      if (!range) return;
+      table = document.createElement("table");
+      if (!fill(table, part)) return;
+      range.deleteContents();
+      range.insertNode(table);
+    }
+    caretAfter(table);
+    read();
+  }
+
+  /** Put what was pasted into the text, at the caret, in order: stretches
+   *  of plain text as if typed, tables as tables. */
+  export function insertParts(parts: BodyPart[]) {
+    if (!el) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) {
+      el.focus();
+      caretToEnd();
+    }
+    for (const part of parts) {
+      if (isTable(part)) {
+        insertTable(part);
+      } else if (typeof part === "string") {
+        // Line by line, each line end the one Enter makes here: a line end
+        // inside inserted text would start a paragraph element instead.
+        part.split("\n").forEach((line, i) => {
+          if (i > 0) document.execCommand("insertLineBreak");
+          if (line) document.execCommand("insertText", false, line);
+        });
+      }
+    }
+  }
+
+  // ---- A table is one thing ----
+  // Everything below does nothing at all in a body without a table.
+
+  /** The table right before (`-1`) or after (`1`) a caret, if any. */
+  function tableBeside(side: -1 | 1): HTMLTableElement | null {
+    const sel = window.getSelection();
+    if (!el || !sel || !sel.isCollapsed) return null;
+    const node = sel.anchorNode;
+    const offset = sel.anchorOffset;
+    let next: Node | null;
+    if (node === el) {
+      next = el.childNodes[side < 0 ? offset - 1 : offset] ?? null;
+    } else if (node instanceof Text && node.parentNode === el) {
+      if (side < 0 ? offset !== 0 : offset !== node.data.length) return null;
+      next = side < 0 ? node.previousSibling : node.nextSibling;
+    } else {
+      return null;
+    }
+    while (next instanceof Text && next.data === "") {
+      next = side < 0 ? next.previousSibling : next.nextSibling;
+    }
+    return next instanceof HTMLTableElement && next.matches(TABLES) ? next : null;
+  }
+
+  function selectTable(table: Element) {
+    const range = document.createRange();
+    range.selectNode(table);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  }
+
+  /** A click on a table selects all of it: there is no place inside for a
+   *  caret, and typing or Delete then acts on the whole table. */
+  function onTableMouseDown(e: MouseEvent) {
+    const table = e.target instanceof Element ? e.target.closest(TABLES) : null;
+    if (!el || !table || table.parentNode !== el) return;
+    e.preventDefault();
+    el.focus();
+    selectTable(table);
+  }
+
+  /** Backspace right after a table, or Delete right before it, takes the
+   *  table out — as it does a picture. (Left alone, the browser does nothing
+   *  for the one and only selects the table for the other.) */
+  function onTableDelete(e: InputEvent) {
+    if (!el || composing || e.isComposing) return;
+    const side =
+      e.inputType === "deleteContentBackward" || e.inputType === "deleteWordBackward"
+        ? -1
+        : e.inputType === "deleteContentForward" || e.inputType === "deleteWordForward"
+          ? 1
+          : 0;
+    if (side === 0 || !el.querySelector(TABLES)) return;
+    const table = tableBeside(side);
+    if (!table) return;
+    e.preventDefault();
+    selectTable(table);
+    // An editing command: Ctrl+Z brings the table back.
+    document.execCommand("delete");
+  }
+
+  /** Mark the tables a selection takes in, so that one reads as one thing —
+   *  and give its rows back to a table that undo or redo returned empty. */
+  function onSelectionChange() {
+    if (!el || composing) return;
+    const tables = el.querySelectorAll<HTMLTableElement>(TABLES);
+    if (tables.length === 0) return;
+    const sel = window.getSelection();
+    for (const table of Array.from(tables)) {
+      if (!filled.has(table)) {
+        const part = shownTable(table);
+        if (part) fill(table, part);
+      }
+      table.classList.toggle("picked", !!sel && !sel.isCollapsed && sel.containsNode(table, false));
+    }
+  }
+
+  $effect(() => {
+    const node = el;
+    if (!node) return;
+    node.addEventListener("mousedown", onTableMouseDown);
+    node.addEventListener("beforeinput", onTableDelete);
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      node.removeEventListener("mousedown", onTableMouseDown);
+      node.removeEventListener("beforeinput", onTableDelete);
+      document.removeEventListener("selectionchange", onSelectionChange);
+    };
+  });
 </script>
 
 <div
@@ -210,5 +423,33 @@
     max-width: 100%;
     height: auto;
     vertical-align: bottom;
+  }
+  /* A pasted table. Nothing about text is set on the table element itself:
+     what replaces a selected table is typed in the style found there, and
+     that must be the body's own. A table too wide for the window scrolls the
+     body sideways. */
+  .body :global(table[data-table]) {
+    margin: 2px 0;
+    cursor: default;
+  }
+  .body :global(table[data-table] td),
+  .body :global(table[data-table] th) {
+    white-space: normal;
+  }
+  /* On a dark theme a table is shown as it will be read — on white, in
+     black: its own fills and text colours were chosen for a white page. */
+  :global(:root[data-theme$="-dark"]) .body :global(table[data-table] td),
+  :global(:root[data-theme$="-dark"]) .body :global(table[data-table] th) {
+    background-color: #fff;
+    color: #000;
+  }
+  .body :global(table[data-table] a) {
+    color: #0b57d0;
+    text-decoration: underline;
+  }
+  /* Selected: one thing, not rows of words. */
+  .body :global(table[data-table].picked) {
+    outline: 2px solid var(--text-dim);
+    outline-offset: 1px;
   }
 </style>

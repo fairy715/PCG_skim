@@ -168,7 +168,13 @@ pub fn build_message(
         crate::mail::sanitize::outgoing_html(html, &own)
     });
     let message = match rich {
-        None if attachments.is_empty() => builder.body(draft.body.clone()),
+        // Said to be UTF-8 text, not left for the reader's program to guess:
+        // with no Content-Type a message is US-ASCII by the standard, and a
+        // mail program set up for Big5 or GBK shows Chinese sent that way as
+        // garbage. Every other shape below already says so on its text part.
+        None if attachments.is_empty() => builder
+            .header(ContentType::TEXT_PLAIN)
+            .body(draft.body.clone()),
         None => builder.multipart(with_attachments(
             MultiPart::mixed().singlepart(SinglePart::plain(draft.body.clone())),
             attachments,
@@ -548,8 +554,8 @@ mod tests {
     }
 
     /// The rule everything else rests on: a draft without an HTML body is
-    /// sent exactly as it was before there was such a thing — one text/plain
-    /// part, these bytes.
+    /// sent as plain mail always was — one text/plain part, these bytes. (The
+    /// Content-Type line is the one thing added since: it names the encoding.)
     #[test]
     fn a_plain_draft_goes_out_exactly_as_it_always_has() {
         let raw = build_message(
@@ -568,6 +574,7 @@ mod tests {
              To: you@example.com\r\n\
              Subject: Hi\r\n\
              Message-ID: <skim-abc@example.com>\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
              Content-Transfer-Encoding: 7bit\r\n\
              MIME-Version: 1.0\r\n\
              \r\n\
@@ -832,6 +839,28 @@ mod tests {
         ] {
             assert!(!text.contains(absent), "{absent} in {text}");
         }
+    }
+
+    #[test]
+    fn plain_mail_says_it_is_utf8() {
+        let chinese = Draft {
+            body: "您好，請確認出貨排程。謝謝".into(),
+            ..draft()
+        };
+        let raw = build_message(&account(), &chinese, &no_refs(), &[], &[], None, false).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.contains("Content-Type: text/plain; charset=utf-8\r\n"),
+            "{text}"
+        );
+        // Declared once, and still a single part.
+        assert_eq!(text.matches("Content-Type:").count(), 1, "{text}");
+        // Any reader gets the words back.
+        let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+        assert_eq!(
+            parsed.body_text(0).as_deref().map(str::trim),
+            Some("您好，請確認出貨排程。謝謝")
+        );
     }
 
     #[test]

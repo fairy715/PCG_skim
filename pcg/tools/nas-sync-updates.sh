@@ -4,7 +4,7 @@
 #
 #   sh nas-sync-updates.sh [放檔案的資料夾] [電腦用來讀這個資料夾的網址]
 #
-# 例：sh nas-sync-updates.sh /volume1/web/shiba http://shiba-update/shiba
+# 例：sh nas-sync-updates.sh /volume1/web/shiba http://pi.pci.co.id/shiba
 #
 # 做的事：讀 GitHub 上的 latest.json；有新版就下載安裝檔，把 latest.json 裡的下載網址
 # 改成指向 NAS，最後才換上新的 latest.json。已經是最新版就什麼都不做。
@@ -12,7 +12,7 @@
 set -eu
 
 DEST="${1:-/volume1/web/shiba}"
-BASE="${2:-http://shiba-update/shiba}"
+BASE="${2:-http://pi.pci.co.id/shiba}"
 SOURCE="https://github.com/fairy715/PCG_skim/releases/latest/download/latest.json"
 
 BASE="${BASE%/}"

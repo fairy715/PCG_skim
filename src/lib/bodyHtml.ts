@@ -1,20 +1,32 @@
 // The body of a message being written, once it holds more than text
 // (fork addition — see pcg/寫信格式設計.md).
 //
-// A body is a run of parts: stretches of text and the images between them.
-// The same parts are read three ways:
-//   - as plain text (`draft.body`) — images leave no character behind;
-//   - as HTML (`draft.bodyHtml`) — escaped text, `<br>` for a line break and
-//     `<img src="cid:…">` for an image; `null` when there is no image, which
-//     is what keeps a plain draft stored and sent exactly as it always was;
+// A body is a run of parts: stretches of text, and the images and tables
+// between them. The same parts are read three ways:
+//   - as plain text (`draft.body`) — an image leaves no character behind, a
+//     table is a line per row with a tab between cells;
+//   - as HTML (`draft.bodyHtml`) — escaped text, `<br>` for a line break,
+//     `<img src="cid:…">` for an image and the cleaned `<table>`; `null` when
+//     there is neither image nor table, which is what keeps a plain draft
+//     stored and sent exactly as it always was;
 //   - as the nodes the editor shows.
 // The HTML never carries image data, only the content id of an image staged
 // on the draft: it is saved on every keystroke.
+import { storedTable } from "./tableClean";
 
-/** A stretch of text, or an image named by its content id. */
-export type BodyPart = string | { cid: string };
+/** A table pasted into the body: its cleaned HTML (see lib/tableClean.ts) and
+ *  the same rows as plain text. It is one thing — put in, taken out and
+ *  moved whole, never edited in place. */
+export interface TablePart {
+  table: string;
+  text: string;
+}
 
-const isImage = (part: BodyPart): part is { cid: string } => typeof part !== "string";
+/** A stretch of text, an image named by its content id, or a table. */
+export type BodyPart = string | { cid: string } | TablePart;
+
+const isImage = (part: BodyPart): part is { cid: string } => typeof part !== "string" && "cid" in part;
+export const isTable = (part: BodyPart): part is TablePart => typeof part !== "string" && "table" in part;
 
 /** Where the composer loads a draft's image from while it is being written
  *  (the `skim-cid` protocol, see `lib.rs`). Stored HTML never holds this
@@ -27,21 +39,66 @@ function escapeHtml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-/** The plain-text version: the text, with nothing where an image is. */
+/** The plain-text version: the text, with nothing where an image is and a
+ *  table's rows where a table is. A table stands on lines of its own, as it
+ *  does on screen: the text before it ends its line there, and whatever
+ *  comes after starts a new one. */
 export function partsToText(parts: BodyPart[]): string {
-  return parts.filter((p) => !isImage(p)).join("");
+  let out = "";
+  let afterTable = false;
+  for (const part of parts) {
+    if (isImage(part)) continue;
+    if (isTable(part)) {
+      if (out && !out.endsWith("\n")) out += "\n";
+      out += part.text;
+      afterTable = true;
+    } else {
+      if (afterTable) out += "\n";
+      out += part;
+      afterTable = false;
+    }
+  }
+  return out;
 }
 
 /** The HTML version, or `null` when text alone says it all. */
 export function partsToHtml(parts: BodyPart[]): string | null {
-  if (!parts.some(isImage)) return null;
+  if (parts.every((p) => typeof p === "string")) return null;
   return parts
     .map((p) =>
       isImage(p)
         ? `<img src="cid:${escapeHtml(p.cid).replace(/"/g, "&quot;")}" alt="">`
-        : escapeHtml(p).replace(/\n/g, "<br>"),
+        : isTable(p)
+          ? p.table
+          : escapeHtml(p).replace(/\n/g, "<br>"),
     )
     .join("");
+}
+
+// The tables the editor is showing, by the key each carries in `data-table`.
+// What is saved for a table is what was handed over here, not what the
+// browser's editing may have made of the nodes since.
+const shown = new Map<string, TablePart>();
+const keys = new Map<string, string>();
+// Keys are not guessable: a table that comes back off the clipboard with one
+// of them was copied out of this very editor.
+const session = Math.random().toString(36).slice(2, 10);
+
+/** Note a table the editor is about to show; returns the key to put on its
+ *  element. The same table gets the same key every time. */
+export function registerTable(part: TablePart): string {
+  let key = keys.get(part.table);
+  if (!key) {
+    key = `t${keys.size + 1}-${session}`;
+    keys.set(part.table, key);
+    shown.set(key, part);
+  }
+  return key;
+}
+
+/** The table an element in the editor stands for, if it is one of ours. */
+export function shownTable(el: Element): TablePart | null {
+  return shown.get(el.getAttribute("data-table") ?? "") ?? null;
 }
 
 // Elements that start and end on a line of their own.
@@ -50,8 +107,10 @@ const BLOCKS = new Set(["DIV", "P", "LI", "UL", "OL", "BLOCKQUOTE", "PRE", "TABL
 const UNSEEN = new Set(["SCRIPT", "STYLE", "HEAD", "TITLE", "TEMPLATE"]);
 
 /** Read the parts out of a tree of nodes — the editor's own, or stored HTML
- *  once parsed. Only three things are taken from it: text, line breaks, and
- *  the images `cidOf` recognizes; no other markup survives the reading.
+ *  once parsed. Only four things are taken from it: text, line breaks, the
+ *  images `cidOf` recognizes, and tables — in the editor the ones it was
+ *  given to show, in stored HTML whatever passes the cleaner; no other
+ *  markup survives the reading.
  *
  *  `live` is for the editor: the browser keeps one extra line break at the
  *  very end of an editable block so that the caret has a line to sit on, and
@@ -83,6 +142,10 @@ export function readParts(
           text = "";
           parts.push({ cid });
         }
+      } else if (tag === "TABLE" && tableOf(el as HTMLTableElement, live)) {
+        if (text) parts.push(text);
+        text = "";
+        parts.push(tableOf(el as HTMLTableElement, live) as TablePart);
       } else if (!UNSEEN.has(tag)) {
         const block = BLOCKS.has(tag);
         if (block && !lineStart()) text += "\n";
@@ -97,8 +160,17 @@ export function readParts(
   return parts;
 }
 
+/** The table an element stands for: one the editor is showing, or — in
+ *  stored HTML, or should the editor hold a table it was not given — what the
+ *  cleaner makes of it. `null` for a table not worth keeping as one, whose
+ *  words are then read as text. */
+function tableOf(el: HTMLTableElement, live: boolean): TablePart | null {
+  return (live ? shownTable(el) : null) ?? storedTable(el);
+}
+
 /** The parts of a stored HTML body. Parsed in a document of its own: nothing
- *  in it runs or loads, and it is never put on the page as markup. */
+ *  in it runs or loads, and it is never put on the page as markup. A table
+ *  in it is read through the cleaner again, not taken on trust. */
 export function htmlToParts(html: string): BodyPart[] {
   const doc = new DOMParser().parseFromString(html, "text/html");
   return readParts(doc.body, (img) => {
@@ -115,21 +187,45 @@ export function imagesIn(html: string | null | undefined): string[] {
     .map((p) => p.cid);
 }
 
-/** A body rebuilt around its images: `above`, then the images, then `below`.
- *  This is how text written from outside the editor (the AI co-author) meets
- *  a body that has images in it — the words are replaced, the images are
- *  kept, in order, under the new words and over whatever must stay last. */
-export function aroundImages(above: string, cids: string[], below: string): BodyPart[] {
+/** The images and tables of a stored HTML body, in order. */
+export function objectsIn(html: string | null | undefined): BodyPart[] {
+  if (!html) return [];
+  return htmlToParts(html).filter((p) => typeof p !== "string");
+}
+
+/** The words of a body: its text without the rows of its tables. */
+export function wordsOf(parts: BodyPart[]): string {
+  return parts.filter((p) => typeof p === "string").join("");
+}
+
+/** A body rebuilt around its images and tables: `above`, then they, then
+ *  `below`. This is how text written from outside the editor (the AI
+ *  co-author) meets a body that has them in it — the words are replaced, the
+ *  images and tables are kept, in order, under the new words and over
+ *  whatever must stay last. */
+export function around(above: string, objects: BodyPart[], below: string): BodyPart[] {
   const parts: BodyPart[] = [];
   if (above) parts.push(above);
-  for (const cid of cids) parts.push({ cid });
+  for (const object of objects) if (typeof object !== "string") parts.push(object);
   if (below) parts.push(below);
   return parts;
 }
 
-/** The same body with its text changed to `text`, each image staying where it
- *  was among the characters that did not change (found from both ends). An
- *  image inside the stretch that did change ends up right after it. */
+/** `around`, for images alone. */
+export function aroundImages(above: string, cids: string[], below: string): BodyPart[] {
+  return around(
+    above,
+    cids.map((cid) => ({ cid })),
+    below,
+  );
+}
+
+/** The same body with its text changed to `text`, each image and table
+ *  staying where it was among the characters that did not change (found from
+ *  both ends). One inside the stretch that did change ends up right after it.
+ *
+ *  `text` is the whole plain-text version, so it has the rows of every table
+ *  in it: those are taken back out, the table itself standing for them. */
 export function retext(parts: BodyPart[], text: string): BodyPart[] {
   const old = partsToText(parts);
   let head = 0;
@@ -143,19 +239,63 @@ export function retext(parts: BodyPart[], text: string): BodyPart[] {
     tail++;
   }
   const out: BodyPart[] = [];
-  let seen = 0; // characters of the old text passed so far
   let written = 0; // characters of the new text written so far
-  for (const part of parts) {
-    if (!isImage(part)) {
-      seen += part.length;
-      continue;
+  // A table that had nothing after it had no line end after it either: if
+  // text follows it now, that text's first line end is the one that sets
+  // the two apart, which the table stands for as well.
+  let open = false;
+  const write = (upTo: number) => {
+    let from = written;
+    written = Math.max(written, upTo);
+    if (open && from < upTo && text[from] === "\n") {
+      from++;
+      open = false;
     }
-    const at =
-      seen <= head ? seen : seen >= old.length - tail ? text.length - (old.length - seen) : text.length - tail;
-    if (at > written) out.push(text.slice(written, at));
-    written = Math.max(written, at);
+    if (from < upTo) {
+      out.push(text.slice(from, upTo));
+      open = false;
+    }
+  };
+  const shift = text.length - old.length;
+  // Where a stretch of the old text is in the new one: untouched before
+  // the part that changed, shifted after it, and inside it nowhere.
+  const place = (from: number, to: number) =>
+    to <= head ? from : from >= old.length - tail ? from + shift : null;
+  parts.forEach((part, i) => {
+    if (typeof part === "string") return;
+    // An image sits at a point of the old text. A table covers its rows
+    // there, with the line ends that set it apart from the text around it.
+    const start = partsToText(parts.slice(0, i)).length;
+    if (!isTable(part)) {
+      write(place(start, start) ?? text.length - tail);
+      out.push(part);
+      return;
+    }
+    const rowsEnd = partsToText(parts.slice(0, i + 1)).length;
+    const rows = rowsEnd - part.text.length;
+    const closed = typeof parts.slice(i + 1).find((p) => !isImage(p)) === "string";
+    // With both line ends if they are still there, with one, or bare: the
+    // text beside a table may have gone, line end and all.
+    const spans: [number, number][] = [
+      [start, rowsEnd + (closed ? 1 : 0)],
+      [rows, rowsEnd + (closed ? 1 : 0)],
+      [start, rowsEnd],
+      [rows, rowsEnd],
+    ];
+    const span = spans.find(([from, to]) => place(from, to) !== null);
+    if (span) {
+      const at = place(span[0], span[1]) as number;
+      write(at);
+      written = Math.max(written, at + span[1] - span[0]);
+      open = span[1] === rowsEnd;
+    } else {
+      // Its rows are somewhere in the text that changed: the table goes
+      // after that, and the rows stay behind as text.
+      write(text.length - tail);
+      open = false;
+    }
     out.push(part);
-  }
-  if (written < text.length) out.push(text.slice(written));
+  });
+  write(text.length);
   return out;
 }

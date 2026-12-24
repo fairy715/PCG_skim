@@ -15,8 +15,10 @@
   import { mentionsAttachment } from "../lib/attachHint";
   import {
     around,
+    cutAt,
     htmlToParts,
-    imagesIn,
+    insertAt,
+    isSignatureImage,
     isTable,
     objectsIn,
     partsToHtml,
@@ -24,6 +26,7 @@
     retext,
     shownTable,
     wordsOf,
+    type BodyPart,
   } from "../lib/bodyHtml";
   import { isInlineImageType, prepareInlineImage } from "../lib/inlineImage";
   import { pastedParts, type Pasted } from "../lib/tableClean";
@@ -88,10 +91,17 @@
       // with the unsaved words rewritten away.
       const moved = await api.setDraftAccount(draft.id, accountId, draft.body);
       draft.accountId = accountId;
-      if (draft.bodyHtml) {
+      if (draft.bodyHtml || moved.signatureImage) {
         // The backend rewrote the text; the images and tables stay where they
-        // are in it. The HTML is ours to bring in line, and to save.
-        const parts = retext(htmlToParts(draft.bodyHtml), moved.body);
+        // are in it — but for the picture under the old signature, which goes
+        // with it, and the new one's, which comes in its place. The HTML is
+        // ours to bring in line, and to save.
+        const kept = bodyParts().filter((p) => !isSignatureImage(p));
+        let parts = retext(kept, moved.body);
+        if (moved.signatureImage) {
+          const { contentId, at } = moved.signatureImage;
+          parts = insertAt(parts, at, { cid: contentId });
+        }
         draft.bodyHtml = partsToHtml(parts);
         // With a table in it the text is read back off the parts, so that the
         // two versions agree to the line end; without, it is the backend's.
@@ -177,35 +187,40 @@
     scheduleSave();
   }
 
+  /** The body as the parts it is made of. */
+  function bodyParts(): BodyPart[] {
+    if (!draft) return [];
+    return draft.bodyHtml ? htmlToParts(draft.bodyHtml) : [draft.body];
+  }
+
   /** Write the body from outside the editor — the AI co-author's text. The
    *  text is `above + below`, exactly as it was before bodies could hold
    *  images. Images and tables in the body are not the co-author's to touch:
-   *  they are kept, in order, under what it wrote and over the tail that must
-   *  stay last (signature, quoted original). */
-  function setBody(above: string, below: string) {
+   *  those in the tail that must stay last (signature, quoted original) stay
+   *  where they are in it, the rest are kept, in order, under what it wrote
+   *  and over that tail. */
+  function setBody(above: string, below: BodyPart[]) {
     if (!draft) return;
-    const objects = objectsIn(draft.bodyHtml);
-    if (objects.length === 0) {
-      draft.body = above + below;
-      draft.bodyHtml = null;
-      return;
-    }
+    const all = objectsIn(draft.bodyHtml);
+    const objects = all.slice(0, Math.max(0, all.length - objectCount(below)));
     // On a line of their own, not glued to the last word.
-    if (above && !above.endsWith("\n")) above += "\n";
+    if (objects.length > 0 && above && !above.endsWith("\n")) above += "\n";
     const parts = around(above, objects, below);
     draft.body = partsToText(parts);
     draft.bodyHtml = partsToHtml(parts);
   }
 
-  /** The words of the body — what the co-author reads and rewrites. A table
-   *  is not words: its rows are in `draft.body` (the plain-text version of
-   *  the message) but are left out here, or a rewrite would hand them back
-   *  as text beside the table itself. */
-  function words(): string {
-    if (!draft) return "";
-    if (!draft.bodyHtml) return draft.body;
-    const parts = htmlToParts(draft.bodyHtml);
-    return parts.some(isTable) ? wordsOf(parts) : draft.body;
+  const objectCount = (parts: BodyPart[]) => parts.filter((p) => typeof p !== "string").length;
+
+  /** The body split as `splitTail` splits its words — what the co-author
+   *  reads and rewrites, and what it leaves alone. A table is not words: its
+   *  rows are in `draft.body` (the plain-text version of the message) but are
+   *  left out here, or a rewrite would hand them back as text beside the
+   *  table itself. */
+  function splitBody(): [string, BodyPart[]] {
+    const parts = bodyParts();
+    const [current] = splitTail(wordsOf(parts));
+    return [current, cutAt(parts, current.length)[1]];
   }
 
   // ---- The original a reply or forward quotes with its formatting ----
@@ -413,7 +428,7 @@
    *  that tells the co-author where the user's own words stop. */
   const SIG_MARK = "\n\n-- \n";
   /** Signature and quoted original, preserved below AI-generated text. */
-  let quotedTail = "";
+  let quotedTail: BodyPart[] = [];
 
   // The AI drafting session: one shared conversation the user refines turn by
   // turn. User turns are instructions; assistant turns are the drafts the AI
@@ -473,7 +488,7 @@
     // Respect manual edits: sync what the user currently sees back into the last
     // assistant turn, so the AI revises exactly that. For new mail the turn
     // carries the subject header too, so a hand-edited subject is fed back.
-    const [current, tail] = splitTail(words());
+    const [current, tail] = splitBody();
     quotedTail = tail;
     if (current.trim()) {
       const synced = isReply
@@ -527,7 +542,7 @@
             body = parsed.body;
             if (subjectAuto && parsed.subject !== null) draft.subject = parsed.subject;
           }
-          setBody(quotedTail ? `${body}\n` : body, quotedTail);
+          setBody(quotedTail.length > 0 ? `${body}\n` : body, quotedTail);
         },
         done: () => {
           slowStart.clear();
@@ -542,7 +557,7 @@
             // Nothing usable came back — leave the instruction sitting in the
             // input (never committed, never cleared) and just say so.
             error = t("ai.empty_response");
-            if (draft && quotedTail && !draft.body) setBody("", quotedTail);
+            if (draft && quotedTail.length > 0 && !draft.body) setBody("", quotedTail);
           }
           aiBusy = false;
           scheduleSave();
@@ -553,7 +568,7 @@
           error = message;
           // The instruction was never committed or cleared, so it's still in
           // the input for the user to retry or fix — nothing to roll back.
-          if (draft && quotedTail && !draft.body) setBody("", quotedTail);
+          if (draft && quotedTail.length > 0 && !draft.body) setBody("", quotedTail);
         },
       },
     );
@@ -577,7 +592,7 @@
     if (!turn || turn.role !== "assistant") return;
 
     // Preserve whatever quoted original is currently below the editable text.
-    const [, tail] = splitTail(words());
+    const [, tail] = splitBody();
     quotedTail = tail;
 
     let body = turn.content;
@@ -586,7 +601,7 @@
       body = parsed.body;
       if (subjectAuto && parsed.subject !== null) draft.subject = parsed.subject;
     }
-    setBody(tail ? `${body}\n` : body, tail);
+    setBody(tail.length > 0 ? `${body}\n` : body, tail);
 
     // Truncate: keep this variant as the new head, discard all following iterations.
     convo = convo.slice(0, ai + 1);
@@ -672,8 +687,9 @@
     if (!draft || sending) return;
     // A picture in the text is not a file attached — but it may well be the
     // thing the words point at, so with one there the question is not asked.
-    // A table is neither: with only a table in the text it is asked as ever.
-    if (!anyway && attachments.length === 0 && imagesIn(draft.bodyHtml).length === 0 && mentionsAttachment(splitTail(draft.body)[0] + "\n" + draft.subject)) {
+    // A table is neither, nor is the picture under the signature: with only
+    // those in the text it is asked as ever.
+    if (!anyway && attachments.length === 0 && !objectsIn(draft.bodyHtml).some((p) => !isTable(p) && !isSignatureImage(p)) && mentionsAttachment(splitTail(draft.body)[0] + "\n" + draft.subject)) {
       missingAttachment = true;
       return;
     }

@@ -149,6 +149,40 @@ pub fn update_identity(
     Ok(())
 }
 
+/// The picture under this account's signature, as `(MIME type, bytes)`
+/// (fork addition).
+pub fn signature_image(conn: &Connection, id: &str) -> rusqlite::Result<Option<(String, Vec<u8>)>> {
+    conn.query_row(
+        "SELECT mime_type, data FROM signature_images WHERE account_id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+/// Put a picture under this account's signature, in place of any there was.
+pub fn set_signature_image(
+    conn: &Connection,
+    id: &str,
+    mime_type: &str,
+    data: &[u8],
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO signature_images (account_id, mime_type, data) VALUES (?1, ?2, ?3)
+         ON CONFLICT(account_id) DO UPDATE SET mime_type = excluded.mime_type, data = excluded.data",
+        params![id, mime_type, data],
+    )?;
+    Ok(())
+}
+
+pub fn clear_signature_image(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM signature_images WHERE account_id = ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
 pub fn delete(conn: &Connection, id: &str) -> rusqlite::Result<()> {
     // FTS rows are contentless and don't cascade — clear them first.
     conn.execute(

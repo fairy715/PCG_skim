@@ -129,6 +129,13 @@ export const api = {
     signature: string | null,
   ) =>
     invoke<Account>("update_account_identity", { accountId, displayName, signature }),
+  /** The picture under an account's signature, as a `data:` address to show;
+   *  null when it has none. */
+  signatureImage: (accountId: string) =>
+    invoke<string | null>("signature_image", { accountId }),
+  /** Put a picture under the signature, or take it away (null). */
+  setSignatureImage: (accountId: string, data: number[] | null) =>
+    invoke<string | null>("set_signature_image", { accountId, data }),
   /** Corrected servers or a new password, checked by signing in before
    *  anything is saved. A blank password keeps the stored one. */
   updateAccountServer: (accountId: string, input: ServerSettingsInput, password: string | null) =>
@@ -235,9 +242,14 @@ export const api = {
   getDraft: (draftId: number) => invoke<Draft>("get_draft", { draftId }),
   updateDraft: (draft: Draft) => invoke<void>("update_draft", { draft: saved(draft) }),
   /** Returns the moved draft: the signature travels with the account. `body` is
-   *  what the editor holds right now — the debounced save may not have run. */
+   *  what the editor holds right now — the debounced save may not have run.
+   *  `signatureImage` is the new mailbox's signature picture, already staged
+   *  on the draft, and where in the returned `body` it goes. */
   setDraftAccount: (draftId: number, accountId: string, body: string) =>
-    invoke<Draft>("set_draft_account", { draftId, accountId, body }),
+    invoke<Draft & { signatureImage?: { contentId: string; at: number } | null }>(
+      "set_draft_account",
+      { draftId, accountId, body },
+    ),
   saveServerDraft: (draft: Draft) =>
     invoke<void>("save_server_draft", { draft: saved(draft) }),
   editDraft: (messageId: number) => invoke<Draft>("edit_draft", { messageId }),

@@ -179,18 +179,56 @@ export function htmlToParts(html: string): BodyPart[] {
   });
 }
 
-/** The content ids of the images in a stored HTML body, in order. */
-export function imagesIn(html: string | null | undefined): string[] {
-  if (!html) return [];
-  return htmlToParts(html)
-    .filter(isImage)
-    .map((p) => p.cid);
-}
-
 /** The images and tables of a stored HTML body, in order. */
 export function objectsIn(html: string | null | undefined): BodyPart[] {
   if (!html) return [];
   return htmlToParts(html).filter((p) => typeof p !== "string");
+}
+
+/** Whether an image is the picture under the user's signature rather than one
+ *  put into this message. The backend names it so (`SIGNATURE_IMAGE_ID` in
+ *  commands/compose.rs). */
+export function isSignatureImage(part: BodyPart): boolean {
+  return isImage(part) && part.cid.startsWith("sig-");
+}
+
+/** The body cut in two where its words (see `wordsOf`) are `at` characters
+ *  in. Images and tables standing right at the cut stay with what is above. */
+export function cutAt(parts: BodyPart[], at: number): [BodyPart[], BodyPart[]] {
+  const above: BodyPart[] = [];
+  const below: BodyPart[] = [];
+  let left = at;
+  for (const part of parts) {
+    if (below.length > 0) below.push(part);
+    else if (typeof part !== "string") above.push(part);
+    else if (part.length <= left) {
+      above.push(part);
+      left -= part.length;
+    } else {
+      if (left > 0) above.push(part.slice(0, left));
+      below.push(part.slice(left));
+      left = 0;
+    }
+  }
+  return [above, below];
+}
+
+/** The body with `object` put in where its plain-text version (see
+ *  `partsToText`) is `at` characters in; at the very end if that is past it,
+ *  or inside a table's rows. */
+export function insertAt(parts: BodyPart[], at: number, object: BodyPart): BodyPart[] {
+  for (const [i, part] of parts.entries()) {
+    if (typeof part !== "string") continue;
+    const end = partsToText(parts.slice(0, i + 1)).length;
+    const from = at - (end - part.length);
+    if (from < 0 || at > end) continue;
+    return [
+      ...parts.slice(0, i),
+      ...[part.slice(0, from), object, part.slice(from)].filter((p) => p !== ""),
+      ...parts.slice(i + 1),
+    ];
+  }
+  return [...parts, object];
 }
 
 /** The words of a body: its text without the rows of its tables. */
@@ -203,11 +241,12 @@ export function wordsOf(parts: BodyPart[]): string {
  *  co-author) meets a body that has them in it — the words are replaced, the
  *  images and tables are kept, in order, under the new words and over
  *  whatever must stay last. */
-export function around(above: string, objects: BodyPart[], below: string): BodyPart[] {
+export function around(above: string, objects: BodyPart[], below: string | BodyPart[]): BodyPart[] {
   const parts: BodyPart[] = [];
   if (above) parts.push(above);
   for (const object of objects) if (typeof object !== "string") parts.push(object);
-  if (below) parts.push(below);
+  if (typeof below !== "string") parts.push(...below);
+  else if (below) parts.push(below);
   return parts;
 }
 

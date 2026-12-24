@@ -517,6 +517,63 @@ pub async fn update_account_identity(
         .ok_or_else(|| SkimError::other("account", "account not found"))
 }
 
+/// The largest picture a signature takes. It goes out with every message, and
+/// the settings page scales a logo down to a few dozen kilobytes first; this
+/// only stops something that was not.
+const MAX_SIGNATURE_IMAGE_BYTES: usize = 512 * 1024;
+
+fn image_data_url(mime_type: &str, data: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "data:{mime_type};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(data)
+    )
+}
+
+/// The picture under an account's signature, for the settings page to show
+/// (fork addition).
+#[tauri::command]
+pub async fn signature_image(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<Option<String>> {
+    let image = state
+        .db
+        .call(move |conn| db_accounts::signature_image(conn, &account_id))
+        .await?;
+    Ok(image.map(|(mime_type, data)| image_data_url(&mime_type, &data)))
+}
+
+/// Put a picture under an account's signature, or take it away (`None`).
+/// What kind it is comes from the bytes, and only what every mail program
+/// shows is taken. Returns it as it is now shown.
+#[tauri::command]
+pub async fn set_signature_image(
+    state: State<'_, AppState>,
+    account_id: String,
+    data: Option<Vec<u8>>,
+) -> Result<Option<String>> {
+    let Some(data) = data else {
+        state
+            .db
+            .call(move |conn| db_accounts::clear_signature_image(conn, &account_id))
+            .await?;
+        return Ok(None);
+    };
+    if data.len() > MAX_SIGNATURE_IMAGE_BYTES {
+        return Err(SkimError::other("account", "image too large"));
+    }
+    let Some(mime_type) = crate::db::draft_attachments::image_type(&data) else {
+        return Err(SkimError::other("account", "not an image"));
+    };
+    let shown = image_data_url(mime_type, &data);
+    state
+        .db
+        .call(move |conn| db_accounts::set_signature_image(conn, &account_id, mime_type, &data))
+        .await?;
+    Ok(Some(shown))
+}
+
 #[tauri::command]
 pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> Result<()> {
     if let Some(handle) = state.engines.lock().await.remove(&account_id) {

@@ -402,6 +402,8 @@ pub fn run() {
             commands::accounts::start_google_oauth,
             commands::accounts::start_microsoft_oauth,
             commands::accounts::update_account_identity,
+            commands::accounts::signature_image,
+            commands::accounts::set_signature_image,
             commands::accounts::update_account_server,
             commands::accounts::pop3_keep_days,
             commands::accounts::set_pop3_keep_days,

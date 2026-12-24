@@ -22,11 +22,32 @@ export interface InlineImage {
   bytes: Uint8Array;
 }
 
+/** What a picture is scaled down to fit in. */
+interface Box {
+  width: number;
+  height: number;
+  /** A file over this is redrawn even if it fits (an animated GIF, say). */
+  bytes: number;
+}
+
+/** The picture under a signature goes out with every message, at its own size
+ *  in mail programs that know no other: logo-sized, whatever was picked. */
+const SIGNATURE_BOX: Box = { width: 320, height: 120, bytes: 200 * 1024 };
+
+/** The bytes to store for the picture under a signature; see
+ *  `prepareInlineImage`. */
+export function prepareSignatureImage(file: File): Promise<InlineImage | null> {
+  return prepareInlineImage(file, SIGNATURE_BOX);
+}
+
 /** The bytes to store for a picture going into the body: the file itself when
  *  it is small enough and in a format everyone reads, otherwise a redrawn
  *  copy — no wider than `MAX_IMAGE_WIDTH`, same proportions. `null` when the
  *  file is not a picture this can show; the caller attaches it instead. */
-export async function prepareInlineImage(file: File): Promise<InlineImage | null> {
+export async function prepareInlineImage(
+  file: File,
+  box: Box = { width: MAX_IMAGE_WIDTH, height: Infinity, bytes: Infinity },
+): Promise<InlineImage | null> {
   if (!isInlineImageType(file.type)) return null;
   let bitmap: ImageBitmap;
   try {
@@ -35,10 +56,10 @@ export async function prepareInlineImage(file: File): Promise<InlineImage | null
     return null; // says it is an image, does not decode as one
   }
   try {
-    if (AS_IS.includes(file.type) && bitmap.width <= MAX_IMAGE_WIDTH) {
+    const scale = Math.min(1, box.width / bitmap.width, box.height / bitmap.height);
+    if (AS_IS.includes(file.type) && scale === 1 && file.size <= box.bytes) {
       return { name: file.name, bytes: new Uint8Array(await file.arrayBuffer()) };
     }
-    const scale = Math.min(1, MAX_IMAGE_WIDTH / bitmap.width);
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(bitmap.width * scale));
     canvas.height = Math.max(1, Math.round(bitmap.height * scale));

@@ -90,11 +90,20 @@ pub async fn create_draft(state: State<'_, AppState>, account_id: Option<String>
         .into_iter()
         .find(|a| account_id.as_ref().is_none_or(|id| *id == a.id))
         .ok_or_else(|| SkimError::other("mail", "no account configured"))?;
-    let body = signature_block(account.signature.as_deref());
     state
         .db
-        .call(move |conn| drafts::create(conn, &account.id, "new", None, "", "", &body))
+        .call(move |conn| new_draft(conn, &account.id))
         .await
+}
+
+/// A fresh message from this mailbox: nothing but its sign-off.
+fn new_draft(conn: &rusqlite::Connection, account_id: &str) -> rusqlite::Result<Draft> {
+    let sign_off = SignOff::of(conn, account_id)?;
+    let tx = conn.unchecked_transaction()?;
+    let mut draft = drafts::create(&tx, account_id, "new", None, "", "", &sign_off.block())?;
+    sign_off.place_image(&tx, &mut draft, "")?;
+    tx.commit()?;
+    Ok(draft)
 }
 
 #[tauri::command]
@@ -114,30 +123,143 @@ pub async fn update_draft(state: State<'_, AppState>, draft: Draft) -> Result<()
         .await
 }
 
-/// The opening body of a reply or forward: the sign-off above the quoted
-/// original, which is where a reply is actually signed — and where the
-/// composer's own tail split expects to find it, so the AI co-author rewrites
-/// the words above and leaves both of these alone.
-fn reply_body(signature: Option<&str>, quoted: &str) -> String {
-    format!("{}{quoted}", signature_block(signature))
+/// How a mailbox signs: its signature text, and the picture under it (a
+/// company logo — fork addition, see pcg/寫信格式設計.md, stage 4). Either may
+/// be missing; with neither, a draft starts empty.
+#[derive(Default)]
+struct SignOff {
+    text: Option<String>,
+    /// `(MIME type, bytes)`.
+    image: Option<(String, Vec<u8>)>,
 }
 
-/// Swap one account's signature block for another's in a draft body.
+/// What the content id of a signature's picture starts with. The composer
+/// tells it by this from a picture the user put in the message (see
+/// `isSignatureImage` in lib/bodyHtml.ts).
+const SIGNATURE_IMAGE_ID: &str = "sig-";
+
+impl SignOff {
+    fn of(conn: &rusqlite::Connection, account_id: &str) -> rusqlite::Result<Self> {
+        Ok(Self {
+            text: conn.query_row(
+                "SELECT signature FROM accounts WHERE id = ?1",
+                rusqlite::params![account_id],
+                |r| r.get(0),
+            )?,
+            image: crate::db::accounts::signature_image(conn, account_id)?,
+        })
+    }
+
+    /// Its text in a draft's body. A picture stands on a line of its own
+    /// after this, and is signed off by the `-- ` line like any signature,
+    /// whether or not there is text to go with it.
+    fn block(&self) -> String {
+        let text = signature_block(self.text.as_deref());
+        match (&self.image, text.is_empty()) {
+            (None, _) => text,
+            (Some(_), false) => format!("{text}\n"),
+            (Some(_), true) => "\n\n-- \n".into(),
+        }
+    }
+
+    /// Stage the picture on a draft; returns its content id.
+    fn stage_image(
+        &self,
+        conn: &rusqlite::Connection,
+        draft_id: i64,
+    ) -> rusqlite::Result<Option<String>> {
+        let Some((mime_type, data)) = &self.image else {
+            return Ok(None);
+        };
+        let content_id = format!(
+            "{SIGNATURE_IMAGE_ID}{}@skim.local",
+            uuid::Uuid::new_v4().simple()
+        );
+        let extension = match mime_type.as_str() {
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            _ => "png",
+        };
+        draft_attachments::add_inline(
+            conn,
+            draft_id,
+            &format!("logo.{extension}"),
+            mime_type,
+            &content_id,
+            data,
+        )?;
+        Ok(Some(content_id))
+    }
+
+    /// Put the picture into a draft just created with this sign-off as its
+    /// body, over `below` (the original a reply quotes as text). Without a
+    /// picture the draft stays the plain one it is.
+    fn place_image(
+        &self,
+        conn: &rusqlite::Connection,
+        draft: &mut Draft,
+        below: &str,
+    ) -> rusqlite::Result<()> {
+        let Some(content_id) = self.stage_image(conn, draft.id)? else {
+            return Ok(());
+        };
+        // As the composer writes a body with a picture in it (`partsToHtml`).
+        draft.body_html = Some(format!(
+            "{}<img src=\"cid:{content_id}\" alt=\"\">{}",
+            sanitize::text_as_html(&self.block()),
+            sanitize::text_as_html(below)
+        ));
+        drafts::update(conn, draft)
+    }
+}
+
+/// Swap one mailbox's signature block for another's in a draft body. Returns
+/// the body and where in it (in bytes) the new block ends, which is where
+/// that mailbox's picture goes.
 ///
 /// Only an *untouched* block is replaced: once the user has edited the sign-off
 /// it is theirs, and changing mailbox must not throw the edit away. The From
 /// picker only appears on a fresh compose, so there is never a quoted tail
 /// below the block to preserve — an empty outgoing block simply appends.
-fn reword_signature(body: &str, from: Option<&str>, to: Option<&str>) -> String {
-    let old = signature_block(from);
-    let new = signature_block(to);
-    if old == new {
-        return body.to_string();
+fn swap_sign_off(body: &str, from: &SignOff, to: &SignOff) -> (String, usize) {
+    let (old, new) = (from.block(), to.block());
+    // The line end before a picture is the picture's: it goes when the user
+    // takes the picture out, and the text is no less untouched for it.
+    let text = if from.image.is_some() {
+        old.trim_end_matches('\n')
+    } else {
+        old.as_str()
+    };
+    match body.rfind(text).filter(|_| !text.is_empty()) {
+        Some(at) => {
+            let mut rest = &body[at + text.len()..];
+            if from.image.is_some() {
+                rest = rest.strip_prefix('\n').unwrap_or(rest);
+            }
+            (format!("{}{new}{rest}", &body[..at]), at + new.len())
+        }
+        None if old == new => (body.to_string(), body.len()),
+        None => (format!("{body}{new}"), body.len() + new.len()),
     }
-    match body.rfind(&old).filter(|_| !old.is_empty()) {
-        Some(at) => format!("{}{new}{}", &body[..at], &body[at + old.len()..]),
-        None => format!("{body}{new}"),
-    }
+}
+
+/// A draft moved to another mailbox.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovedDraft {
+    #[serde(flatten)]
+    draft: Draft,
+    /// The new mailbox's signature picture, staged on the draft and not yet
+    /// in its body — the composer holds that — and where in `body` it goes,
+    /// counted as JavaScript counts a string.
+    signature_image: Option<SignatureImageAt>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SignatureImageAt {
+    content_id: String,
+    at: usize,
 }
 
 /// Move a draft to another mailbox — the From picker in the unified view.
@@ -149,56 +271,59 @@ fn reword_signature(body: &str, from: Option<&str>, to: Option<&str>) -> String 
 /// otherwise reword a stale copy and hand the newer text back as a deletion.
 ///
 /// Returns the updated draft: the signature travels with the account, so the
-/// composer has a new body to show.
+/// composer has a new body to show — and a new signature picture to put in it.
 #[tauri::command]
 pub async fn set_draft_account(
     state: State<'_, AppState>,
     draft_id: i64,
     account_id: String,
     body: String,
-) -> Result<Draft> {
+) -> Result<MovedDraft> {
     let moved = state
         .db
-        .call(move |conn| {
-            use rusqlite::OptionalExtension;
-            // The mailbox it is leaving, read under the same guard the update
-            // uses — absent means the draft is already tied to a server copy.
-            let was: Option<String> = conn
-                .query_row(
-                    "SELECT account_id FROM drafts
-                     WHERE id = ?1 AND origin_message_id IS NULL AND imap_message_id IS NULL",
-                    rusqlite::params![draft_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(was) = was else { return Ok(None) };
-
-            conn.execute(
-                "UPDATE drafts SET account_id = ?2 WHERE id = ?1",
-                rusqlite::params![draft_id, &account_id],
-            )?;
-            let Some(mut draft) = drafts::get(conn, draft_id)? else {
-                return Ok(None);
-            };
-            draft.body = reword_signature(
-                &body,
-                signature_of(conn, &was)?.as_deref(),
-                signature_of(conn, &account_id)?.as_deref(),
-            );
-            drafts::update(conn, &draft)?;
-            Ok(Some(draft))
-        })
+        .call(move |conn| move_draft(conn, draft_id, &account_id, &body))
         .await?;
     moved.ok_or_else(|| SkimError::other("compose", "draft is already tied to a mailbox"))
 }
 
-/// This account's stored signature, if any.
-fn signature_of(conn: &rusqlite::Connection, account_id: &str) -> rusqlite::Result<Option<String>> {
-    conn.query_row(
-        "SELECT signature FROM accounts WHERE id = ?1",
-        rusqlite::params![account_id],
-        |r| r.get(0),
-    )
+fn move_draft(
+    conn: &rusqlite::Connection,
+    draft_id: i64,
+    account_id: &str,
+    body: &str,
+) -> rusqlite::Result<Option<MovedDraft>> {
+    use rusqlite::OptionalExtension;
+    // The mailbox it is leaving, read under the same guard the update
+    // uses — absent means the draft is already tied to a server copy.
+    let was: Option<String> = conn
+        .query_row(
+            "SELECT account_id FROM drafts
+             WHERE id = ?1 AND origin_message_id IS NULL AND imap_message_id IS NULL",
+            rusqlite::params![draft_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(was) = was else { return Ok(None) };
+
+    conn.execute(
+        "UPDATE drafts SET account_id = ?2 WHERE id = ?1",
+        rusqlite::params![draft_id, account_id],
+    )?;
+    let Some(mut draft) = drafts::get(conn, draft_id)? else {
+        return Ok(None);
+    };
+    let now = SignOff::of(conn, account_id)?;
+    let (body, end) = swap_sign_off(body, &SignOff::of(conn, &was)?, &now);
+    let at = body[..end].encode_utf16().count();
+    draft.body = body;
+    drafts::update(conn, &draft)?;
+    let signature_image = now
+        .stage_image(conn, draft_id)?
+        .map(|content_id| SignatureImageAt { content_id, at });
+    Ok(Some(MovedDraft {
+        draft,
+        signature_image,
+    }))
 }
 
 /// Persist edits to a draft and queue the write-back to the IMAP Drafts folder so
@@ -491,11 +616,12 @@ fn build_reply_draft(
     let Some((account_id, subject, from_name, from_addr, to_json, cc_json, date)) = row else {
         return Ok(None);
     };
-    let (account_email, signature): (String, Option<String>) = conn.query_row(
-        "SELECT email, signature FROM accounts WHERE id = ?1",
+    let account_email: String = conn.query_row(
+        "SELECT email FROM accounts WHERE id = ?1",
         rusqlite::params![account_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
     )?;
+    let sign_off = SignOff::of(conn, &account_id)?;
 
     // Recipients.
     let to_field = match mode_for_db {
@@ -565,11 +691,13 @@ fn build_reply_draft(
     // All of it or none: a reply must not come up without its original
     // because something failed halfway.
     let tx = conn.unchecked_transaction()?;
-    // With its formatting the original is not part of the body.
-    let body = reply_body(
-        signature.as_deref(),
-        if rich.is_some() { "" } else { &quoted },
-    );
+    // The sign-off goes above the quoted original, which is where a reply is
+    // actually signed — and where the composer's own tail split expects to
+    // find it, so the AI co-author rewrites the words above and leaves both
+    // of these alone. With its formatting the original is not part of the
+    // body.
+    let below = if rich.is_some() { "" } else { quoted.as_str() };
+    let body = format!("{}{below}", sign_off.block());
     let mut draft = drafts::create(
         &tx,
         &account_id,
@@ -579,6 +707,7 @@ fn build_reply_draft(
         &subject_field,
         &body,
     )?;
+    sign_off.place_image(&tx, &mut draft, below)?;
     if let Some(rich) = rich {
         for image in &rich.images {
             draft_attachments::add_inline(
@@ -1041,7 +1170,22 @@ pub async fn open_compose_window(app: AppHandle, draft_id: i64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::reword_signature;
+    use super::{new_draft, swap_sign_off, SignOff};
+
+    fn text_only(signature: Option<&str>) -> SignOff {
+        SignOff {
+            text: signature.map(Into::into),
+            image: None,
+        }
+    }
+
+    fn reword_signature(body: &str, from: Option<&str>, to: Option<&str>) -> String {
+        swap_sign_off(body, &text_only(from), &text_only(to)).0
+    }
+
+    fn reply_body(signature: Option<&str>, quoted: &str) -> String {
+        format!("{}{quoted}", text_only(signature).block())
+    }
 
     /// One message with a PDF on it, in a fresh database; the file lives in
     /// `dir`. Returns the message's id.
@@ -1139,14 +1283,14 @@ mod tests {
     fn a_reply_is_signed_above_the_quote() {
         let quoted = "\n\nOn Fri, Bob <bob@x.com> wrote:\n> hi\n";
         assert_eq!(
-            super::reply_body(Some("Jane"), quoted),
+            reply_body(Some("Jane"), quoted),
             "\n\n-- \nJane\n\nOn Fri, Bob <bob@x.com> wrote:\n> hi\n"
         );
         // The composer finds the quote by this anchor; the signature must not
         // sit between the two newlines and the "On ".
-        assert!(super::reply_body(Some("Jane"), quoted).contains("\n\nOn "));
+        assert!(reply_body(Some("Jane"), quoted).contains("\n\nOn "));
         // No signature leaves the reply exactly as it was before the feature.
-        assert_eq!(super::reply_body(None, quoted), quoted);
+        assert_eq!(reply_body(None, quoted), quoted);
     }
 
     #[test]
@@ -1781,5 +1925,237 @@ mod tests {
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- A picture under the signature ----
+
+    fn set_logo(conn: &rusqlite::Connection, account_id: &str) {
+        crate::db::accounts::set_signature_image(conn, account_id, "image/png", PIXEL).unwrap();
+    }
+
+    fn add_account(conn: &rusqlite::Connection, id: &str, signature: Option<&str>) {
+        conn.execute(
+            "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, signature, created_at)
+             VALUES (?1, ?1 || '@example.com', 'custom', 'i', 's', ?2, 0)",
+            rusqlite::params![id, signature],
+        )
+        .unwrap();
+    }
+
+    /// The one signature picture staged on a draft.
+    fn logo_of(conn: &rusqlite::Connection, draft_id: i64) -> String {
+        let ids: Vec<String> = draft_attachments::inline_ids(conn, draft_id)
+            .unwrap()
+            .into_iter()
+            .filter(|id| id.starts_with("sig-"))
+            .collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let id = ids[0].clone();
+        assert!(is_our_content_id(id.strip_prefix("sig-").unwrap()), "{id}");
+        id
+    }
+
+    #[test]
+    fn a_new_message_starts_with_the_picture_under_the_signature() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            add_account(conn, "a1", Some("Alex <PCI>\nIT"));
+            add_account(conn, "a2", None);
+
+            // Without a picture: the plain draft it always was.
+            let plain = new_draft(conn, "a1")?;
+            assert_eq!(plain.body, "\n\n-- \nAlex <PCI>\nIT");
+            assert_eq!(plain.body_html, None);
+            let bare = new_draft(conn, "a2")?;
+            assert_eq!((bare.body.as_str(), bare.body_html), ("", None));
+
+            set_logo(conn, "a1");
+            set_logo(conn, "a2");
+            let signed = new_draft(conn, "a1")?;
+            let logo = logo_of(conn, signed.id);
+            assert_eq!(signed.body, "\n\n-- \nAlex <PCI>\nIT\n");
+            assert_eq!(
+                signed.body_html,
+                Some(format!(
+                    "<br><br>-- <br>Alex &lt;PCI&gt;<br>IT<br><img src=\"cid:{logo}\" alt=\"\">"
+                ))
+            );
+            // Stored as returned, and never listed as an attached file.
+            let stored = drafts::get(conn, signed.id)?.unwrap();
+            assert_eq!(stored.body_html, signed.body_html);
+            assert!(draft_attachments::list(conn, signed.id)?.is_empty());
+
+            // A picture alone is a signature too.
+            let bare = new_draft(conn, "a2")?;
+            let logo = logo_of(conn, bare.id);
+            assert_eq!(bare.body, "\n\n-- \n");
+            assert_eq!(
+                bare.body_html,
+                Some(format!("<br><br>-- <br><img src=\"cid:{logo}\" alt=\"\">"))
+            );
+
+            // Taken away again, the next draft is plain; the one being
+            // written keeps the picture it has.
+            crate::db::accounts::clear_signature_image(conn, "a1")?;
+            assert_eq!(new_draft(conn, "a1")?.body_html, None);
+            assert_eq!(draft_attachments::load_inline(conn, signed.id)?.len(), 1);
+
+            // And it goes with its account.
+            crate::db::accounts::delete(conn, "a2")?;
+            assert_eq!(crate::db::accounts::signature_image(conn, "a2")?, None);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_reply_has_the_picture_over_the_original() {
+        let dir = scratch("logo-reply");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(conn, &dir, None, Some("one\r\ntwo < three"), &[]);
+            set_logo(conn, "a1");
+            // Quoted as text: signature, picture, then the quote, in both versions.
+            let draft = super::build_reply_draft(conn, message, "reply")?.expect("draft");
+            let logo = logo_of(conn, draft.id);
+            let quoted =
+                "\n\nOn 2026-12-22 09:14, Kiya <kiya@asics.com> wrote:\n> one\n> two < three\n";
+            assert_eq!(draft.body, format!("\n\n-- \nAlex\n{quoted}"));
+            assert_eq!(
+                draft.body_html,
+                Some(format!(
+                    "<br><br>-- <br>Alex<br><img src=\"cid:{logo}\" alt=\"\">{}",
+                    crate::mail::sanitize::text_as_html(quoted)
+                ))
+            );
+            assert!(draft.quote.is_none());
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_signed_reply_is_sent_with_its_picture_and_the_originals() {
+        use crate::mail::smtp;
+        let dir = scratch("logo-sent");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(
+                conn,
+                &dir,
+                Some(OUTLOOK),
+                Some(OUTLOOK_TEXT),
+                &outlook_files(),
+            );
+            set_logo(conn, "a1");
+            let draft = super::build_reply_draft(conn, message, "reply")?.expect("draft");
+            let logo = logo_of(conn, draft.id);
+            assert!(draft.quote.is_some());
+            assert_eq!(
+                draft.body, "\n\n-- \nAlex\n",
+                "the original is not in the body"
+            );
+
+            let account = crate::db::accounts::list(conn)?.remove(0);
+            let send = |quoting: bool| {
+                drafts::set_quote_on(conn, draft.id, quoting).unwrap();
+                let refs = smtp::OutgoingRefs {
+                    quote: drafts::quote(conn, draft.id).unwrap(),
+                    ..Default::default()
+                };
+                let raw = smtp::build_message(
+                    &account,
+                    &drafts::get(conn, draft.id).unwrap().unwrap(),
+                    &refs,
+                    &draft_attachments::load_for_send(conn, draft.id).unwrap(),
+                    &draft_attachments::load_inline(conn, draft.id).unwrap(),
+                    None,
+                    false,
+                )
+                .unwrap();
+                crate::mail::parse::parse_body(&raw)
+            };
+            let ids = |mail: &crate::mail::parse::ParsedBody| -> Vec<String> {
+                assert!(mail.attachments.iter().all(|a| a.is_inline), "no paperclip");
+                mail.attachments
+                    .iter()
+                    .filter_map(|a| a.content_id.clone())
+                    .collect()
+            };
+
+            let with = send(true);
+            let shown = ids(&with);
+            assert_eq!(shown.len(), 2, "our logo and the sender's: {shown:?}");
+            let html = with.html.unwrap();
+            let (own, quoted) = html.split_once("<blockquote").expect("a quote");
+            assert!(own.contains(&format!("cid:{logo}")) && !quoted.contains(&logo));
+
+            // Without the original only our own picture goes.
+            assert_eq!(ids(&send(false)), vec![logo]);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_picture_follows_the_mailbox() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            add_account(conn, "logo", Some("Alex"));
+            add_account(conn, "text", Some("小龍 🏭"));
+            add_account(conn, "both", Some("小龍 🏭"));
+            add_account(conn, "only", None);
+            for id in ["logo", "both", "only"] {
+                set_logo(conn, id);
+            }
+            let draft = new_draft(conn, "logo")?;
+            let go = |to: &str, body: &str| {
+                let moved = super::move_draft(conn, draft.id, to, body)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(moved.draft.account_id, to);
+                (moved.draft.body, moved.signature_image.map(|i| i.at))
+            };
+            // Counted as JavaScript counts: the factory is two.
+            assert_eq!(
+                go("both", "Hi 🏭\n\n-- \nAlex\nPS"),
+                ("Hi 🏭\n\n-- \n小龍 🏭\nPS".into(), Some(17))
+            );
+            // To the same words without a picture, and back.
+            assert_eq!(
+                go("text", "Hi\n\n-- \n小龍 🏭\n"),
+                ("Hi\n\n-- \n小龍 🏭".into(), None)
+            );
+            assert_eq!(
+                go("both", "Hi\n\n-- \n小龍 🏭"),
+                ("Hi\n\n-- \n小龍 🏭\n".into(), Some(14))
+            );
+            // The picture deleted by hand took its line end with it: the
+            // text is still the untouched signature.
+            assert_eq!(
+                go("only", "Hi\n\n-- \n小龍 🏭"),
+                ("Hi\n\n-- \n".into(), Some(8))
+            );
+            assert_eq!(
+                go("logo", "Hi\n\n-- "),
+                ("Hi\n\n-- \nAlex\n".into(), Some(13))
+            );
+            // Every id handed out names a picture staged on the draft.
+            let staged = draft_attachments::inline_ids(conn, draft.id)?;
+            let last = super::move_draft(conn, draft.id, "only", "x")?.unwrap();
+            let id = last.signature_image.unwrap().content_id;
+            assert!(!staged.contains(&id));
+            assert!(draft_attachments::inline_image(conn, draft.id, &id)?.is_some());
+
+            // As the composer receives it: a draft, and the picture beside it.
+            let told =
+                serde_json::to_value(super::move_draft(conn, draft.id, "text", "x")?).unwrap();
+            assert_eq!(told["accountId"], "text");
+            assert!(told["signatureImage"].is_null());
+            Ok(())
+        })
+        .unwrap();
     }
 }

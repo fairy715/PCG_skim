@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { getVersion } from "@tauri-apps/api/app";
   import { listen } from "@tauri-apps/api/event";
   import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
@@ -6,6 +7,7 @@
   import { aiApi, aiStream, api, credentialStoreError, errorCode, errorMessage } from "../../lib/api";
   import type { AiModel, AiProvider, DirectoryView, ImportProgress, McpStatus } from "../../lib/api";
   import { copyText } from "../../lib/clipboard";
+  import { prepareSignatureImage } from "../../lib/inlineImage";
   import { backdropClose } from "../../lib/backdrop";
   import { LOCALES, getLocale, setLocale, t, type Locale } from "../../lib/i18n/index.svelte";
   import { createOllamaDetection, ollamaV1 } from "../../lib/ollama-detect.svelte";
@@ -520,6 +522,40 @@
     }
   }
 
+  // The picture under each account's signature, as an address to show; null
+  // once known to have none. Read when the page that shows them is opened.
+  const sigImage = $state<Record<string, string | null>>({});
+  const sigImageError = $state<Record<string, string>>({});
+  $effect(() => {
+    if (tab !== "write") return;
+    for (const { id } of mail.accounts) {
+      if (untrack(() => id in sigImage)) continue;
+      void api
+        .signatureImage(id)
+        .then((image) => (sigImage[id] = image))
+        .catch(() => {});
+    }
+  });
+
+  async function setSigImage(a: Account, data: number[] | null) {
+    sigImageError[a.id] = "";
+    try {
+      sigImage[a.id] = await api.setSignatureImage(a.id, data);
+    } catch (e) {
+      sigImageError[a.id] = errorMessage(e);
+    }
+  }
+
+  async function pickSigImage(a: Account, e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    const image = await prepareSignatureImage(file);
+    input.value = ""; // allow re-picking the same file
+    if (image) await setSigImage(a, Array.from(image.bytes));
+    else sigImageError[a.id] = t("settings.signature_image_bad");
+  }
+
   // Server settings of one password account, open only while being edited.
   let serverEdit = $state<{
     id: string;
@@ -856,7 +892,7 @@
     ["account", "settings.add_account", "add account 新增 帳號"],
     ["account", "settings.remove_account", "remove disconnect delete account 刪除"],
     ["write", "settings.sender_name", "name from sender 名字"],
-    ["write", "settings.signature", "signature 簽名"],
+    ["write", "settings.signature", "signature logo picture 簽名 圖片"],
     ["write", "settings.write_undo", "undo send recall attachment 復原 撤回 附件"],
     ["look", "settings.language", "language bahasa 語言 中文 english"],
     ["look", "settings.theme", "theme dark light color 主題 深色 淺色"],
@@ -1348,6 +1384,33 @@
                       placeholder={t("settings.signature_ph")}
                       aria-label={t("settings.signature")}
                     ></textarea>
+                    {#if account.id in sigImage}
+                      <div class="sig-image">
+                        {#if sigImage[account.id]}
+                          <img src={sigImage[account.id]} alt="" />
+                        {/if}
+                        <label class="sig-pick">
+                          {sigImage[account.id]
+                            ? t("settings.signature_image_change")
+                            : t("settings.signature_image_add")}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/gif,image/webp,image/bmp"
+                            onchange={(e) => void pickSigImage(account, e)}
+                          />
+                        </label>
+                        {#if sigImage[account.id]}
+                          <button class="sig-pick" onclick={() => void setSigImage(account, null)}>
+                            {t("settings.signature_image_remove")}
+                          </button>
+                        {/if}
+                      </div>
+                      {#if sigImageError[account.id]}
+                        <p class="sig-error" role="alert">{sigImageError[account.id]}</p>
+                      {:else if !sigImage[account.id]}
+                        <p class="shint">{t("settings.signature_image_hint")}</p>
+                      {/if}
+                    {/if}
                   </div>
                 </div>
               </div>
@@ -2064,6 +2127,49 @@
     width: auto;
     min-width: 220px;
     max-width: 100%;
+  }
+  .sig-image {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-top: 8px;
+  }
+  .sig-image img {
+    max-width: 200px;
+    max-height: 75px;
+    /* As a recipient sees it: a logo is drawn for white paper. */
+    padding: 6px;
+    border-radius: var(--radius-s);
+    background: #fff;
+  }
+  .sig-pick {
+    position: relative;
+    font-size: 12.5px;
+    color: var(--text-dim);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    text-decoration-color: var(--hairline-strong);
+    cursor: pointer;
+  }
+  .sig-pick:hover,
+  .sig-pick:focus-within {
+    color: var(--text);
+    text-decoration-color: currentColor;
+  }
+  .sig-pick input {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .sig-error {
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--danger);
+  }
+  .sval .shint {
+    margin-top: 4px;
   }
   .sval input:focus,
   .sval textarea:focus,

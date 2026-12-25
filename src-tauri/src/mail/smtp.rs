@@ -118,7 +118,12 @@ pub fn build_message(
 ) -> Result<Vec<u8>> {
     let from = from_mailbox(account)?;
 
-    let mut builder = Message::builder().from(from);
+    // The `Bcc` header stays in what is built here (lettre drops it unless
+    // told otherwise): it is the only place the blind recipients are written
+    // down, and [`send`] reads who to deliver to from these bytes. It is in
+    // the copy kept under Sent and Drafts, as in any mail program, and is
+    // taken out of what goes on the wire (see [`without_bcc`]).
+    let mut builder = Message::builder().from(from).keep_bcc();
 
     let to = parse_recipients(&draft.to);
     let cc = parse_recipients(&draft.cc);
@@ -457,15 +462,59 @@ pub async fn send(account: &Account, credentials: &Credentials, raw: &[u8]) -> R
 
     let transport = builder.build();
 
+    // Who gets it comes from all of To, Cc and Bcc; what they get has no Bcc.
     let envelope = envelope_from_raw(account, raw)?;
+    let wire = without_bcc(raw);
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        transport.send_raw(&envelope, raw),
+        transport.send_raw(&envelope, &wire),
     )
     .await
     .map_err(|_| SkimError::other("network", "SMTP send timed out"))?
     .map_err(map_smtp_error)?;
     Ok(())
+}
+
+/// The message as its recipients get it: without the `Bcc` header, which
+/// would tell every one of them who the blind copies went to. Only the header
+/// block is looked at — a body line that happens to begin with "Bcc:" is the
+/// writer's own text.
+fn without_bcc(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let mut kept = Vec::with_capacity(raw.len());
+    let mut removed = false;
+    let mut dropping = false;
+    let mut pos = 0;
+    while pos < raw.len() {
+        let end = raw[pos..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(raw.len(), |i| pos + i + 1);
+        let line = &raw[pos..end];
+        // The empty line ends the headers; everything after it is the body.
+        if line == b"\r\n" || line == b"\n" {
+            kept.extend_from_slice(&raw[pos..]);
+            break;
+        }
+        // A line that starts with a space or a tab continues the header
+        // above it, and shares its fate.
+        if !matches!(line.first(), Some(b' ' | b'\t')) {
+            dropping = line
+                .iter()
+                .position(|b| *b == b':')
+                .is_some_and(|colon| line[..colon].trim_ascii().eq_ignore_ascii_case(b"bcc"));
+        }
+        if dropping {
+            removed = true;
+        } else {
+            kept.extend_from_slice(line);
+        }
+        pos = end;
+    }
+    if removed {
+        std::borrow::Cow::Owned(kept)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    }
 }
 
 fn envelope_from_raw(account: &Account, raw: &[u8]) -> Result<lettre::address::Envelope> {
@@ -562,6 +611,123 @@ mod tests {
 
     fn no_refs() -> OutgoingRefs {
         OutgoingRefs::default()
+    }
+
+    fn recipients(raw: &[u8]) -> Vec<String> {
+        let mut all: Vec<String> = envelope_from_raw(&account(), raw)
+            .unwrap()
+            .to()
+            .iter()
+            .map(|a| a.to_string())
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_blind_copy_is_delivered_and_nobody_is_told() {
+        let mut d = draft();
+        d.cc = "cc@example.com".into();
+        d.bcc = "boss@example.com, audit@example.com".into();
+        let raw = build_message(&account(), &d, &no_refs(), &[], &[], None, false).unwrap();
+
+        // Everyone named is handed the message, the blind ones included.
+        assert_eq!(
+            recipients(&raw),
+            [
+                "audit@example.com",
+                "boss@example.com",
+                "cc@example.com",
+                "you@example.com"
+            ]
+        );
+
+        // What they are handed does not say who the blind ones are.
+        let wire = without_bcc(&raw);
+        let text = String::from_utf8_lossy(&wire);
+        assert!(!text.to_ascii_lowercase().contains("bcc"), "{text}");
+        assert!(!text.contains("boss@example.com"), "{text}");
+        assert!(!text.contains("audit@example.com"), "{text}");
+        let sent = mail_parser::MessageParser::default()
+            .parse(&wire[..])
+            .unwrap();
+        assert!(sent.bcc().is_none());
+        assert_eq!(sent.subject(), Some("Hi"));
+        assert_eq!(sent.body_text(0).unwrap().trim(), "Body text");
+        // Nothing but that header is gone.
+        let original = String::from_utf8_lossy(&raw);
+        let dropped: Vec<&str> = original.lines().filter(|l| !text.contains(l)).collect();
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].starts_with("Bcc: "), "{dropped:?}");
+
+        // The copy kept under Sent still says who was blind-copied.
+        let kept = mail_parser::MessageParser::default()
+            .parse(&raw[..])
+            .unwrap();
+        assert!(kept.bcc().is_some());
+    }
+
+    #[test]
+    fn a_blind_copy_alone_is_enough_to_deliver_to() {
+        let mut d = draft();
+        d.to = String::new();
+        d.bcc = "boss@example.com".into();
+        let raw = build_message(&account(), &d, &no_refs(), &[], &[], None, false).unwrap();
+        assert_eq!(recipients(&raw), ["boss@example.com"]);
+        assert!(!String::from_utf8_lossy(&without_bcc(&raw)).contains("boss@example.com"));
+    }
+
+    #[test]
+    fn a_long_list_of_blind_copies_goes_whole() {
+        let many: Vec<String> = (0..40)
+            .map(|i| format!("colleague-number-{i}@example.com"))
+            .collect();
+        let mut d = draft();
+        d.bcc = many.join(", ");
+        let raw = build_message(&account(), &d, &no_refs(), &[], &[], None, false).unwrap();
+        assert_eq!(recipients(&raw).len(), 41);
+
+        let wire = without_bcc(&raw);
+        let text = String::from_utf8_lossy(&wire);
+        assert!(!text.contains("colleague-number-"), "{text}");
+        let sent = mail_parser::MessageParser::default()
+            .parse(&wire[..])
+            .unwrap();
+        assert_eq!(sent.subject(), Some("Hi"));
+        assert_eq!(
+            sent.to().unwrap().first().unwrap().address(),
+            Some("you@example.com")
+        );
+        assert_eq!(sent.body_text(0).unwrap().trim(), "Body text");
+    }
+
+    #[test]
+    fn only_the_header_is_taken_out_never_a_line_of_the_letter() {
+        // No blind copies: the bytes go out as they are.
+        let mut d = draft();
+        d.body = "Bcc: this line is mine\nbcc:and so is this".into();
+        let raw = build_message(&account(), &d, &no_refs(), &[], &[], None, false).unwrap();
+        assert!(matches!(without_bcc(&raw), std::borrow::Cow::Borrowed(_)));
+
+        // With one: the header goes, the same words in the body stay.
+        d.bcc = "boss@example.com".into();
+        let raw = build_message(&account(), &d, &no_refs(), &[], &[], None, false).unwrap();
+        let wire = without_bcc(&raw);
+        let sent = mail_parser::MessageParser::default()
+            .parse(&wire[..])
+            .unwrap();
+        assert!(sent.bcc().is_none());
+        let body = sent.body_text(0).unwrap();
+        assert!(body.contains("Bcc: this line is mine"), "{body}");
+        assert!(body.contains("bcc:and so is this"), "{body}");
+
+        // However the header is written: folded over several lines, in
+        // capitals, with bare line feeds.
+        let odd = b"From: a@x.com\nBCC : one@x.com,\n\ttwo@x.com\nSubject: s\n\nBcc: text\n";
+        assert_eq!(
+            &without_bcc(odd)[..],
+            b"From: a@x.com\nSubject: s\n\nBcc: text\n"
+        );
     }
 
     #[test]

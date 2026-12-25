@@ -728,7 +728,8 @@
   function directoryError(e: unknown): string {
     const code = errorCode(e);
     if (code === "directory_auth") return t("settings.directory_err_auth");
-    if (code === "network" || code === "tls") return t("settings.directory_err_network");
+    if (code === "directory_insecure" || code === "tls") return t("settings.directory_err_insecure");
+    if (code === "network") return t("settings.directory_err_network");
     return errorMessage(e);
   }
 
@@ -740,13 +741,14 @@
     d.error = "";
     const settings = { host: d.host.trim(), port: Number(d.port), bindUser: d.bindUser.trim() };
     try {
-      const found = await api.saveDirectory(d.id, settings, d.password);
+      await api.saveDirectory(d.id, settings, d.password);
       directories[d.id] = {
         settings,
         preset: false,
         ownPassword: directories[d.id]?.ownPassword || d.password !== "",
+        insecure: false,
       };
-      dirDone[d.id] = found.encrypted ? t("settings.directory_ok") : t("settings.directory_ok_plain");
+      dirDone[d.id] = t("settings.directory_ok");
       dirEdit = null;
     } catch (e) {
       d.error = directoryError(e);
@@ -757,7 +759,7 @@
   async function turnOffDirectory(accountId: string) {
     try {
       await api.turnOffDirectory(accountId);
-      directories[accountId] = { settings: null, preset: false, ownPassword: false };
+      directories[accountId] = { settings: null, preset: false, ownPassword: false, insecure: false };
       delete dirDone[accountId];
       dirEdit = null;
     } catch (e) {
@@ -1207,7 +1209,11 @@
                         <span class="shint">{t("settings.directory_short")}</span>
                       </div>
                       <div class="sval">
-                        {#if dir.settings}
+                        {#if dir.settings && dir.insecure}
+                          <span class="dim">{t("settings.directory_none")}</span>
+                          <span class="dim mono"> · {dir.settings.host}</span>
+                          <div class="dim">{t("settings.directory_err_insecure")}</div>
+                        {:else if dir.settings}
                           <span class="ok-text">● {t("settings.directory_on")}</span>
                           <span class="dim mono"> · {dir.settings.host}</span>
                           {#if dirDone[account.id]}<div class="dim">{dirDone[account.id]}</div>{/if}

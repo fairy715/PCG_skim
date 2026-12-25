@@ -364,7 +364,6 @@ async fn within<T>(fut: impl std::future::Future<Output = Result<T>>) -> Result<
 pub struct Conn {
     stream: Box<dyn Stream>,
     next_id: u32,
-    encrypted: bool,
 }
 
 /// Ports where the connection is TLS from the first byte: LDAPS and the
@@ -388,22 +387,23 @@ async fn tls(host: &str, tcp: TcpStream) -> Result<tokio_rustls::client::TlsStre
     let connector = TlsConnector::from(Arc::new(crate::net::tls_config()?));
     tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, tcp))
         .await
-        .map_err(|_| SkimError::other("tls", format!("TLS handshake with {host} timed out")))?
+        .map_err(|_| network(format!("TLS handshake with {host} timed out")))?
         .map_err(|e| SkimError::other("tls", format!("TLS handshake with {host} failed: {e}")))
 }
 
 impl Conn {
-    /// Connect, encrypted wherever the server allows it.
+    /// Connect, encrypted or not at all.
     ///
-    /// LDAPS ports are TLS or nothing. On any other port the connection asks
-    /// for StartTLS first; a directory that can't do it (many company global
-    /// catalogs, whose certificate the machine may not trust) is used the way
-    /// Outlook uses it on that port, unencrypted. [`Conn::encrypted`] says
-    /// which it got.
+    /// LDAPS ports are TLS from the first byte; on any other port the
+    /// connection asks for StartTLS. A directory that can't do it, or whose
+    /// certificate this machine doesn't trust, is an error and never a reason
+    /// to go on in the clear: what follows is a sign-in, usually with the
+    /// password of the person's mail and Windows account, and anyone on the
+    /// network could turn encryption down in the server's name to read it.
     pub async fn open(host: &str, port: u16) -> Result<Self> {
         if implicit_tls(port) {
             let stream = tls(host, tcp(host, port).await?).await?;
-            return Ok(Self::new(Box::new(stream), true));
+            return Ok(Self::new(Box::new(stream)));
         }
         let mut plain = tcp(host, port).await?;
         let agreed = within(async {
@@ -420,32 +420,22 @@ impl Conn {
         })
         .await?;
         if !agreed {
-            return Ok(Self::new(Box::new(plain), false).numbered_from(2));
+            return Err(SkimError::other(
+                "directory_insecure",
+                format!("{host}:{port} does not offer encryption (StartTLS); not signing in"),
+            ));
         }
-        match tls(host, plain).await {
-            Ok(stream) => Ok(Self::new(Box::new(stream), true).numbered_from(2)),
-            Err(e) => {
-                tracing::info!(error = %e, "directory StartTLS failed; using it unencrypted");
-                Ok(Self::new(Box::new(tcp(host, port).await?), false))
-            }
-        }
+        let stream = tls(host, plain).await?;
+        Ok(Self::new(Box::new(stream)).numbered_from(2))
     }
 
-    fn new(stream: Box<dyn Stream>, encrypted: bool) -> Self {
-        Self {
-            stream,
-            next_id: 1,
-            encrypted,
-        }
+    fn new(stream: Box<dyn Stream>) -> Self {
+        Self { stream, next_id: 1 }
     }
 
     fn numbered_from(mut self, id: u32) -> Self {
         self.next_id = id;
         self
-    }
-
-    pub fn encrypted(&self) -> bool {
-        self.encrypted
     }
 
     fn id(&mut self) -> u32 {

@@ -68,6 +68,16 @@ pub fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             now_unix()
         ))?;
     }
+    // An entry is also remembered when its message was given up on (see
+    // `note_failure`), so that it is not fetched for ever. That one was never
+    // stored here: the server's copy is the only one, and must stay. Entries
+    // from before this column existed count as downloaded, as they did then.
+    let has_given_up = conn
+        .prepare("SELECT 1 FROM pragma_table_info('pop3_seen') WHERE name = 'given_up'")?
+        .exists([])?;
+    if !has_given_up {
+        conn.execute_batch("ALTER TABLE pop3_seen ADD COLUMN given_up INTEGER NOT NULL DEFAULT 0")?;
+    }
     Ok(())
 }
 
@@ -119,7 +129,8 @@ pub fn set_keep_days(
 const MAX_TRIES: i64 = 3;
 
 /// Count one more failure for `uidl`. True when that was its last chance:
-/// it is then marked as seen, so later passes leave it on the server.
+/// it is then remembered as given up on, so later passes neither fetch it
+/// again nor ever remove it from the server — it was not stored here.
 fn note_failure(
     conn: &rusqlite::Connection,
     account_id: &str,
@@ -136,7 +147,8 @@ fn note_failure(
         return Ok(false);
     }
     conn.execute(
-        "INSERT OR IGNORE INTO pop3_seen (account_id, uidl, seen_at) VALUES (?1, ?2, ?3)",
+        "INSERT OR IGNORE INTO pop3_seen (account_id, uidl, seen_at, given_up)
+         VALUES (?1, ?2, ?3, 1)",
         rusqlite::params![account_id, uidl, now_unix()],
     )?;
     conn.execute(
@@ -248,9 +260,10 @@ struct LocalState {
     inbox: i64,
     /// The first full download is done.
     initial_done: bool,
-    /// Maildrop ids already downloaded.
+    /// Maildrop ids not to fetch: downloaded, or given up on.
     seen: HashSet<String>,
-    /// Of those, the ones kept on the server for as long as the user asked.
+    /// Of the downloaded ones, those kept on the server for as long as the
+    /// user asked. Never one that was given up on: it is not stored here.
     expired: HashSet<String>,
     /// The user keeps nothing on the server: what this pass downloads goes too.
     keep_none: bool,
@@ -269,20 +282,25 @@ async fn local_state(db: &Db, account_id: &str) -> Result<LocalState> {
             rusqlite::params![account_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let mut stmt = conn.prepare("SELECT uidl, seen_at FROM pop3_seen WHERE account_id = ?1")?;
+        let mut stmt =
+            conn.prepare("SELECT uidl, seen_at, given_up FROM pop3_seen WHERE account_id = ?1")?;
         let rows = stmt
             .query_map(rusqlite::params![account_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let days = keep_days(conn, &account_id)?;
         let cutoff = days.map(|d| now_unix() - i64::from(d) * 86_400);
         let expired = rows
             .iter()
-            .filter(|(_, at)| cutoff.is_some_and(|c| *at <= c))
-            .map(|(uidl, _)| uidl.clone())
+            .filter(|(_, at, given_up)| !given_up && cutoff.is_some_and(|c| *at <= c))
+            .map(|(uidl, _, _)| uidl.clone())
             .collect();
-        let seen = rows.into_iter().map(|(uidl, _)| uidl).collect();
+        let seen = rows.into_iter().map(|(uidl, _, _)| uidl).collect();
         Ok(LocalState {
             inbox,
             initial_done: done,
@@ -1009,6 +1027,52 @@ mod tests {
     }
 
     #[test]
+    fn a_message_given_up_on_is_never_removed_from_the_server() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            ensure_schema(conn)?;
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('acc', 'me@example.com', 'pop3', 'pop.example.com', 'smtp.example.com', 0)",
+                [],
+            )?;
+            local_store::ensure_folders(conn, "acc")?;
+            // One message downloaded, one that failed three passes in a row.
+            conn.execute(
+                "INSERT INTO pop3_seen (account_id, uidl, seen_at) VALUES ('acc', 'stored', ?1)",
+                rusqlite::params![now_unix()],
+            )?;
+            for _ in 0..MAX_TRIES {
+                note_failure(conn, "acc", "lost")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let maildrop = listing(&[(1, "stored"), (2, "lost")]);
+        let due = |db: &Db| {
+            let state = rt.block_on(local_state(db, "acc")).unwrap();
+            // Either way it is not fetched again.
+            assert!(plan_batch(&maildrop, &state.seen, 10).0.is_empty());
+            expired_numbers(&maildrop, &state.expired)
+        };
+        // "Don't keep": what is stored here goes at once, the other stays.
+        db.with(|conn| set_keep_days(conn, "acc", Some(0))).unwrap();
+        assert_eq!(due(&db), [1]);
+        // Kept for 14 days, and a month has gone by: still only the stored one.
+        db.with(|conn| {
+            set_keep_days(conn, "acc", Some(14))?;
+            conn.execute("UPDATE pop3_seen SET seen_at = seen_at - 30 * 86400", [])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(due(&db), [1]);
+    }
+
+    #[test]
     fn only_mail_past_its_kept_days_leaves_the_server() {
         let numbers = expired_numbers(
             &listing(&[(1, "old"), (2, "new"), (3, "fresh")]),
@@ -1084,8 +1148,12 @@ mod tests {
             )?;
             conn.execute("INSERT INTO pop3_seen (account_id, uidl) VALUES ('acc', 'x')", [])?;
             ensure_schema(conn)?;
-            let at: i64 = conn.query_row("SELECT seen_at FROM pop3_seen", [], |r| r.get(0))?;
+            let (at, given_up): (i64, bool) =
+                conn.query_row("SELECT seen_at, given_up FROM pop3_seen", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
             assert!(now_unix() - at < 60, "counted from the upgrade, not from 1970");
+            assert!(!given_up, "what was there before counts as downloaded");
             Ok(())
         })
         .unwrap();

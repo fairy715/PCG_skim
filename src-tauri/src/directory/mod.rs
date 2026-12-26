@@ -14,7 +14,7 @@ use crate::error::{Result, SkimError};
 use ldap::{Conn, Filter, Scope};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -75,6 +75,10 @@ pub struct View {
     /// A directory password of its own is saved; otherwise the mail
     /// password is used.
     pub own_password: bool,
+    /// The last lookup got no encrypted connection, so nobody was signed in
+    /// and nobody can be found: said here, because the address field only
+    /// stays empty.
+    pub insecure: bool,
 }
 
 /// Credential Manager key of an account's own directory password.
@@ -124,6 +128,7 @@ pub fn view(conn: &Connection, account: &Account, own_password: bool) -> rusqlit
     let settings = effective(conn, account)?;
     Ok(View {
         preset: saved.is_none() && settings.is_some(),
+        insecure: settings.as_ref().is_some_and(is_insecure),
         settings,
         own_password,
     })
@@ -221,6 +226,22 @@ fn bases() -> &'static Mutex<HashMap<String, String>> {
     BASES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Servers the last connection to which could not be encrypted.
+fn insecure() -> &'static Mutex<HashSet<String>> {
+    static INSECURE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    INSECURE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn is_insecure(settings: &Settings) -> bool {
+    insecure()
+        .lock()
+        .is_ok_and(|known| known.contains(&server_key(settings)))
+}
+
+fn server_key(settings: &Settings) -> String {
+    format!("{}:{}", settings.host.to_ascii_lowercase(), settings.port)
+}
+
 fn is_global_catalog(port: u16) -> bool {
     matches!(port, 3268 | 3269)
 }
@@ -277,19 +298,28 @@ fn refused(outcome: &ldap::Outcome) -> SkimError {
 #[serde(rename_all = "camelCase")]
 pub struct Found {
     pub people: Vec<Person>,
-    /// The connection was encrypted.
-    pub encrypted: bool,
 }
 
-/// Sign in to the directory and look for people matching `query`.
+/// Sign in to the directory and look for people matching `query`. Over an
+/// encrypted connection only (see [`Conn::open`]).
 pub async fn search(settings: &Settings, password: &str, query: &str, limit: u32) -> Result<Found> {
-    let mut conn = Conn::open(&settings.host, settings.port).await?;
-    let encrypted = conn.encrypted();
+    let opened = Conn::open(&settings.host, settings.port).await;
+    if let Ok(mut known) = insecure().lock() {
+        match &opened {
+            Ok(_) => {
+                known.remove(&server_key(settings));
+            }
+            Err(e) if matches!(e.code(), "directory_insecure" | "tls") => {
+                known.insert(server_key(settings));
+            }
+            Err(_) => {} // out of reach says nothing about encryption
+        }
+    }
+    let mut conn = opened?;
     let result = search_on(&mut conn, settings, password, &filter_for(query), limit).await;
     conn.close().await;
     Ok(Found {
         people: people(&result?),
-        encrypted,
     })
 }
 
@@ -301,7 +331,7 @@ async fn search_on(
     limit: u32,
 ) -> Result<Vec<ldap::Entry>> {
     conn.bind(&settings.bind_user, password).await?;
-    let key = format!("{}:{}", settings.host.to_ascii_lowercase(), settings.port);
+    let key = server_key(settings);
     let known = bases().lock().ok().and_then(|b| b.get(&key).cloned());
     let base = match known {
         Some(base) => base,
@@ -483,6 +513,74 @@ mod tests {
         assert_eq!(db.with(|conn| effective(conn, &acc)).unwrap(), Some(mine));
     }
 
+    /// A directory that answers StartTLS with `code` and then says nothing
+    /// that is TLS. Collects every byte it is ever sent, on any connection.
+    async fn directory_without_tls(code: u8) -> (u16, std::sync::Arc<Mutex<(usize, Vec<u8>)>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heard = std::sync::Arc::new(Mutex::new((0, Vec::new())));
+        let log = heard.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                log.lock().unwrap().0 += 1;
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut answered = false;
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        log.lock().unwrap().1.extend_from_slice(&buf[..n]);
+                        let reply: &[u8] = if answered {
+                            b"this is not a TLS record"
+                        } else {
+                            // LDAPMessage 1, ExtendedResponse, resultCode.
+                            &[
+                                0x30, 12, 0x02, 1, 1, 0x78, 7, 0x0a, 1, code, 0x04, 0, 0x04, 0,
+                            ]
+                        };
+                        answered = true;
+                        if stream.write_all(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, heard)
+    }
+
+    #[tokio::test]
+    async fn the_password_is_never_sent_to_a_directory_without_encryption() {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        // StartTLS turned down (protocolError), and agreed to but not done —
+        // what an untrusted certificate or someone in between looks like.
+        for (code, expected) in [(2, "directory_insecure"), (0, "tls")] {
+            let (port, heard) = directory_without_tls(code).await;
+            let settings = Settings {
+                host: "localhost".into(),
+                port,
+                bind_user: "pouchenid\\hedeyatch".into(),
+            };
+            let e = search(&settings, "Secret-123", "andy", 8)
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), expected, "{e}");
+            assert!(is_insecure(&settings), "settings can say why");
+
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let (connections, bytes) = heard.lock().unwrap().clone();
+            assert_eq!(connections, 1, "no second try in the clear");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("Secret-123"), "{text}");
+            assert!(!text.contains("hedeyatch"), "{text}");
+        }
+    }
+
     #[test]
     fn any_other_account_has_none_until_one_is_saved() {
         let db = Db::open_in_memory().unwrap();
@@ -522,7 +620,9 @@ mod tests {
 }
 
 /// Run against a real LDAP server: `SKIM_TEST_LDAP_HOST`, `_PORT`, `_USER`,
-/// `_PASS`, `_QUERY` and `_EXPECT` (an address the query must find).
+/// `_PASS`, `_QUERY` and `_EXPECT` (an address the query must find). With
+/// `_REFUSED` set to an error code, the server is one that offers no usable
+/// encryption, and the lookup must fail with that code instead.
 #[cfg(test)]
 mod server_tests {
     use super::*;
@@ -547,12 +647,18 @@ mod server_tests {
         let query = env("QUERY").unwrap();
         let expect = env("EXPECT").unwrap();
 
-        let found = search(&settings, &password, &query, 20).await.unwrap();
-        eprintln!("found {:?}, encrypted {}", found.people, found.encrypted);
-        assert!(found.people.iter().any(|p| p.addr == expect));
-        if let Some(encrypted) = env("ENCRYPTED") {
-            assert_eq!(found.encrypted, encrypted == "1");
+        // A server that can't be talked to in private must be turned down.
+        if let Some(code) = env("REFUSED") {
+            let e = search(&settings, &password, &query, 20).await.unwrap_err();
+            eprintln!("refused: {e}");
+            assert_eq!(e.code(), code);
+            assert!(is_insecure(&settings));
+            return;
         }
+
+        let found = search(&settings, &password, &query, 20).await.unwrap();
+        eprintln!("found {:?}", found.people);
+        assert!(found.people.iter().any(|p| p.addr == expect));
         // A name in another script, typed as it is written.
         if let (Some(q), Some(want)) = (env("QUERY2"), env("EXPECT2")) {
             let found = search(&settings, &password, &q, 20).await.unwrap();

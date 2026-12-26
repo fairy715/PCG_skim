@@ -325,9 +325,10 @@ export const api = {
   searchDirectory: (query: string) => invoke<AddressSuggestion[]>("search_directory", { query }),
   directorySettings: (accountId: string) =>
     invoke<DirectoryView>("directory_settings", { accountId }),
-  /** Sign in to the directory and look the account up; saved only if that works. */
+  /** Sign in to the directory and look the account up; saved only if that works.
+   *  Encrypted connections only: `directory_insecure` or `tls` otherwise. */
   saveDirectory: (accountId: string, settings: DirectorySettings, password: string) =>
-    invoke<{ people: AddressSuggestion[]; encrypted: boolean }>("save_directory", {
+    invoke<{ people: AddressSuggestion[] }>("save_directory", {
       accountId,
       settings,
       password,
@@ -380,6 +381,8 @@ export interface DirectoryView {
   /** Known from the company's own setup, not saved by the user. */
   preset: boolean;
   ownPassword: boolean;
+  /** The last lookup got no encrypted connection, so it never signed in. */
+  insecure: boolean;
 }
 
 export function errorMessage(e: unknown): string {

@@ -320,6 +320,17 @@
         </button>
       </div>
     {/if}
+    {#if mail.unsent.length > 0}
+      {@const n = mail.unsent.length}
+      <button
+        class="sync error microlabel update-go"
+        onclick={() => void mail.openUnsent()}
+        title={t("compose.unsent", { n }) + (mail.unsent[0].subject ? ` · ${mail.unsent[0].subject}` : "")}
+      >
+        <span class="warn-icon">⚠</span>
+        <span class="name">{t("compose.unsent", { n })}</span>
+      </button>
+    {/if}
     {#if mail.opError}
       <button
         class="sync error microlabel"

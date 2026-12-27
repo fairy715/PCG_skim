@@ -607,6 +607,19 @@ pub fn cancel_held_op(
     Ok(payload.and_then(|p| serde_json::from_str(&p).ok()))
 }
 
+/// Give up on an op for good, keeping what it failed with.
+pub fn fail_op(conn: &Connection, op_id: i64, error: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE pending_ops
+         SET state = 'failed',
+             payload = CASE WHEN json_valid(payload)
+                            THEN json_set(payload, '$.error', ?2) ELSE payload END
+         WHERE id = ?1",
+        params![op_id, error],
+    )?;
+    Ok(())
+}
+
 pub fn enqueue_op(
     conn: &Connection,
     account_id: &str,

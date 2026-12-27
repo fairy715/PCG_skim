@@ -39,6 +39,8 @@ enum Outcome {
     NoAccount,
 }
 
+const NO_ACCOUNT: &str = "This is a local archive. Connect a mail account to send from it.";
+
 /// Settle the oldest pending op of an archive account. `None` when the queue
 /// is empty.
 fn settle_next(
@@ -75,10 +77,7 @@ fn settle_next(
         )
         .optional()?;
     let Some(target) = target else {
-        tx.execute(
-            "UPDATE pending_ops SET state = 'failed' WHERE id = ?1",
-            rusqlite::params![op_id],
-        )?;
+        crate::db::bodies::fail_op(&tx, op_id, NO_ACCOUNT)?;
         tx.commit()?;
         return Ok(Some((kind, Outcome::NoAccount)));
     };
@@ -119,7 +118,7 @@ async fn drain_ops(app: &AppHandle, db: &Db, account_id: &str) {
                     "ops:failed",
                     json!({
                         "kind": kind,
-                        "message": "This is a local archive. Connect a mail account to send from it.",
+                        "message": NO_ACCOUNT,
                     }),
                 );
             }

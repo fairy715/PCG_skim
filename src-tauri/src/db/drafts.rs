@@ -105,6 +105,7 @@ pub fn create(
     subject: &str,
     body: &str,
 ) -> rusqlite::Result<Draft> {
+    forget_stale_ops(conn)?;
     conn.execute(
         "INSERT INTO drafts (account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
                              subject, body_text, updated_at)
@@ -132,6 +133,7 @@ pub fn create_server_draft(
     origin_message_id: i64,
     imap_message_id: &str,
 ) -> rusqlite::Result<Draft> {
+    forget_stale_ops(conn)?;
     conn.execute(
         "INSERT INTO drafts (account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
                              subject, body_text, origin_message_id, imap_message_id, updated_at)
@@ -339,8 +341,76 @@ pub fn quote_to_text(
     Ok(Some(quote.text))
 }
 
+/// Remove a draft, and with it whatever is still queued for it: a send that
+/// failed, or one waiting for the network. Ids are used again, so an op left
+/// behind would one day send somebody else's half-written letter.
 pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!("DELETE FROM pending_ops WHERE {OP_DRAFT} = ?1"),
+        params![id],
+    )?;
     conn.execute("DELETE FROM drafts WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+/// The draft a queued op is about, as SQL; NULL for every other op.
+const OP_DRAFT: &str = "CASE WHEN kind IN ('send', 'save_draft') AND json_valid(payload) \
+                             THEN json_extract(payload, '$.draftId') END";
+
+/// Drop the ops of drafts that are gone, before a new draft can take over an
+/// id one of them names. [`delete`] leaves none; earlier versions did.
+fn forget_stale_ops(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "DELETE FROM pending_ops
+             WHERE {OP_DRAFT} IS NOT NULL AND {OP_DRAFT} NOT IN (SELECT id FROM drafts)"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+/// A letter that was given up on after several tries: it is not in Sent, and
+/// nobody got it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unsent {
+    pub draft_id: i64,
+    pub subject: String,
+    /// What the last try failed with; empty for one from an earlier version.
+    pub error: String,
+}
+
+/// Every letter that could not be sent and still can be, oldest first.
+pub fn unsent(conn: &Connection) -> rusqlite::Result<Vec<Unsent>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT d.id, COALESCE(d.subject, ''),
+                COALESCE(json_extract(o.payload, '$.error'), ''), MAX(o.id)
+         FROM pending_ops o JOIN drafts d ON d.id = {OP_DRAFT}
+         WHERE o.kind = 'send' AND o.state = 'failed'
+         GROUP BY d.id ORDER BY MAX(o.id)"
+    ))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(Unsent {
+                draft_id: r.get(0)?,
+                subject: r.get(1)?,
+                error: r.get(2)?,
+            })
+        })?
+        .collect();
+    rows
+}
+
+/// A draft is being sent again: its earlier failures no longer count.
+pub fn forget_failed_sends(conn: &Connection, draft_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "DELETE FROM pending_ops
+             WHERE kind = 'send' AND state = 'failed' AND {OP_DRAFT} = ?1"
+        ),
+        params![draft_id],
+    )?;
     Ok(())
 }
 
@@ -356,7 +426,73 @@ pub fn list(conn: &Connection, account_id: &str) -> rusqlite::Result<Vec<Draft>>
 
 #[cfg(test)]
 mod tests {
-    use crate::db::Db;
+    use crate::db::{bodies, Db};
+
+    #[test]
+    fn a_letter_that_could_not_be_sent_can_be_found_until_it_is_dealt_with() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('acc1', 'me@example.com', 'pop3', 'pop.example.com', 'smtp.example.com', 0)",
+                [],
+            )?;
+            let send = |id: i64| serde_json::json!({ "draftId": id });
+            let failed = super::create(conn, "acc1", "new", None, "a@x.com", "Price", "hi")?;
+            let waiting = super::create(conn, "acc1", "new", None, "b@x.com", "Other", "hi")?;
+            let op = bodies::enqueue_held_op(conn, "acc1", "send", &send(failed.id), 0)?;
+            bodies::enqueue_held_op(conn, "acc1", "send", &send(waiting.id), 0)?;
+            assert!(super::unsent(conn)?.is_empty(), "queued is not failed");
+
+            bodies::fail_op(conn, op, "550 no such \"user\"")?;
+            let unsent = super::unsent(conn)?;
+            assert_eq!(unsent.len(), 1);
+            assert_eq!(unsent[0].draft_id, failed.id);
+            assert_eq!(unsent[0].subject, "Price");
+            assert_eq!(unsent[0].error, "550 no such \"user\"");
+
+            // Sent again: no longer unsent, until that fails too.
+            super::forget_failed_sends(conn, failed.id)?;
+            assert!(super::unsent(conn)?.is_empty());
+            let again = bodies::enqueue_held_op(conn, "acc1", "send", &send(failed.id), 0)?;
+            bodies::fail_op(conn, again, "timeout")?;
+            assert_eq!(super::unsent(conn)?[0].error, "timeout");
+
+            // Thrown away: gone, and the other letter's op is not touched.
+            super::delete(conn, failed.id)?;
+            assert!(super::unsent(conn)?.is_empty());
+            let ops: i64 =
+                conn.query_row("SELECT count(*) FROM pending_ops", [], |r| r.get(0))?;
+            assert_eq!(ops, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_new_draft_never_inherits_the_send_of_one_that_is_gone() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('acc1', 'me@example.com', 'pop3', 'pop.example.com', 'smtp.example.com', 0)",
+                [],
+            )?;
+            let old = super::create(conn, "acc1", "new", None, "a@x.com", "Old", "hi")?;
+            let payload = serde_json::json!({ "draftId": old.id });
+            bodies::enqueue_held_op(conn, "acc1", "send", &payload, 0)?;
+            bodies::enqueue_op(conn, "acc1", "seen", &serde_json::json!({ "draftId": old.id }))?;
+            // As an earlier version left it: the draft gone, its op not.
+            conn.execute("DELETE FROM drafts", [])?;
+            let new = super::create(conn, "acc1", "new", None, "", "", "")?;
+            assert_eq!(new.id, old.id, "the id is used again");
+            let kinds: String =
+                conn.query_row("SELECT group_concat(kind) FROM pending_ops", [], |r| r.get(0))?;
+            assert_eq!(kinds, "seen", "only the send went");
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn the_html_body_is_kept_and_a_plain_draft_has_none() {

@@ -11,24 +11,151 @@ use lettre::message::{Attachment, Mailbox, Message, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials as SmtpCredentials, Mechanism};
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 
-/// Parse a raw comma/semicolon-separated recipient string.
-pub fn parse_recipients(raw: &str) -> Vec<String> {
-    raw.split([',', ';'])
-        .map(|s| s.trim())
-        .filter(|s| s.contains('@'))
-        .map(|s| s.to_string())
+/// Read a recipient field as it was typed or pasted: the addresses in it, and
+/// every piece that is not one.
+///
+/// Addresses are separated by commas or semicolons, half-width or full-width
+/// (a Chinese keyboard types `；` and `，`), by `、`, by a line break, or by
+/// nothing but a space. A name may stand in front of an address in angle
+/// brackets, quoted or not; one with a comma of its own (`Lin, Kiya
+/// <kiya@x.com>`, as Outlook lists people) is put back together.
+pub fn parse_recipients(raw: &str) -> (Vec<Mailbox>, Vec<String>) {
+    let (mut found, mut bad) = (Vec::new(), Vec::new());
+    // Pieces with no address in them yet: the front of a name with commas in
+    // it when an address in brackets follows, not an address at all otherwise.
+    let mut names: Vec<String> = Vec::new();
+    for piece in split_recipients(raw) {
+        if !piece.contains('@') && !piece.contains('<') {
+            names.push(piece);
+            continue;
+        }
+        if piece.contains('<') {
+            names.push(piece);
+            let whole = std::mem::take(&mut names).join(", ");
+            match bracketed(&whole) {
+                Some(mailbox) => found.push(mailbox),
+                None => bad.push(whole),
+            }
+            continue;
+        }
+        bad.append(&mut names);
+        // Several addresses with only spaces between them.
+        let words: Vec<&str> = piece.split_whitespace().collect();
+        if words.iter().all(|w| w.contains('@')) {
+            for word in words {
+                match word.parse::<Address>() {
+                    Ok(address) => found.push(Mailbox::new(None, address)),
+                    Err(_) => bad.push(word.to_string()),
+                }
+            }
+        } else {
+            bad.push(piece);
+        }
+    }
+    bad.append(&mut names);
+    (found, bad)
+}
+
+/// Cut a recipient field at its separators, except inside a quoted name. An
+/// address in angle brackets ends its piece whatever follows it.
+fn split_recipients(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut pieces = Vec::new();
+    let mut piece = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '"' if piece.trim().is_empty() => match closing_quote(&chars, i) {
+                Some(end) => {
+                    piece.extend(&chars[i..=end]);
+                    i = end;
+                }
+                None => piece.push('"'),
+            },
+            '>' if piece.contains('<') => {
+                piece.push('>');
+                pieces.push(std::mem::take(&mut piece));
+            }
+            ',' | ';' | '，' | '；' | '、' | '\r' | '\n' => {
+                pieces.push(std::mem::take(&mut piece));
+            }
+            c => piece.push(c),
+        }
+        i += 1;
+    }
+    pieces.push(piece);
+    pieces
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
         .collect()
+}
+
+/// Where the quoted string that opens at `open` closes.
+fn closing_quote(chars: &[char], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '"' => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `Name <address>`, the name quoted or not.
+fn bracketed(piece: &str) -> Option<Mailbox> {
+    let (name, address) = piece.strip_suffix('>')?.rsplit_once('<')?;
+    let name = name.trim();
+    let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        Some(quoted) => {
+            let mut plain = String::with_capacity(quoted.len());
+            let mut chars = quoted.chars();
+            while let Some(c) = chars.next() {
+                plain.push(if c == '\\' {
+                    chars.next().unwrap_or(c)
+                } else {
+                    c
+                });
+            }
+            plain
+        }
+        None => name.to_string(),
+    };
+    Some(mailbox(&name, address.trim().parse().ok()?))
+}
+
+/// A mailbox with a display name, whatever the name has in it: the name is
+/// handed over as a name rather than written into a string to be parsed back,
+/// where a comma or a bracket in it would read as address syntax.
+fn mailbox(name: &str, address: Address) -> Mailbox {
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let name = name.trim();
+    Mailbox::new((!name.is_empty()).then(|| name.to_string()), address)
+}
+
+/// What is said about a piece of a recipient field that is not an address.
+pub fn bad_recipient(piece: &str) -> SkimError {
+    SkimError::other("recipient", format!("invalid recipient: {piece}"))
 }
 
 /// The `From:` mailbox for this account: `Jane Doe <jane@x.com>` once a display
 /// name is known, a bare address until then.
 fn from_mailbox(account: &Account) -> Result<Mailbox> {
-    match &account.display_name {
-        Some(name) if !name.is_empty() => format!("{} <{}>", name, account.email),
-        _ => account.email.clone(),
-    }
-    .parse()
-    .map_err(|e| SkimError::other("send", format!("invalid sender: {e}")))
+    let address = account
+        .email
+        .parse()
+        .map_err(|e| SkimError::other("send", format!("invalid sender: {e}")))?;
+    Ok(mailbox(
+        account.display_name.as_deref().unwrap_or_default(),
+        address,
+    ))
 }
 
 /// What a signature contributes to a freshly created draft body.
@@ -125,9 +252,16 @@ pub fn build_message(
     // taken out of what goes on the wire (see [`without_bcc`]).
     let mut builder = Message::builder().from(from).keep_bcc();
 
-    let to = parse_recipients(&draft.to);
-    let cc = parse_recipients(&draft.cc);
-    let bcc = parse_recipients(&draft.bcc);
+    let (to, bad_to) = parse_recipients(&draft.to);
+    let (cc, bad_cc) = parse_recipients(&draft.cc);
+    let (bcc, bad_bcc) = parse_recipients(&draft.bcc);
+    // A draft being put away may hold half an address; what is sent may not
+    // leave anybody out without a word.
+    if !allow_empty_recipients {
+        if let Some(piece) = bad_to.iter().chain(&bad_cc).chain(&bad_bcc).next() {
+            return Err(bad_recipient(piece));
+        }
+    }
     if to.is_empty() && cc.is_empty() && bcc.is_empty() {
         if !allow_empty_recipients {
             return Err(SkimError::other("send", "no valid recipients"));
@@ -144,21 +278,14 @@ pub fn build_message(
             .map_err(|e| SkimError::other("send", format!("cannot build message: {e}")))?;
         builder = builder.envelope(envelope);
     }
-    for addr in &to {
-        builder = builder.to(addr
-            .parse()
-            .map_err(|e| SkimError::other("send", format!("invalid recipient {addr}: {e}")))?);
+    for mailbox in to {
+        builder = builder.to(mailbox);
     }
-    for addr in &cc {
-        builder = builder.cc(addr
-            .parse()
-            .map_err(|e| SkimError::other("send", format!("invalid recipient {addr}: {e}")))?);
+    for mailbox in cc {
+        builder = builder.cc(mailbox);
     }
-    for addr in &bcc {
-        builder = builder.bcc(
-            addr.parse()
-                .map_err(|e| SkimError::other("send", format!("invalid recipient {addr}: {e}")))?,
-        );
+    for mailbox in bcc {
+        builder = builder.bcc(mailbox);
     }
 
     builder = builder.subject(&draft.subject);
@@ -1509,6 +1636,113 @@ mod tests {
     fn from_header_carries_the_display_name() {
         let mailbox = from_mailbox(&account()).expect("valid sender");
         assert_eq!(mailbox.to_string(), "Me <me@example.com>");
+    }
+
+    fn read(raw: &str) -> (Vec<(Option<String>, String)>, Vec<String>) {
+        let (found, bad) = parse_recipients(raw);
+        (
+            found
+                .into_iter()
+                .map(|m| (m.name, m.email.to_string()))
+                .collect(),
+            bad,
+        )
+    }
+
+    #[test]
+    fn recipients_are_read_however_they_are_separated() {
+        for raw in [
+            "a@x.com, b@y.com",
+            "a@x.com;b@y.com;",
+            "a@x.com；b@y.com",
+            "a@x.com，b@y.com，",
+            "a@x.com、b@y.com",
+            "a@x.com b@y.com",
+            "a@x.com\r\nb@y.com",
+            " a@x.com ,, ;  b@y.com",
+            "<a@x.com> <b@y.com>",
+        ] {
+            let (found, bad) = read(raw);
+            let addresses: Vec<&str> = found.iter().map(|(_, a)| a.as_str()).collect();
+            assert_eq!(addresses, ["a@x.com", "b@y.com"], "{raw}");
+            assert!(bad.is_empty(), "{raw}: {bad:?}");
+        }
+        assert_eq!(read(""), (vec![], vec![]));
+        assert_eq!(read(" ，； "), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_name_with_a_comma_in_it_stays_one_person() {
+        let (found, bad) = read(
+            "\"Doe, John\" <john@x.com>; Lin, Kiya (PCG) <kiya@x.com>; 王小明 <ming@x.com>, \
+             \"A \\\"B\\\" C\" <abc@x.com>",
+        );
+        assert!(bad.is_empty(), "{bad:?}");
+        let expected = [
+            ("Doe, John", "john@x.com"),
+            ("Lin, Kiya (PCG)", "kiya@x.com"),
+            ("王小明", "ming@x.com"),
+            ("A \"B\" C", "abc@x.com"),
+        ]
+        .map(|(n, a)| (Some(n.to_string()), a.to_string()));
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn what_is_not_an_address_is_named_not_dropped() {
+        for (raw, wrong) in [
+            ("andy, a@x.com", "andy"),
+            ("a@x.com, andy", "andy"),
+            ("a@x.com, Andy b@y.com", "Andy b@y.com"),
+            ("a@x.com, b@y.com.", "b@y.com."),
+            ("a@x.com, Bob <bob>", "Bob <bob>"),
+            ("a@x.com, \"Bob", "\"Bob"),
+        ] {
+            let (found, bad) = read(raw);
+            assert_eq!(found, [(None, "a@x.com".into())], "{raw}");
+            assert_eq!(bad, [wrong], "{raw}");
+            // Not sent to the others behind the writer's back.
+            let mut d = draft();
+            d.cc = raw.into();
+            let e = build_message(&account(), &d, &no_refs(), &[], &[], None, false).unwrap_err();
+            assert_eq!(e.code(), "recipient");
+            assert!(e.to_string().contains(wrong), "{e}");
+            // Putting the draft away works all the same.
+            assert!(build_message(&account(), &d, &no_refs(), &[], &[], None, true).is_ok());
+        }
+    }
+
+    #[test]
+    fn any_display_name_can_send_and_be_written_to() {
+        for name in [
+            "Lin, Kiya (PCG)",
+            "John (IT) Doe",
+            "IT: Support @ HQ",
+            "Ann [PCG] <x>",
+            "O\"Brien \\ Co",
+            "王小明, 資訊部",
+        ] {
+            let mut a = account();
+            a.display_name = Some(name.into());
+            let mut d = draft();
+            d.to = format!(
+                "\"{}\" <you@example.com>",
+                name.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            let raw = build_message(&a, &d, &no_refs(), &[], &[], None, false).unwrap();
+            let parsed = mail_parser::MessageParser::default().parse(&raw).unwrap();
+            let from = parsed.from().unwrap().first().unwrap();
+            assert_eq!(from.name(), Some(name));
+            assert_eq!(from.address(), Some("me@example.com"));
+            let to = parsed.to().unwrap().first().unwrap();
+            assert_eq!(to.name(), Some(name));
+            assert_eq!(recipients(&raw), ["you@example.com"], "{name}");
+        }
+        // A line break in a name cannot start a header of its own.
+        let mut a = account();
+        a.display_name = Some("Me\r\nBcc: x@y.com".into());
+        let raw = build_message(&a, &draft(), &no_refs(), &[], &[], None, false).unwrap();
+        assert_eq!(recipients(&raw), ["you@example.com"]);
     }
 
     #[test]

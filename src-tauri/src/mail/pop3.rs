@@ -584,13 +584,13 @@ impl Engine {
             let parsed: serde_json::Value = match serde_json::from_str(&payload) {
                 Ok(v) => v,
                 Err(_) => {
-                    let _ = self.finish_op(op_id, false).await;
+                    let _ = self.finish_op(op_id, Err("unreadable".into())).await;
                     continue;
                 }
             };
             match self.execute_op(&kind, &parsed).await {
                 Ok(()) => {
-                    let _ = self.finish_op(op_id, true).await;
+                    let _ = self.finish_op(op_id, Ok(())).await;
                 }
                 Err(e) => {
                     tracing::warn!(op = %kind, error = %e, "op failed");
@@ -599,7 +599,7 @@ impl Engine {
                         break;
                     }
                     if attempts + 1 >= MAX_ATTEMPTS {
-                        let _ = self.finish_op(op_id, false).await;
+                        let _ = self.finish_op(op_id, Err(e.to_string())).await;
                         let _ = self.app.emit(
                             "ops:failed",
                             json!({ "kind": kind, "message": e.to_string() }),
@@ -622,21 +622,17 @@ impl Engine {
         }
     }
 
-    async fn finish_op(&self, op_id: i64, success: bool) -> Result<()> {
+    /// Take an op off the queue, or with `Err` give up on it for good.
+    async fn finish_op(&self, op_id: i64, outcome: std::result::Result<(), String>) -> Result<()> {
         self.db
-            .call(move |conn| {
-                if success {
-                    conn.execute(
+            .call(move |conn| match outcome {
+                Ok(()) => conn
+                    .execute(
                         "DELETE FROM pending_ops WHERE id = ?1",
                         rusqlite::params![op_id],
-                    )?;
-                } else {
-                    conn.execute(
-                        "UPDATE pending_ops SET state = 'failed' WHERE id = ?1",
-                        rusqlite::params![op_id],
-                    )?;
-                }
-                Ok(())
+                    )
+                    .map(|_| ()),
+                Err(error) => crate::db::bodies::fail_op(conn, op_id, &error),
             })
             .await
     }
@@ -644,6 +640,7 @@ impl Engine {
     async fn execute_op(&mut self, kind: &str, payload: &serde_json::Value) -> Result<()> {
         match kind {
             "send" => self.execute_send(payload).await,
+            "save_draft" => self.execute_save_draft(payload).await,
             "rsvp" => self.execute_rsvp(payload).await,
             "unsubscribe" => self.execute_unsubscribe(payload).await,
             // Fork: a read receipt the user agreed to. Not filed under Sent:
@@ -653,7 +650,7 @@ impl Engine {
                 None => Ok(()),
             },
             // Everything else is an instruction for a server-side mailbox —
-            // flags, folders, server drafts. POP3 has none: the command layer
+            // flags, folders. POP3 has none: the command layer
             // has already applied the change locally, and that is all of it.
             _ => Ok(()),
         }
@@ -705,26 +702,13 @@ impl Engine {
         let Some(draft) = draft else {
             return Ok(()); // already sent or discarded
         };
-        let mut refs = self.outgoing_refs(draft.reply_to_message_id).await?;
+        let (mut refs, attachments, inline) = self.parts(&draft).await?;
         // Fork: "ask for a read receipt", ticked on this draft.
         refs.receipt = self
             .db
             .call(move |conn| crate::db::receipts::draft_receipt(conn, draft_id))
             .await
             .unwrap_or(false);
-        // Fork: the original this reply or forward quotes with its formatting.
-        refs.quote = self
-            .db
-            .call(move |conn| crate::db::drafts::quote(conn, draft_id))
-            .await?;
-        let attachments = self
-            .db
-            .call(move |conn| crate::db::draft_attachments::load_for_send(conn, draft_id))
-            .await?;
-        let inline = self
-            .db
-            .call(move |conn| crate::db::draft_attachments::load_inline(conn, draft_id))
-            .await?;
         let raw = smtp::build_message(
             &self.account,
             &draft,
@@ -760,11 +744,88 @@ impl Engine {
         }
         self.file_sent(raw).await;
 
-        self.db
-            .call(move |conn| crate::db::drafts::delete(conn, draft_id))
+        let data_dir = self.data_dir.clone();
+        let left = self
+            .db
+            .call(move |conn| {
+                let left = local_store::remove_draft_copy(conn, &data_dir, draft_id)?;
+                crate::db::drafts::delete(conn, draft_id)?;
+                Ok(left)
+            })
             .await?;
+        if let Some(folder) = left {
+            let _ = self.app.emit("mail:updated", json!({ "folderId": folder }));
+        }
         let _ = self.app.emit("drafts:updated", json!({}));
         let _ = self.app.emit("mail:sent", json!({ "draftId": draft_id }));
+        Ok(())
+    }
+
+    /// What a draft is sent or put away with besides its own text: its place
+    /// in the conversation, the original it quotes, its files and its images.
+    #[allow(clippy::type_complexity)]
+    async fn parts(
+        &self,
+        draft: &crate::db::drafts::Draft,
+    ) -> Result<(
+        smtp::OutgoingRefs,
+        Vec<(String, String, Vec<u8>)>,
+        Vec<crate::db::draft_attachments::InlineImage>,
+    )> {
+        let mut refs = self.outgoing_refs(draft.reply_to_message_id).await?;
+        let draft_id = draft.id;
+        // Fork: the original this reply or forward quotes with its formatting.
+        refs.quote = self
+            .db
+            .call(move |conn| crate::db::drafts::quote(conn, draft_id))
+            .await?;
+        let attachments = self
+            .db
+            .call(move |conn| crate::db::draft_attachments::load_for_send(conn, draft_id))
+            .await?;
+        let inline = self
+            .db
+            .call(move |conn| crate::db::draft_attachments::load_inline(conn, draft_id))
+            .await?;
+        Ok((refs, attachments, inline))
+    }
+
+    /// Put a saved draft in the local Drafts folder, where it can be opened
+    /// again. POP3 has no such folder on the server, so this one is all.
+    async fn execute_save_draft(&mut self, payload: &serde_json::Value) -> Result<()> {
+        let Some(draft_id) = payload["draftId"].as_i64() else {
+            return Ok(());
+        };
+        let (draft, message_id) = self
+            .db
+            .call(move |conn| {
+                let coords = crate::db::drafts::origin_coords(conn, draft_id)?;
+                Ok((
+                    crate::db::drafts::get(conn, draft_id)?,
+                    coords.and_then(|(_, id)| id),
+                ))
+            })
+            .await?;
+        let Some(draft) = draft else {
+            return Ok(()); // sent or discarded meanwhile
+        };
+        let (refs, attachments, inline) = self.parts(&draft).await?;
+        let raw = smtp::build_message(
+            &self.account,
+            &draft,
+            &refs,
+            &attachments,
+            &inline,
+            message_id.as_deref(),
+            true,
+        )?;
+        let data_dir = self.data_dir.clone();
+        let folder = self
+            .db
+            .call(move |conn| Ok(local_store::save_draft(conn, &data_dir, &draft, &raw)))
+            .await??;
+        let _ = self.app.emit("folders:updated", json!({}));
+        let _ = self.app.emit("mail:updated", json!({ "folderId": folder }));
         Ok(())
     }
 

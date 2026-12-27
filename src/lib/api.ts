@@ -268,6 +268,8 @@ export const api = {
   sendDraft: (draftId: number) => invoke<void>("send_draft", { draftId }),
   /** Take back a send still in its hold; returns the draft to reopen. */
   undoSend: (opId: number) => invoke<number>("undo_send", { opId }),
+  /** Letters that could not be sent and are waiting for the user. */
+  unsentDrafts: () => invoke<UnsentDraft[]>("unsent_drafts"),
   // Fork addition: "remind me if there's no reply".
   setDraftReminder: (draftId: number, days: number | null) =>
     invoke<void>("set_draft_reminder", { draftId, days }),
@@ -368,6 +370,14 @@ export interface AddressSuggestion {
   addr: string;
   /** From the company directory: department and job title. */
   detail?: string | null;
+}
+
+/** A letter given up on after several tries: nobody got it. */
+export interface UnsentDraft {
+  draftId: number;
+  subject: string;
+  /** What the last try failed with, as the server or the app put it. */
+  error: string;
 }
 
 export interface DirectorySettings {

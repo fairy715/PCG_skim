@@ -85,7 +85,7 @@ winreg = "0.55"
 # `rustls-platform-verifier`: SMTP trusts the Windows certificate store, same as
 # IMAP — a company CA (or a self-signed server cert) installed in Windows is
 # honored for sending too, not only for receiving.
-lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "rustls-platform-verifier", "smtp-transport", "builder", "hostname", "pool"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "rustls-platform-verifier", "smtp-transport", "builder", "hostname"] }
 # default features off: chrono/jiff/time are only for PDF date fields, rayon
 # only parallelizes page ops — none of that serves plain text extraction.
 lopdf = { version = "0.44", default-features = false }

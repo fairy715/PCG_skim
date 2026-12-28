@@ -21,6 +21,11 @@ use tokio_rustls::TlsConnector;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 /// One command/response round trip that carries no message data.
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The first word on a message asked for. Some servers read (or scan) all of
+/// a large one before they answer.
+const RETR_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The headers of one message.
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
 /// Silence allowed between two lines of a message being downloaded. A gap
 /// leash rather than a total: a 30 MB attachment on a slow link is legitimate.
 const LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -121,7 +126,11 @@ impl<S: Stream> Pop3<S> {
 
     /// Read a status line and return the text after `+OK`; `-ERR` is an error.
     async fn read_status(&mut self) -> Result<String> {
-        let line = self.read_line(COMMAND_TIMEOUT, MAX_STATUS_LINE).await?;
+        self.read_status_within(COMMAND_TIMEOUT).await
+    }
+
+    async fn read_status_within(&mut self, leash: std::time::Duration) -> Result<String> {
+        let line = self.read_line(leash, MAX_STATUS_LINE).await?;
         if line.len() > MAX_STATUS_LINE {
             return Err(proto("the server sent an oversized status line"));
         }
@@ -326,8 +335,22 @@ impl<S: Stream> Pop3<S> {
 
     /// Download one message in full.
     pub async fn retr(&mut self, number: u32) -> Result<Vec<u8>> {
-        self.command(&format!("RETR {number}")).await?;
+        self.send(&format!("RETR {number}")).await?;
+        self.read_status_within(RETR_REPLY_TIMEOUT).await?;
         self.read_multiline(MAX_MESSAGE_BYTES, RETR_DEADLINE).await
+    }
+
+    /// The headers of one message, or `None` when the server will not give
+    /// them (TOP is optional). After an error the connection is out of step.
+    pub async fn top(&mut self, number: u32) -> Result<Option<Vec<u8>>> {
+        match self.command(&format!("TOP {number} 0")).await {
+            Ok(_) => {}
+            Err(e) if e.code() == "pop3" => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        self.read_multiline(MAX_HEADER_BYTES, RETR_REPLY_TIMEOUT)
+            .await
+            .map(Some)
     }
 
     /// Mark one message for removal. The server removes it only at a clean

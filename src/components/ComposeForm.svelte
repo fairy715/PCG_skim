@@ -718,6 +718,7 @@
 
   /** Why a letter was not sent. An address that cannot be read is named. */
   function sendError(message: string): string {
+    if (message.startsWith("the connection broke while sending")) return t("compose.send_interrupted");
     const bad = /^invalid recipient: ([\s\S]*)$/.exec(message);
     return bad ? t("compose.bad_recipient", { address: bad[1] }) : message;
   }

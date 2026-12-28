@@ -15,12 +15,12 @@
 //! sent copy is filed in the local Sent folder.
 
 use crate::db::models::Account;
-use crate::db::{accounts as db_accounts, Db};
+use crate::db::{accounts as db_accounts, bodies, Db};
 use crate::error::{Result, SkimError};
 use crate::mail::sync::{SyncCommand, SyncHandle};
 use crate::mail::{imap_client, local_store, pop3_client, smtp};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
@@ -31,8 +31,6 @@ const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(180);
 /// short passes rather than one long one, so sending, stopping and the UI are
 /// never stuck behind it; the next pass starts as soon as this one ends.
 const BATCH: usize = 50;
-/// An op that keeps failing for a non-transient reason is given up on.
-const MAX_ATTEMPTS: i64 = 5;
 
 /// Create the table that remembers which maildrop entries were downloaded.
 /// Kept out of the numbered migrations on purpose: those belong to upstream,
@@ -79,6 +77,17 @@ pub fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     if !has_given_up {
         conn.execute_batch("ALTER TABLE pop3_seen ADD COLUMN given_up INTEGER NOT NULL DEFAULT 0")?;
     }
+    // Set on an entry given up on until the inbox says so (see
+    // `not_received_notice`). Those from before this column existed are not
+    // brought up again.
+    let has_notice = conn
+        .prepare("SELECT 1 FROM pragma_table_info('pop3_seen') WHERE name = 'notice_due'")?
+        .exists([])?;
+    if !has_notice {
+        conn.execute_batch(
+            "ALTER TABLE pop3_seen ADD COLUMN notice_due INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     Ok(())
 }
 
@@ -123,33 +132,47 @@ pub fn set_keep_days(
     Ok(())
 }
 
-/// Passes a message may fail in before it is given up on. One message that
-/// cannot be stored (an antivirus refusing its attachment) or downloaded (too
-/// large) must not hold back the rest of the mailbox, nor be fetched again
-/// every few minutes for ever.
-const MAX_TRIES: i64 = 3;
+/// What a message's failures may add up to before it is given up on. One
+/// message that cannot be stored (an antivirus refusing its attachment) or
+/// downloaded (too large) must not be fetched again every few minutes for
+/// ever: three such failures are enough.
+const GIVE_UP_AT: i64 = 30;
+const FAILURE: i64 = 10;
+/// A connection that broke during a message is mostly the line's fault — but
+/// one that breaks there every time is that message's. Ten of those.
+const DROPPED: i64 = 3;
 
-/// Count one more failure for `uidl`. True when that was its last chance:
+/// What an error during a message counts for.
+fn weight(error: &SkimError) -> i64 {
+    match error.code() {
+        "network" => DROPPED,
+        _ => FAILURE,
+    }
+}
+
+/// Add one more failure of `weight` for `uidl`. True when that was its last chance:
 /// it is then remembered as given up on, so later passes neither fetch it
-/// again nor ever remove it from the server — it was not stored here.
+/// again nor ever remove it from the server — it was not stored here — and the
+/// next one says so in the inbox.
 fn note_failure(
     conn: &rusqlite::Connection,
     account_id: &str,
     uidl: &str,
+    weight: i64,
 ) -> rusqlite::Result<bool> {
     let tries: i64 = conn.query_row(
-        "INSERT INTO pop3_failed (account_id, uidl, tries) VALUES (?1, ?2, 1)
-         ON CONFLICT(account_id, uidl) DO UPDATE SET tries = tries + 1
+        "INSERT INTO pop3_failed (account_id, uidl, tries) VALUES (?1, ?2, ?3)
+         ON CONFLICT(account_id, uidl) DO UPDATE SET tries = tries + excluded.tries
          RETURNING tries",
-        rusqlite::params![account_id, uidl],
+        rusqlite::params![account_id, uidl, weight],
         |r| r.get(0),
     )?;
-    if tries < MAX_TRIES {
+    if tries < GIVE_UP_AT {
         return Ok(false);
     }
     conn.execute(
-        "INSERT OR IGNORE INTO pop3_seen (account_id, uidl, seen_at, given_up)
-         VALUES (?1, ?2, ?3, 1)",
+        "INSERT OR IGNORE INTO pop3_seen (account_id, uidl, seen_at, given_up, notice_due)
+         VALUES (?1, ?2, ?3, 1, 1)",
         rusqlite::params![account_id, uidl, now_unix()],
     )?;
     conn.execute(
@@ -159,11 +182,106 @@ fn note_failure(
     Ok(true)
 }
 
+/// The words that stand in for a message that could not be downloaded: what
+/// goes before its subject, and what the letter says.
+fn not_received_words(locale: &str) -> (&'static str, &'static str) {
+    match locale {
+        "zh-TW" => (
+            "[沒收下來]",
+            "這封信試了好幾次都沒能收下來，可能是檔案太大、連線中途斷掉，或被防毒軟體擋住。\r\n\r\n\
+             這裡沒有刪除伺服器上的原信，請到網頁信箱查看。\r\n\r\n\
+             （這段說明是信箱程式寫的，不是寄件人寫的。）\r\n",
+        ),
+        "zh" => (
+            "[未能收取]",
+            "这封邮件试了好几次都没能收取，可能是文件太大、连接中途断开，或被杀毒软件拦截。\r\n\r\n\
+             这里没有删除服务器上的原邮件，请到网页邮箱查看。\r\n\r\n\
+             （这段说明由邮件程序写入，不是发件人写的。）\r\n",
+        ),
+        "id" => (
+            "[Gagal diterima]",
+            "Email ini tidak berhasil diunduh setelah beberapa kali dicoba. Mungkin ukurannya \
+             terlalu besar, koneksi terputus, atau diblokir antivirus.\r\n\r\n\
+             Email aslinya tidak dihapus dari server. Silakan buka lewat webmail.\r\n\r\n\
+             (Keterangan ini ditulis oleh program email, bukan oleh pengirim.)\r\n",
+        ),
+        _ => (
+            "[Not received]",
+            "This message could not be downloaded after several tries. It may be too large, the \
+             connection may have kept breaking, or an antivirus program may have blocked it.\r\n\r\n\
+             The original was not deleted from the server. Please open it in webmail.\r\n\r\n\
+             (This note was written by the mail program, not by the sender.)\r\n",
+        ),
+    }
+}
+
+/// A letter for the inbox in place of one that was given up on. Without it
+/// nobody would know there was a message at all. From the real headers it
+/// takes only who, when and about what: the rest (a receipt request, an
+/// unsubscribe link, the Message-ID a real copy would come with) is not ours
+/// to repeat.
+fn not_received_notice(headers: Option<&[u8]>, own_address: &str, locale: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    let base64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+    let (prefix, words) = not_received_words(locale);
+    let mut out = Vec::new();
+    let mut subject: &[u8] = b"";
+    let mut has_sender = false;
+    let headers = headers.unwrap_or_default();
+    let mut at = 0;
+    while at < headers.len() {
+        // One field, with the lines it is folded over.
+        let mut end = at;
+        loop {
+            end = headers[end..]
+                .iter()
+                .position(|b| *b == b'\n')
+                .map_or(headers.len(), |n| end + n + 1);
+            if !matches!(headers.get(end), Some(b' ' | b'\t')) {
+                break;
+            }
+        }
+        let field = headers[at..end].trim_ascii_end();
+        at = end;
+        let Some(colon) = field.iter().position(|b| *b == b':') else {
+            // The blank line: the headers are over.
+            break;
+        };
+        match field[..colon].to_ascii_lowercase().as_slice() {
+            b"subject" => subject = field[colon + 1..].trim_ascii(),
+            name @ (b"from" | b"to" | b"cc" | b"date") => {
+                has_sender |= name == b"from";
+                out.extend_from_slice(field);
+                out.extend_from_slice(b"\r\n");
+            }
+            _ => {}
+        }
+    }
+    if !has_sender {
+        out.extend_from_slice(
+            format!("From: {} <{own_address}>\r\n", crate::brand::NAME).as_bytes(),
+        );
+    }
+    out.extend_from_slice(format!("Subject: =?utf-8?B?{}?= ", base64(prefix)).as_bytes());
+    out.extend_from_slice(subject);
+    out.extend_from_slice(
+        b"\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\
+          Content-Transfer-Encoding: base64\r\n\r\n",
+    );
+    out.extend_from_slice(base64(words).as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
 /// Which maildrop entries to download now, newest first, and whether more are
-/// left for a later pass. `seen` holds the unique ids already downloaded.
+/// left for a later pass. `seen` holds the unique ids already downloaded,
+/// `failed` what the failures of others add up to: those come last, the least
+/// tried first, so that a message which breaks off the pass every time breaks
+/// it off after everything else has arrived.
 fn plan_batch(
     listing: &[pop3_client::Listing],
     seen: &HashSet<String>,
+    failed: &HashMap<String, i64>,
     batch: usize,
 ) -> (Vec<pop3_client::Listing>, bool) {
     let mut fresh: Vec<pop3_client::Listing> = listing
@@ -172,7 +290,12 @@ fn plan_batch(
         .cloned()
         .collect();
     // Higher message numbers arrived later; the user wants those first.
-    fresh.sort_by_key(|l| std::cmp::Reverse(l.number));
+    fresh.sort_by_key(|l| {
+        (
+            failed.get(&l.uidl).copied().unwrap_or(0),
+            std::cmp::Reverse(l.number),
+        )
+    });
     let more = fresh.len() > batch;
     fresh.truncate(batch);
     (fresh, more)
@@ -229,6 +352,7 @@ pub struct Pass {
 pub struct PartialPass {
     pub inbox: i64,
     pub stored: Vec<i64>,
+    pub initial_done: bool,
     pub error: SkimError,
 }
 
@@ -237,19 +361,20 @@ impl From<SkimError> for PartialPass {
         PartialPass {
             inbox: 0,
             stored: Vec::new(),
+            initial_done: false,
             error,
         }
     }
 }
 
 /// Count a failure for one maildrop entry; see [`note_failure`].
-async fn give_up_later(db: &Db, account_id: &str, uidl: &str) {
+async fn give_up_later(db: &Db, account_id: &str, uidl: &str, weight: i64) {
     let (account_id, uidl) = (account_id.to_string(), uidl.to_string());
     let outcome = db
-        .call(move |conn| note_failure(conn, &account_id, &uidl))
+        .call(move |conn| note_failure(conn, &account_id, &uidl, weight))
         .await;
     match outcome {
-        Ok(true) => tracing::warn!("giving up on a POP3 message after {MAX_TRIES} tries"),
+        Ok(true) => tracing::warn!("giving up on a POP3 message"),
         Ok(false) => {}
         Err(e) => tracing::warn!(error = %e, "cannot record a POP3 failure"),
     }
@@ -268,6 +393,11 @@ struct LocalState {
     expired: HashSet<String>,
     /// The user keeps nothing on the server: what this pass downloads goes too.
     keep_none: bool,
+    /// What the failures of entries still being tried add up to.
+    failed: HashMap<String, i64>,
+    /// Entries given up on that the inbox does not mention yet.
+    notices: HashSet<String>,
+    locale: String,
 }
 
 /// Where the account's mail goes locally, whether its first full download is
@@ -294,6 +424,16 @@ async fn local_state(db: &Db, account_id: &str) -> Result<LocalState> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let failed = conn
+            .prepare("SELECT uidl, tries FROM pop3_failed WHERE account_id = ?1")?
+            .query_map(rusqlite::params![account_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let notices = conn
+            .prepare("SELECT uidl FROM pop3_seen WHERE account_id = ?1 AND notice_due")?
+            .query_map(rusqlite::params![account_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         let days = keep_days(conn, &account_id)?;
         let cutoff = days.map(|d| now_unix() - i64::from(d) * 86_400);
         let expired = rows
@@ -308,6 +448,9 @@ async fn local_state(db: &Db, account_id: &str) -> Result<LocalState> {
             seen,
             expired,
             keep_none: days == Some(0),
+            failed,
+            notices,
+            locale: crate::db::queries::get_setting(conn, "locale")?.unwrap_or_default(),
         })
     })
     .await
@@ -323,6 +466,27 @@ pub async fn download_pass(
     account: &Account,
     credentials: &imap_client::Credentials,
     batch: usize,
+    progress: impl FnMut(i64, usize, usize),
+) -> std::result::Result<Pass, PartialPass> {
+    let state = local_state(db, &account.id).await?;
+    let session = pop3_client::login_with(
+        &account.imap_host,
+        account.imap_port,
+        account.login_user(),
+        credentials,
+    )
+    .await?;
+    signed_in_pass(db, data_dir, account, session, state, batch, progress).await
+}
+
+/// The pass itself, on a session that is signed in.
+async fn signed_in_pass<S: pop3_client::Stream>(
+    db: &Db,
+    data_dir: &std::path::Path,
+    account: &Account,
+    mut session: pop3_client::Pop3<S>,
+    state: LocalState,
+    batch: usize,
     mut progress: impl FnMut(i64, usize, usize),
 ) -> std::result::Result<Pass, PartialPass> {
     let LocalState {
@@ -331,20 +495,16 @@ pub async fn download_pass(
         seen,
         expired,
         keep_none,
-    } = local_state(db, &account.id).await?;
+        failed,
+        notices,
+        locale,
+    } = state;
     let partial = |stored: Vec<i64>, error| PartialPass {
         inbox,
         stored,
+        initial_done,
         error,
     };
-    let mut session = pop3_client::login_with(
-        &account.imap_host,
-        account.imap_port,
-        account.login_user(),
-        credentials,
-    )
-    .await
-    .map_err(|e| partial(Vec::new(), e))?;
     let listing = match session.uidl().await {
         Ok(listing) => listing,
         Err(e) => {
@@ -352,7 +512,7 @@ pub async fn download_pass(
             return Err(partial(Vec::new(), e));
         }
     };
-    let (todo, more) = plan_batch(&listing, &seen, batch);
+    let (todo, more) = plan_batch(&listing, &seen, &failed, batch);
     let stale = stale_ids(&listing, &seen);
     let total = todo.len();
 
@@ -364,12 +524,9 @@ pub async fn download_pass(
         let raw = match session.retr(entry.number).await {
             Ok(raw) => raw,
             Err(e) => {
-                // A refusal or an oversized message is this message's
-                // problem; the connection is out of step after either, so
-                // the pass ends here. A network failure is nobody's fault.
-                if e.code() != "network" {
-                    give_up_later(db, &account.id, &entry.uidl).await;
-                }
+                // The connection is gone or out of step, so the pass ends
+                // here; the next one tries this message last.
+                give_up_later(db, &account.id, &entry.uidl, weight(&e)).await;
                 failure = Some(e);
                 break;
             }
@@ -419,7 +576,7 @@ pub async fn download_pass(
             // This message would not store; the next one may. Keep going.
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "cannot store a POP3 message");
-                give_up_later(db, &account.id, &entry.uidl).await;
+                give_up_later(db, &account.id, &entry.uidl, FAILURE).await;
                 failure = Some(e);
             }
             Err(e) => {
@@ -429,11 +586,53 @@ pub async fn download_pass(
         }
         progress(inbox, done + 1, total);
     }
+    // Say in the inbox what was given up on. Whatever the server answers,
+    // each is mentioned once; an error only ends the use of this connection.
+    let mut in_step = failure.is_none();
+    for entry in listing.iter().filter(|l| notices.contains(&l.uidl)) {
+        if !in_step {
+            break;
+        }
+        let headers = session.top(entry.number).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "cannot read the headers of a POP3 message");
+            in_step = false;
+            None
+        });
+        let notice = not_received_notice(headers.as_deref(), &account.email, &locale);
+        let (account_id, uidl) = (account.id.clone(), entry.uidl.clone());
+        let data_dir = data_dir.to_path_buf();
+        let outcome = db
+            .call(move |conn| {
+                let pk = match local_store::store_raw(
+                    conn,
+                    &data_dir,
+                    &account_id,
+                    inbox,
+                    &notice,
+                    false,
+                ) {
+                    Ok(pk) => pk,
+                    Err(e) => return Ok(Err(e)),
+                };
+                conn.execute(
+                    "UPDATE pop3_seen SET notice_due = 0 WHERE account_id = ?1 AND uidl = ?2",
+                    rusqlite::params![account_id, uidl],
+                )?;
+                Ok(Ok(pk))
+            })
+            .await;
+        match outcome {
+            Ok(Ok(pk)) => stored.extend(pk),
+            Ok(Err(e)) | Err(e) => {
+                tracing::warn!(error = %e, "cannot note a message that was not received")
+            }
+        }
+    }
     // Mail kept on the server for the days the user chose goes now. Only
     // after a clean pass: after a failure the connection may be out of step.
     // The server removes it at QUIT, and the next pass forgets its id as stale.
     let mut removed = 0;
-    if failure.is_none() {
+    if in_step {
         let mut due = expired_numbers(&listing, &expired);
         if keep_none {
             due.extend(fetched);
@@ -522,23 +721,24 @@ impl Engine {
         .await;
         // What was stored is real and should show up now, even when the pass
         // then failed part-way.
-        let (inbox, stored) = match &pass {
-            Ok(p) => (p.inbox, p.stored.as_slice()),
-            Err(partial) => (partial.inbox, partial.stored.as_slice()),
+        let (inbox, stored, initial_done) = match &pass {
+            Ok(p) => (p.inbox, p.stored.as_slice(), p.initial_done),
+            Err(partial) => (
+                partial.inbox,
+                partial.stored.as_slice(),
+                partial.initial_done,
+            ),
         };
         if !stored.is_empty() {
             let _ = self.app.emit("mail:updated", json!({ "folderId": inbox }));
         }
-        let pass = pass.map_err(|partial| partial.error)?;
         // Mail that was already in the maildrop when the account was added is
         // history, not news: only arrivals after the first full download toast.
-        if pass.initial_done && !pass.stored.is_empty() {
-            let _ = self
-                .app
-                .emit("mail:new", json!({ "count": pass.stored.len() }));
-            crate::notify::notify_new_mail(&self.app, &self.db, &pass.stored).await;
+        if initial_done && !stored.is_empty() {
+            let _ = self.app.emit("mail:new", json!({ "count": stored.len() }));
+            crate::notify::notify_new_mail(&self.app, &self.db, stored).await;
         }
-        Ok(pass)
+        pass.map_err(|partial| partial.error)
     }
 
     /// One pass. Returns whether another should follow straight away.
@@ -564,22 +764,14 @@ impl Engine {
     // ---- offline op queue ----------------------------------------------
 
     async fn drain_ops(&mut self) {
+        // The server mail goes out through could not be reached: whatever
+        // needs it waits for the next drain, and only that.
+        let mut held_up = false;
         loop {
             let account_id = self.account.id.clone();
-            let next: Option<(i64, String, String, i64)> = match self
+            let next = match self
                 .db
-                .call(move |conn| {
-                    use rusqlite::OptionalExtension;
-                    conn.query_row(
-                        "SELECT id, kind, payload, attempts FROM pending_ops
-                         WHERE account_id = ?1 AND state = 'pending'
-                           AND not_before <= unixepoch()
-                         ORDER BY id LIMIT 1",
-                        rusqlite::params![account_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()
-                })
+                .call(move |conn| bodies::next_op(conn, &account_id, held_up))
                 .await
             {
                 Ok(v) => v,
@@ -603,28 +795,30 @@ impl Engine {
                 }
                 Err(e) => {
                     tracing::warn!(op = %kind, error = %e, "op failed");
-                    // Transient — leave it queued and retry on the next drain.
-                    if matches!(e.code(), "network" | "tls") {
+                    let outgoing = bodies::is_outgoing(&kind);
+                    held_up |= outgoing && bodies::is_about_the_server(e.code());
+                    let Some(allowed) = bodies::allowed_failures(e.code()) else {
+                        // Transient — leave it queued and retry on the next drain.
+                        if outgoing {
+                            continue;
+                        }
                         break;
-                    }
-                    if attempts + 1 >= MAX_ATTEMPTS {
+                    };
+                    if attempts + 1 >= allowed {
                         let _ = self.finish_op(op_id, Err(e.to_string())).await;
                         let _ = self.app.emit(
                             "ops:failed",
                             json!({ "kind": kind, "message": e.to_string() }),
                         );
                     } else {
-                        let _ = self
+                        let counted = self
                             .db
-                            .call(move |conn| {
-                                conn.execute(
-                                    "UPDATE pending_ops SET attempts = attempts + 1 WHERE id = ?1",
-                                    rusqlite::params![op_id],
-                                )
-                                .map(|_| ())
-                            })
+                            .call(move |conn| bodies::count_failure(conn, op_id))
                             .await;
-                        break;
+                        // Uncounted, it would be tried again without end.
+                        if !outgoing || counted.is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1034,6 +1228,7 @@ mod tests {
         let (batch, more) = plan_batch(
             &listing(&[(1, "a"), (2, "b"), (3, "c")]),
             &seen(&["a", "b"]),
+            &HashMap::new(),
             10,
         );
         assert_eq!(batch, listing(&[(3, "c")]));
@@ -1042,14 +1237,24 @@ mod tests {
 
     #[test]
     fn the_newest_mail_comes_first() {
-        let (batch, _) = plan_batch(&listing(&[(1, "a"), (2, "b"), (3, "c")]), &seen(&[]), 10);
+        let (batch, _) = plan_batch(
+            &listing(&[(1, "a"), (2, "b"), (3, "c")]),
+            &seen(&[]),
+            &HashMap::new(),
+            10,
+        );
         let order: Vec<u32> = batch.iter().map(|l| l.number).collect();
         assert_eq!(order, [3, 2, 1]);
     }
 
     #[test]
     fn a_deep_maildrop_is_taken_a_batch_at_a_time() {
-        let (batch, more) = plan_batch(&listing(&[(1, "a"), (2, "b"), (3, "c")]), &seen(&[]), 2);
+        let (batch, more) = plan_batch(
+            &listing(&[(1, "a"), (2, "b"), (3, "c")]),
+            &seen(&[]),
+            &HashMap::new(),
+            2,
+        );
         assert_eq!(batch.len(), 2);
         assert!(more, "the rest waits for the next pass");
         assert_eq!(batch[0].number, 3);
@@ -1057,7 +1262,7 @@ mod tests {
 
     #[test]
     fn nothing_new_means_nothing_to_do() {
-        let (batch, more) = plan_batch(&listing(&[(1, "a")]), &seen(&["a"]), 10);
+        let (batch, more) = plan_batch(&listing(&[(1, "a")]), &seen(&["a"]), &HashMap::new(), 10);
         assert!(batch.is_empty());
         assert!(!more);
     }
@@ -1079,9 +1284,13 @@ mod tests {
                  VALUES ('acc', 'me@example.com', 'pop3', 'pop.example.com', 'smtp.example.com', 0)",
                 [],
             )?;
-            assert!(!note_failure(conn, "acc", "bad")?);
-            assert!(!note_failure(conn, "acc", "bad")?);
-            assert!(note_failure(conn, "acc", "bad")?);
+            assert!(!note_failure(conn, "acc", "bad", FAILURE)?);
+            assert!(!note_failure(conn, "acc", "bad", FAILURE)?);
+            assert!(note_failure(conn, "acc", "bad", FAILURE)?);
+            for _ in 0..9 {
+                assert!(!note_failure(conn, "acc", "dropped", DROPPED)?);
+            }
+            assert!(note_failure(conn, "acc", "dropped", DROPPED)?);
             let seen: i64 = conn.query_row(
                 "SELECT count(*) FROM pop3_seen WHERE uidl = 'bad'",
                 [],
@@ -1094,6 +1303,173 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn mail_that_failed_before_comes_last() {
+        let failed = HashMap::from([("d".to_string(), DROPPED * 2), ("c".to_string(), DROPPED)]);
+        let maildrop = listing(&[(1, "a"), (2, "b"), (3, "c"), (4, "d")]);
+        let (batch, _) = plan_batch(&maildrop, &seen(&[]), &failed, 10);
+        assert_eq!(batch, listing(&[(2, "b"), (1, "a"), (3, "c"), (4, "d")]));
+    }
+
+    /// What the pretend server does with one message.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Drop {
+        Fine,
+        HangsUp,
+        /// Hangs up, and does not know TOP.
+        HangsUpNoTop,
+    }
+
+    /// A signed-in session on a maildrop. The ids are the message subjects;
+    /// `deleted` collects what the server was told to remove.
+    fn session(
+        maildrop: &[(&'static str, Drop)],
+        deleted: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> pop3_client::Pop3<tokio::io::DuplexStream> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (maildrop, deleted) = (maildrop.to_vec(), deleted.clone());
+        tokio::spawn(async move {
+            let mut io = BufReader::new(server);
+            let mut line = String::new();
+            while matches!(io.read_line(&mut line).await, Ok(n) if n > 0) {
+                let words: Vec<String> = line.split_whitespace().map(String::from).collect();
+                line.clear();
+                let entry = words
+                    .get(1)
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .map(|n| maildrop[n - 1]);
+                let headers = |id: &str| {
+                    format!(
+                        "From: Kiya <kiya@example.com>\r\nDate: Mon, 7 Dec 2026 09:00:00 +0700\r\n\
+                         Message-ID: <{id}@example.com>\r\nSubject: {id}\r\n\
+                         Disposition-Notification-To: kiya@example.com\r\n\r\n"
+                    )
+                };
+                let reply = match (words[0].as_str(), entry) {
+                    ("UIDL", _) => {
+                        let list: String = maildrop
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (id, _))| format!("{} {id}\r\n", i + 1))
+                            .collect();
+                        format!("+OK\r\n{list}.\r\n")
+                    }
+                    ("RETR", Some((id, Drop::Fine))) => {
+                        format!("+OK\r\n{}Hello\r\n.\r\n", headers(id))
+                    }
+                    ("RETR", Some((id, _))) => {
+                        let _ = io
+                            .write_all(format!("+OK\r\n{}", headers(id)).as_bytes())
+                            .await;
+                        return;
+                    }
+                    ("TOP", Some((_, Drop::HangsUpNoTop))) => "-ERR what?\r\n".into(),
+                    ("TOP", Some((id, _))) => format!("+OK\r\n{}.\r\n", headers(id)),
+                    ("DELE", Some((id, _))) => {
+                        deleted.lock().unwrap().push(id.to_string());
+                        "+OK\r\n".into()
+                    }
+                    _ => "+OK\r\n".into(),
+                };
+                if io.write_all(reply.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        pop3_client::Pop3::new(client)
+    }
+
+    #[tokio::test]
+    async fn a_message_that_breaks_every_pass_blocks_nothing_and_is_mentioned() {
+        let db = Db::open_in_memory().unwrap();
+        let account = db
+            .with(|conn| {
+                ensure_schema(conn)?;
+                conn.execute(
+                    "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                     VALUES ('acc', 'me@example.com', 'pop3', 'pop.example.com', 'smtp.example.com', 0)",
+                    [],
+                )?;
+                conn.execute("INSERT INTO settings (key, value) VALUES ('locale', 'zh-TW')", [])?;
+                set_keep_days(conn, "acc", Some(0))?;
+                db_accounts::get(conn, "acc")
+            })
+            .unwrap()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("skim-pop3-{}", std::process::id()));
+        let deleted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // Newest last; the newest two break the connection.
+        let maildrop = [
+            ("old", Drop::Fine),
+            ("new", Drop::Fine),
+            ("big", Drop::HangsUp),
+            ("bigger", Drop::HangsUpNoTop),
+        ];
+        let subjects = |db: &Db| -> Vec<String> {
+            db.with(|conn| {
+                conn.prepare("SELECT subject FROM messages ORDER BY id")?
+                    .query_map([], |r| r.get(0))?
+                    .collect()
+            })
+            .unwrap()
+        };
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            assert!(passes < 40, "never settles");
+            let state = local_state(&db, "acc").await.unwrap();
+            let session = session(&maildrop, &deleted);
+            let pass = signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| {}).await;
+            if passes == 3 {
+                assert_eq!(subjects(&db), ["new", "old"], "the rest is here at once");
+            }
+            match pass {
+                Err(partial) => assert_eq!(partial.error.code(), "network"),
+                Ok(pass) => {
+                    assert_eq!(pass.stored.len(), 2, "both notices count as new mail");
+                    break;
+                }
+            }
+        }
+        assert_eq!(passes, 2 * GIVE_UP_AT / DROPPED + 1);
+        let mut all = subjects(&db);
+        all.sort();
+        assert_eq!(all, ["[沒收下來]", "[沒收下來] big", "new", "old"]);
+        db.with(|conn| {
+            let (from, message_id, body): (String, Option<String>, String) = conn.query_row(
+                "SELECT m.from_addr, m.message_id, b.body_text FROM messages m
+                 JOIN message_bodies b ON b.message_id = m.id WHERE m.subject LIKE '% big'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(from, "kiya@example.com");
+            assert_eq!(message_id, None);
+            assert!(body.contains("網頁信箱"), "{body}");
+            let from: String = conn.query_row(
+                "SELECT from_addr FROM messages WHERE subject = '[沒收下來]'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(from, "me@example.com");
+            Ok(())
+        })
+        .unwrap();
+
+        // Nothing more to say, and "don't keep" never touches either.
+        deleted.lock().unwrap().clear();
+        let state = local_state(&db, "acc").await.unwrap();
+        let session = session(&maildrop, &deleted);
+        let pass = signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| {})
+            .await
+            .unwrap();
+        assert!(pass.stored.is_empty());
+        let mut gone = deleted.lock().unwrap().clone();
+        gone.sort();
+        assert_eq!(gone, ["new", "old"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1112,9 +1488,7 @@ mod tests {
                 "INSERT INTO pop3_seen (account_id, uidl, seen_at) VALUES ('acc', 'stored', ?1)",
                 rusqlite::params![now_unix()],
             )?;
-            for _ in 0..MAX_TRIES {
-                note_failure(conn, "acc", "lost")?;
-            }
+            while !note_failure(conn, "acc", "lost", FAILURE)? {}
             Ok(())
         })
         .unwrap();
@@ -1126,7 +1500,9 @@ mod tests {
         let due = |db: &Db| {
             let state = rt.block_on(local_state(db, "acc")).unwrap();
             // Either way it is not fetched again.
-            assert!(plan_batch(&maildrop, &state.seen, 10).0.is_empty());
+            assert!(plan_batch(&maildrop, &state.seen, &HashMap::new(), 10)
+                .0
+                .is_empty());
             expired_numbers(&maildrop, &state.expired)
         };
         // "Don't keep": what is stored here goes at once, the other stays.

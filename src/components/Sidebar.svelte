@@ -331,6 +331,11 @@
         <span class="name">{t("compose.unsent", { n })}</span>
       </button>
     {/if}
+    {#if mail.waitingSends > 0}
+      <div class="sync microlabel" role="status" title={t("compose.waiting_why")}>
+        <span class="name">{t("compose.waiting", { n: mail.waitingSends })}</span>
+      </div>
+    {/if}
     {#if mail.opError}
       <button
         class="sync error microlabel"

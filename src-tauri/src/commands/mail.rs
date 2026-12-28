@@ -1404,9 +1404,9 @@ pub async fn save_attachment(
         .call(move |conn| bodies::get_attachment(conn, attachment_id))
         .await?
         .ok_or_else(|| SkimError::other("mail", "attachment not found"))?;
-    let cache_path = file
-        .cache_path
-        .ok_or_else(|| SkimError::other("mail", "attachment is not downloaded yet"))?;
+    let cache_path = file.cache_path.ok_or_else(|| {
+        SkimError::other("attachment_missing", "the file is not on this computer")
+    })?;
 
     let suggested = file.filename.unwrap_or_else(|| "attachment".into());
     let dialog = app.dialog().file().set_file_name(&suggested);
@@ -1439,9 +1439,9 @@ pub async fn open_attachment(
         .call(move |conn| bodies::get_attachment(conn, attachment_id))
         .await?
         .ok_or_else(|| SkimError::other("mail", "attachment not found"))?;
-    let cache_path = file
-        .cache_path
-        .ok_or_else(|| SkimError::other("mail", "attachment is not downloaded yet"))?;
+    let cache_path = file.cache_path.ok_or_else(|| {
+        SkimError::other("attachment_missing", "the file is not on this computer")
+    })?;
     // Fork: a program, script or shortcut is never started from a mail — one
     // click would run whatever the sender chose. It can still be saved (and
     // then carries the Mark of the Web, so SmartScreen sees it first). Both

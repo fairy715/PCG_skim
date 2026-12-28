@@ -2031,7 +2031,7 @@ impl Engine {
                 size: a.size,
                 content_id: a.content_id.clone(),
                 is_inline: a.is_inline,
-                cache_path: path.to_string_lossy().into_owned(),
+                cache_path: Some(path.to_string_lossy().into_owned()),
             });
         }
 

@@ -547,6 +547,7 @@ fn convert(
         .map(parse::make_snippet)
         .unwrap_or_default();
 
+    let pictures = parse::Pictures::of(html.as_deref());
     let files = attachments
         .iter()
         .filter_map(|a| {
@@ -560,12 +561,12 @@ fn convert(
             let content_id = text_of(p.get(PR_ATTACH_CONTENT_ID), codepage)
                 .map(|c| c.trim_matches(['<', '>', ' ']).to_string())
                 .filter(|c| !c.is_empty());
+            let mime_type = text_of(p.get(PR_ATTACH_MIME_TAG), codepage);
             Some(ParsedAttachment {
                 filename: name,
-                mime_type: text_of(p.get(PR_ATTACH_MIME_TAG), codepage),
                 size: data.buffer().len() as i64,
-                // Inline only when the HTML can actually refer to it.
-                is_inline: content_id.is_some() && html.is_some(),
+                is_inline: pictures.show(mime_type.as_deref(), content_id.as_deref()),
+                mime_type,
                 content_id,
                 data: data.buffer().to_vec(),
             })

@@ -12,7 +12,8 @@ pub struct StoredAttachment {
     pub size: i64,
     pub content_id: Option<String>,
     pub is_inline: bool,
-    pub cache_path: String,
+    /// `None`: the file could not be written, and is only listed.
+    pub cache_path: Option<String>,
 }
 
 /// Persist a fetched body: html/text, snippet, attachment rows, FTS body.
@@ -219,14 +220,24 @@ pub fn body_state(conn: &Connection, message_pk: i64) -> rusqlite::Result<Option
     .optional()
 }
 
+/// The files a message came with, as SQL over `attachments`: all but the
+/// pictures its text shows. Mail stored by an earlier version may call a file
+/// a picture that nothing in the text refers to.
+const LISTED: &str = "message_id = ?1 AND (is_inline = 0 OR (
+         COALESCE(content_id, '') <> '' AND NOT EXISTS (
+             SELECT 1 FROM message_bodies b WHERE b.message_id = ?1
+              AND (instr(lower(b.body_html), 'cid:' || lower(content_id)) > 0
+                   OR instr(lower(b.body_html),
+                            'cid:' || lower(replace(content_id, '@', '%40'))) > 0))))";
+
 pub fn list_attachments(
     conn: &Connection,
     message_pk: i64,
 ) -> rusqlite::Result<Vec<AttachmentMeta>> {
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT id, message_id, filename, mime_type, size, is_inline
-         FROM attachments WHERE message_id = ?1 AND is_inline = 0 ORDER BY id",
-    )?;
+         FROM attachments WHERE {LISTED} ORDER BY id"
+    ))?;
     let rows = stmt
         .query_map(params![message_pk], |r| {
             Ok(AttachmentMeta {
@@ -257,10 +268,10 @@ pub fn list_attachment_files(
     conn: &Connection,
     message_pk: i64,
 ) -> rusqlite::Result<Vec<AttachmentContent>> {
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT filename, mime_type, size, cache_path
-         FROM attachments WHERE message_id = ?1 AND is_inline = 0 ORDER BY id",
-    )?;
+         FROM attachments WHERE {LISTED} ORDER BY id"
+    ))?;
     let rows = stmt
         .query_map(params![message_pk], |r| {
             Ok(AttachmentContent {
@@ -272,6 +283,12 @@ pub fn list_attachment_files(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// Whether a file of this message could not be written when it was stored.
+pub fn has_unwritten_files(conn: &Connection, message_pk: i64) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM attachments WHERE message_id = ?1 AND cache_path IS NULL")?
+        .exists(params![message_pk])
 }
 
 pub struct AttachmentFile {

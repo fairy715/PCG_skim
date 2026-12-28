@@ -615,7 +615,7 @@ fn cid_target(path: &str) -> Option<CidTarget> {
     ))
 }
 
-fn urlencoding_decode(s: &str) -> String {
+pub(crate) fn urlencoding_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;

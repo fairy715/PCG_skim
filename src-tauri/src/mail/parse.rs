@@ -374,22 +374,34 @@ fn extract_body(parsed: &mail_parser::Message<'_>) -> ParsedBody {
 
     let snippet = text.as_deref().map(make_snippet).unwrap_or_default();
 
+    let pictures = Pictures::of(html.as_deref());
     let attachments: Vec<ParsedAttachment> = parsed
         .attachments()
         .map(|part| {
-            let content_type = part.content_type();
+            let mime_type = part.content_type().map(|ct| match ct.subtype() {
+                Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                None => ct.ctype().to_string(),
+            });
+            let mime = mime_type.as_deref();
+            let name = part.attachment_name().map(shown);
+            let content_id = part.content_id().map(|s| s.to_string());
+            // Said to be an attachment, it is one. Said to be anything else,
+            // or nothing — scanners, web forms and Apple Mail say `inline` or
+            // leave it out — it still is, unless it can be seen some other
+            // way or is no file at all.
+            let said_so = part
+                .content_disposition()
+                .is_some_and(|d| d.is_attachment());
+            let is_inline = !said_so
+                && (pictures.show(mime, content_id.as_deref())
+                    || (name.is_none() && is_machinery(mime)));
             ParsedAttachment {
-                filename: part.attachment_name().map(shown),
-                mime_type: content_type.map(|ct| match ct.subtype() {
-                    Some(sub) => format!("{}/{}", ct.ctype(), sub),
-                    None => ct.ctype().to_string(),
-                }),
+                filename: name.or_else(|| (!is_inline).then(|| name_for(mime)).flatten()),
                 size: part.contents().len() as i64,
-                content_id: part.content_id().map(|s| s.to_string()),
-                is_inline: part
-                    .content_disposition()
-                    .is_none_or(|d| !d.is_attachment()),
+                content_id,
+                is_inline,
                 data: part.contents().to_vec(),
+                mime_type,
             }
         })
         .collect();
@@ -400,6 +412,66 @@ fn extract_body(parsed: &mail_parser::Message<'_>) -> ParsedBody {
         snippet,
         attachments,
     })
+}
+
+/// The pictures a message's HTML shows in its text, by content id (fork
+/// addition). Only a file among them may be left out of the attachment list:
+/// a content id alone says nothing — Gmail puts one on every file.
+pub struct Pictures(std::collections::HashSet<String>);
+
+impl Pictures {
+    pub fn of(html: Option<&str>) -> Self {
+        let html = html.unwrap_or_default().to_lowercase();
+        Self(
+            html.match_indices("cid:")
+                .map(|(at, _)| {
+                    let id = &html[at + 4..];
+                    let end = id
+                        .find(|c: char| c.is_whitespace() || "\"'()<>".contains(c))
+                        .unwrap_or(id.len());
+                    crate::urlencoding_decode(&id[..end].replace("&amp;", "&"))
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether the text shows this file. A picture is sometimes sent as
+    /// `application/octet-stream`, or with no type; a PDF is never shown.
+    pub fn show(&self, mime_type: Option<&str>, content_id: Option<&str>) -> bool {
+        let mime = mime_type.unwrap_or_default().to_ascii_lowercase();
+        (mime.is_empty() || mime == "application/octet-stream" || mime.starts_with("image/"))
+            && content_id.is_some_and(|id| {
+                let id = id.trim_matches(['<', '>', ' ']).to_lowercase();
+                !id.is_empty() && self.0.contains(&id)
+            })
+    }
+}
+
+/// Parts of a message that are how it works rather than something sent along:
+/// other versions of the text, delivery reports, signatures, an invitation's
+/// calendar data. Asked only about parts nobody gave a file name.
+fn is_machinery(mime_type: Option<&str>) -> bool {
+    let mime = mime_type.unwrap_or_default().to_ascii_lowercase();
+    mime.starts_with("text/")
+        || mime.starts_with("application/pgp-")
+        || (mime.starts_with("application/") && mime.contains("pkcs7-"))
+        || (mime.starts_with("message/") && mime != "message/rfc822")
+}
+
+/// A name for a file that came without one, so that Windows knows what opens
+/// it.
+fn name_for(mime_type: Option<&str>) -> Option<String> {
+    let extension = match mime_type?.to_ascii_lowercase().as_str() {
+        "application/pdf" => "pdf",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/tiff" => "tif",
+        "message/rfc822" => "eml",
+        "application/zip" => "zip",
+        _ => return None,
+    };
+    Some(format!("attachment.{extension}"))
 }
 
 /// Replace Outlook's `winmail.dat` wrapper with the files inside it (fork
@@ -444,6 +516,7 @@ fn unwrap_tnef(mut body: ParsedBody) -> ParsedBody {
             attachments.push(wrapper);
             continue;
         }
+        let pictures = Pictures::of(body.html.as_deref());
         // The per-wrapper cap holds for the whole message too: a mail of many
         // small wrappers must not unfold into tens of thousands of files.
         let room = crate::mail::tnef::MAX_ATTACHMENTS.saturating_sub(attachments.len());
@@ -453,8 +526,7 @@ fn unwrap_tnef(mut body: ParsedBody) -> ParsedBody {
                 .take(room)
                 .map(|a| ParsedAttachment {
                     size: a.data.len() as i64,
-                    // Inline only when the message's HTML can actually refer to it.
-                    is_inline: a.content_id.is_some() && body.html.is_some(),
+                    is_inline: pictures.show(a.mime_type.as_deref(), a.content_id.as_deref()),
                     filename: a.filename.as_deref().map(shown),
                     mime_type: a.mime_type,
                     content_id: a.content_id,
@@ -1262,6 +1334,100 @@ mod tests {
     fn html_to_text_strips_uppercase_script_and_style() {
         let html = "<SCRIPT>alert(1)</SCRIPT>hello <STYLE>b{}</STYLE>world";
         assert_eq!(html_to_text(html), "hello world");
+    }
+
+    /// `(name, listed as an attachment)` of a one-file message.
+    fn one_part(html: &str, headers: &str) -> (Option<String>, bool) {
+        let raw = format!(
+            "From: a@x.com\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+             --b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n\
+             --b\r\n{headers}\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n"
+        );
+        let mut files = parse_body(raw.as_bytes()).attachments;
+        assert_eq!(files.len(), 1, "{headers}");
+        let file = files.remove(0);
+        (file.filename, !file.is_inline)
+    }
+
+    #[test]
+    fn a_file_is_listed_whatever_its_sender_called_it() {
+        let pdf = "Content-Type: application/pdf; name=\"scan.pdf\"";
+        for headers in [
+            pdf.to_string(),
+            format!("{pdf}\r\nContent-Disposition: inline; filename=\"scan.pdf\""),
+            format!("{pdf}\r\nContent-Disposition: attachment; filename=\"scan.pdf\""),
+            // Gmail and Apple Mail put a content id on every file.
+            format!("{pdf}\r\nContent-ID: <f_1@mail.gmail.com>"),
+            "Content-Type: image/jpeg; name=\"scan.pdf\"\r\nContent-ID: <x@y>".into(),
+        ] {
+            assert_eq!(
+                one_part("<p>See the scan.</p>", &headers),
+                (Some("scan.pdf".into()), true),
+                "{headers}"
+            );
+        }
+        // No name at all: one that Windows can open it by.
+        assert_eq!(
+            one_part("<p>x</p>", "Content-Type: application/pdf"),
+            (Some("attachment.pdf".into()), true)
+        );
+        assert_eq!(
+            one_part("<p>x</p>", "Content-Type: application/x-odd"),
+            (None, true)
+        );
+    }
+
+    #[test]
+    fn a_picture_shown_in_the_text_is_not_listed_as_a_file() {
+        let logo = "Content-Type: image/png; name=\"image001.png\"\r\n\
+                    Content-ID: <image001.png@01DC7310.8A2B3C40>";
+        for html in [
+            "<img src=\"cid:image001.png@01DC7310.8A2B3C40\">",
+            "<img src='CID:image001.png@01dc7310.8a2b3c40'>",
+            "<img src=\"cid:image001.png%4001DC7310.8A2B3C40\">",
+            "<td style=\"background:url(cid:image001.png@01DC7310.8A2B3C40)\">",
+        ] {
+            assert!(!one_part(html, logo).1, "{html}");
+        }
+        assert!(
+            !one_part(
+                "<img src=\"cid:a@b\">",
+                "Content-Type: application/octet-stream; name=\"a.png\"\r\nContent-ID: <a@b>"
+            )
+            .1
+        );
+        // The same picture with nothing in the text showing it is a file.
+        assert!(one_part("<p>Photo attached</p>", logo).1);
+        // Said to be an attachment, it is listed even so.
+        assert!(
+            one_part(
+                "<img src=\"cid:a@b\">",
+                "Content-Type: image/png; name=\"a.png\"\r\nContent-ID: <a@b>\r\n\
+                 Content-Disposition: attachment"
+            )
+            .1
+        );
+    }
+
+    #[test]
+    fn the_machinery_of_a_message_is_not_offered_as_files() {
+        for mime in [
+            "message/delivery-status",
+            "text/calendar",
+            "application/pgp-signature",
+            "application/x-pkcs7-signature",
+        ] {
+            assert!(
+                !one_part("<p>x</p>", &format!("Content-Type: {mime}")).1,
+                "{mime}"
+            );
+            // With a name somebody means it to be seen.
+            assert!(
+                one_part("<p>x</p>", &format!("Content-Type: {mime}; name=\"a.bin\"")).1,
+                "{mime}"
+            );
+        }
     }
 }
 

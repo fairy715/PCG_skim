@@ -204,6 +204,7 @@
   "reading.save": "Simpan",
   "reading.open": "Buka",
   "reading.attachment_blocked": "File ini dapat menjalankan program, jadi tidak dibuka langsung dari email. Simpan jika Anda memercayai pengirimnya; Windows akan memeriksanya sebelum dijalankan.",
+  "reading.attachment_missing": "File ini tidak dapat disimpan di komputer ini; mungkin diblokir antivirus. Coba lewat webmail, atau minta pengirim mengirim ulang.",
   "reading.loading": "Memuat…",
   "reading.fetching": "Mengambil dari server…",
   "reading.load_failed": "Tidak dapat memuat pesan ini",

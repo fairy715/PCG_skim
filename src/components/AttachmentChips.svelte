@@ -7,14 +7,17 @@
 
   // Fork: programs and scripts are not opened from mail (the core refuses);
   // say why under the chip instead of failing silently.
-  let blockedId = $state<number | null>(null);
+  // Likewise for a file that never made it onto this computer.
+  let problem = $state("");
 
-  async function open(id: number) {
-    blockedId = null;
+  async function attempt(action: () => Promise<unknown>) {
+    problem = "";
     try {
-      await api.openAttachment(id);
+      await action();
     } catch (e) {
-      if (errorCode(e) === "attachment_blocked") blockedId = id;
+      const code = errorCode(e);
+      if (code === "attachment_blocked") problem = t("reading.attachment_blocked");
+      else if (code === "attachment_missing") problem = t("reading.attachment_missing");
       else throw e;
     }
   }
@@ -31,14 +34,14 @@
   <div class="row">
     {#each attachments as a (a.id)}
       <div class="chip">
-        <button class="name" onclick={() => void open(a.id)} title={t("reading.open")}>
+        <button class="name" onclick={() => void attempt(() => api.openAttachment(a.id))} title={t("reading.open")}>
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2">
             <path d="M10 2.5H4.5v11h7V6L10 2.5zM10 2.5V6h1.5" />
           </svg>
           {a.filename ?? "attachment"}
           <span class="size">{formatSize(a.size)}</span>
         </button>
-        <button class="save" onclick={() => api.saveAttachment(a.id)} title={t("reading.save")}>
+        <button class="save" onclick={() => void attempt(() => api.saveAttachment(a.id))} title={t("reading.save")}>
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2">
             <path d="M8 2v8m0 0L5 7m3 3l3-3M3 12v2h10v-2" />
           </svg>
@@ -46,8 +49,8 @@
       </div>
     {/each}
   </div>
-  {#if blockedId !== null}
-    <div class="blocked">{t("reading.attachment_blocked")}</div>
+  {#if problem}
+    <div class="blocked">{problem}</div>
   {/if}
 </div>
 

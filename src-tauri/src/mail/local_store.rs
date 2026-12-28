@@ -121,7 +121,7 @@ fn now_unix() -> i64 {
 /// attachments and search index — and return its `messages.id`.
 ///
 /// An attachment file that cannot be written (an antivirus refusing it) is
-/// left out and the message kept. Anything else that fails after the row is
+/// listed without its contents and the message kept. Anything else that fails after the row is
 /// in — the attachment folder, the body — removes the row again, so a retry
 /// does not leave a bodiless duplicate behind.
 pub fn store_raw(
@@ -168,7 +168,7 @@ pub fn store_message(
         return Ok(None);
     };
     let dir = data_dir.join("attachments").join(message_pk.to_string());
-    match write_body(conn, &dir, message_pk, &parsed) {
+    match write_body(conn, &dir, message_pk, &parsed, attachment_files::write) {
         Ok(()) => Ok(Some(message_pk)),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&dir);
@@ -244,7 +244,13 @@ pub fn save_draft(
         ],
     )?;
     let dir = data_dir.join("attachments").join(copy.0.to_string());
-    write_body(conn, &dir, copy.0, &parse::parse_body(raw))?;
+    write_body(
+        conn,
+        &dir,
+        copy.0,
+        &parse::parse_body(raw),
+        attachment_files::write,
+    )?;
     Ok(folder)
 }
 
@@ -298,6 +304,7 @@ fn write_body(
     dir: &Path,
     message_pk: i64,
     parsed: &parse::ParsedBody,
+    write: impl Fn(&Path, &[u8]) -> std::io::Result<()>,
 ) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir);
     if !parsed.attachments.is_empty() {
@@ -311,17 +318,17 @@ fn write_body(
         // One file that won't write — an antivirus quarantining it, most
         // often — costs that file, not the message: refusing the whole
         // message would, after a few retries, leave it on the server unseen.
-        if let Err(e) = attachment_files::write(&path, &a.data) {
-            tracing::warn!(message_pk, error = %e, "cannot write an attachment; skipped");
-            continue;
-        }
+        // It is still listed, so that its absence can be seen and asked about.
+        let written = write(&path, &a.data)
+            .inspect_err(|e| tracing::warn!(message_pk, error = %e, "cannot write an attachment"))
+            .is_ok();
         stored.push(bodies::StoredAttachment {
             filename: a.filename.clone(),
             mime_type: a.mime_type.clone(),
             size: a.size,
             content_id: a.content_id.clone(),
             is_inline: a.is_inline,
-            cache_path: path.to_string_lossy().into_owned(),
+            cache_path: written.then(|| path.to_string_lossy().into_owned()),
         });
     }
     bodies::set_body(
@@ -976,6 +983,44 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
         assert_eq!(copy(&db), None);
         assert_eq!(put_away(&db, &dir, id), drafts);
         assert!(copy(&db).is_some_and(|pk| pk != first));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_would_not_write_is_listed_and_known_to_be_missing() {
+        let db = db_with_account("pop3");
+        let inbox = folder(&db, "inbox");
+        let dir = temp_dir("unwritten");
+        db.with(|conn| {
+            let raw = b"From: a@x.com\r\nSubject: Two files\r\nMIME-Version: 1.0\r\n\
+                Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+                --b\r\nContent-Type: text/plain\r\n\r\nHere\r\n\
+                --b\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\n\r\nA\r\n\
+                --b\r\nContent-Type: application/pdf; name=\"b.pdf\"\r\n\r\nB\r\n--b--\r\n";
+            let pk = store_raw(conn, &dir, "acc", inbox, raw, false)
+                .unwrap()
+                .unwrap();
+            assert!(!bodies::has_unwritten_files(conn, pk)?);
+
+            // The same message with an antivirus taking the second file.
+            let files = dir.join("attachments").join(pk.to_string());
+            write_body(conn, &files, pk, &parse::parse_body(raw), |path, data| {
+                if path.to_string_lossy().ends_with("b.pdf") {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                attachment_files::write(path, data)
+            })
+            .unwrap();
+            assert!(bodies::has_unwritten_files(conn, pk)?);
+            let listed = bodies::list_attachments(conn, pk)?;
+            let names: Vec<_> = listed.iter().map(|a| a.filename.as_deref()).collect();
+            assert_eq!(names, [Some("a.pdf"), Some("b.pdf")], "both are seen");
+            let path = |i: usize| bodies::get_attachment(conn, listed[i].id).unwrap().unwrap();
+            assert!(Path::new(&path(0).cache_path.unwrap()).exists());
+            assert_eq!(path(1).cache_path, None, "and one known to be missing");
+            Ok(())
+        })
+        .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

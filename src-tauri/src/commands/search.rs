@@ -486,7 +486,7 @@ mod thread_id_tests {
                 size: 1,
                 content_id: None,
                 is_inline: inline,
-                cache_path: String::new(),
+                cache_path: None,
             };
             crate::db::bodies::set_body(conn, with_file, None, Some("see file"), "see file", &[file("Develop Schedule.xlsx", false)])?;
             crate::db::bodies::set_body(conn, inline_logo, None, Some("hi"), "hi", &[file("schedule-logo.png", true)])?;

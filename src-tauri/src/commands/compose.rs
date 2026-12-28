@@ -1267,7 +1267,7 @@ mod tests {
                 size: 6,
                 content_id: None,
                 is_inline: false,
-                cache_path: path.to_string_lossy().into_owned(),
+                cache_path: Some(path.to_string_lossy().into_owned()),
             }],
         )
         .unwrap();
@@ -1482,7 +1482,7 @@ mod tests {
                     size: bytes.len() as i64,
                     content_id: content_id.map(Into::into),
                     is_inline: content_id.is_some(),
-                    cache_path: path.to_string_lossy().into_owned(),
+                    cache_path: Some(path.to_string_lossy().into_owned()),
                 }
             })
             .collect();
@@ -1697,7 +1697,9 @@ mod tests {
             let db = crate::db::Db::open_in_memory().unwrap();
             db.with(|conn| {
                 let message = original(conn, &dir, html, Some(OUTLOOK_TEXT), &outlook_files());
-                for (mode, files) in [("reply", 0), ("reply_all", 0), ("forward", 1)] {
+                // None of these texts shows the original's two pictures, so
+                // they are files like the third and a forward takes them too.
+                for (mode, files) in [("reply", 0), ("reply_all", 0), ("forward", 3)] {
                     let draft = super::build_reply_draft(conn, message, mode)?.expect("draft");
                     // Exactly the reply of before: signature, then the quote,
                     // in the body, as text.

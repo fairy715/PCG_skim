@@ -345,7 +345,7 @@ mod tests {
             size: 0,
             content_id: inline.then(|| "logo".into()),
             is_inline: inline,
-            cache_path: path,
+            cache_path: Some(path),
         };
 
         let db = Db::open_in_memory().unwrap();
@@ -380,7 +380,7 @@ mod tests {
             set_body(
                 conn,
                 message,
-                None,
+                Some("<p>see attached</p><img src=\"cid:logo\">"),
                 Some("see attached"),
                 "see attached",
                 &[

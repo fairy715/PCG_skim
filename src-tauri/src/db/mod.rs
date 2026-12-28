@@ -37,6 +37,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0021_compose_inline_images.sql"),
     include_str!("migrations/0022_reply_quote.sql"),
     include_str!("migrations/0023_signature_image.sql"),
+    include_str!("migrations/0024_attachments_shown.sql"),
 ];
 
 /// A read the user is waiting on has this long to answer before it is worth
@@ -211,6 +212,50 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn files_an_earlier_version_hid_are_shown_after_the_upgrade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..23]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+               VALUES ('a', 'me@x.com', 'pop3', 'h', 'h', 0);
+             INSERT INTO folders (id, account_id, imap_name, display_name)
+               VALUES (1, 'a', 'INBOX', 'INBOX');
+             INSERT INTO threads (id, account_id, subject_norm, last_date) VALUES (1, 'a', '', 0);
+             INSERT INTO messages (id, account_id, folder_id, uid, thread_id, date)
+               VALUES (1,'a',1,1,1,0), (2,'a',1,2,1,0), (3,'a',1,3,1,0), (4,'a',1,4,1,0);
+             INSERT INTO message_bodies (message_id, body_html)
+               VALUES (2, '<img src=\"cid:Logo@x\">'), (3, '<p>photos</p>');
+             INSERT INTO attachments (message_id, part_id, filename, mime_type, content_id, is_inline)
+               VALUES (1, '', 'scan.pdf',  'application/pdf', NULL,        1),
+                      (2, '', 'logo.png',  'image/png',       'logo@x',    1),
+                      (2, '', 'offer.pdf', 'Application/PDF', 'f_1@gmail', 1),
+                      (3, '', 'photo.jpg', 'image/jpeg',      'f_2@gmail', 1),
+                      (4, '', NULL,        'message/delivery-status', NULL, 1);",
+        )
+        .unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        let shown = |id: i64| -> Vec<String> {
+            bodies::list_attachments(&conn, id)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.filename.unwrap_or_default())
+                .collect()
+        };
+        assert_eq!(shown(1), ["scan.pdf"]);
+        assert_eq!(shown(2), ["offer.pdf"], "the logo is in the text");
+        assert_eq!(shown(3), ["photo.jpg"], "nothing in the text shows it");
+        assert!(shown(4).is_empty());
+        let clips: Vec<i64> = conn
+            .prepare("SELECT id FROM messages WHERE has_attachments = 1 ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(clips, [1, 2]);
     }
 
     #[test]

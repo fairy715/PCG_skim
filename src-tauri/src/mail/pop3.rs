@@ -70,7 +70,8 @@ pub fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     }
     // An entry is also remembered when its message was given up on (see
     // `note_failure`), so that it is not fetched for ever. That one was never
-    // stored here: the server's copy is the only one, and must stay. Entries
+    // stored here: the server's copy is the only one, and must stay. The same
+    // goes for a message stored without one of its files. Entries
     // from before this column existed count as downloaded, as they did then.
     let has_given_up = conn
         .prepare("SELECT 1 FROM pragma_table_info('pop3_seen') WHERE name = 'given_up'")?
@@ -391,21 +392,29 @@ pub async fn download_pass(
                 };
                 // Recorded only once the message is safely stored: a crash
                 // in between costs one duplicate, never a lost message.
+                // The server's copy stays for good when a file is missing here.
+                let incomplete = match pk {
+                    Some(pk) => crate::db::bodies::has_unwritten_files(conn, pk)?,
+                    None => false,
+                };
                 conn.execute(
-                    "INSERT OR IGNORE INTO pop3_seen (account_id, uidl, seen_at) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![account_id, uidl, now_unix()],
+                    "INSERT OR IGNORE INTO pop3_seen (account_id, uidl, seen_at, given_up)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![account_id, uidl, now_unix(), incomplete],
                 )?;
                 conn.execute(
                     "DELETE FROM pop3_failed WHERE account_id = ?1 AND uidl = ?2",
                     rusqlite::params![account_id, uidl],
                 )?;
-                Ok(Ok(pk))
+                Ok(Ok((pk, incomplete)))
             })
             .await;
         match outcome {
-            Ok(Ok(pk)) => {
+            Ok(Ok((pk, incomplete))) => {
                 stored.extend(pk);
-                fetched.push(entry.number);
+                if !incomplete {
+                    fetched.push(entry.number);
+                }
             }
             // This message would not store; the next one may. Keep going.
             Ok(Err(e)) => {

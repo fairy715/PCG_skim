@@ -2116,7 +2116,7 @@ mod tests {
                         size: 1,
                         content_id: None,
                         is_inline: false,
-                        cache_path: String::new(),
+                        cache_path: None,
                     }],
                 )
             })

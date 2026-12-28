@@ -1,7 +1,8 @@
 <script lang="ts">
   // Address field with autocomplete over every address in the mailbox.
-  // Addresses are comma-separated; only the segment being typed (after the
-  // last comma) drives the suggestions, so picking one and typing again
+  // Addresses are separated by commas or semicolons, full-width ones too
+  // (`parse_recipients` in smtp.rs reads them all); only the segment being
+  // typed (after the last one) drives the suggestions, so picking one and typing again
   // keeps adding recipients. Fork addition: colleagues from the company
   // directory join the list a moment later, below what the mailbox knows.
   import { api, type AddressSuggestion } from "../lib/api";
@@ -30,7 +31,7 @@
   const DIRECTORY_DELAY = 300;
 
   function split(): { head: string; tail: string } {
-    const i = value.lastIndexOf(",");
+    const i = Math.max(...[",", ";", "，", "；", "、"].map((c) => value.lastIndexOf(c)));
     return i === -1
       ? { head: "", tail: value }
       : { head: value.slice(0, i + 1), tail: value.slice(i + 1) };

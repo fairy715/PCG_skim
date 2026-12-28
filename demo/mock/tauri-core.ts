@@ -228,6 +228,8 @@ export function invoke<T = any>(cmd: string, args: any = {}): Promise<T> {
       return ok(undefined);
     case "list_draft_attachments":
       return ok([]);
+    case "unsent_drafts":
+      return ok([]);
     case "suggest_addresses":
       return ok([]);
 

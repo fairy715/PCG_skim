@@ -343,11 +343,22 @@ pub async fn save_server_draft(
     state
         .db
         .call(move |conn| {
+            use rusqlite::OptionalExtension;
             drafts::update(conn, &draft)?;
             // Give a local-only draft a stable server identity (no-op if it
             // already has one) so the save_draft op can APPEND it to Drafts.
             drafts::ensure_imap_message_id(conn, draft.id, &candidate)?;
-            if let Some(msg_id) = draft.origin_message_id {
+            // The copy as the database knows it now, not as the composer was
+            // told when it opened: a save may have replaced it since.
+            let copy: Option<i64> = conn
+                .query_row(
+                    "SELECT m.id FROM drafts d JOIN messages m ON m.id = d.origin_message_id
+                     WHERE d.id = ?1",
+                    rusqlite::params![draft.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(msg_id) = copy {
                 bodies::patch_local_draft(conn, msg_id, &draft.subject, &draft.body)?;
             }
             bodies::enqueue_op(
@@ -1024,8 +1035,16 @@ pub async fn send_draft(app: AppHandle, state: State<'_, AppState>, draft_id: i6
         .call(move |conn| drafts::get(conn, draft_id))
         .await?
         .ok_or_else(|| SkimError::other("mail", "draft not found"))?;
-    if crate::mail::smtp::parse_recipients(&draft.to).is_empty() {
-        return Err(SkimError::other("send", "no valid recipients"));
+    // Said now, while the window is still open: once queued, a letter that
+    // cannot be addressed would only fail after the writer has moved on.
+    for (field, required) in [(&draft.to, true), (&draft.cc, false), (&draft.bcc, false)] {
+        let (found, bad) = crate::mail::smtp::parse_recipients(field);
+        if let Some(piece) = bad.first() {
+            return Err(crate::mail::smtp::bad_recipient(piece));
+        }
+        if required && found.is_empty() {
+            return Err(SkimError::other("no_recipient", "no valid recipients"));
+        }
     }
 
     let account_id = draft.account_id.clone();
@@ -1035,6 +1054,7 @@ pub async fn send_draft(app: AppHandle, state: State<'_, AppState>, draft_id: i6
     let op_id = state
         .db
         .call(move |conn| {
+            drafts::forget_failed_sends(conn, draft.id)?;
             bodies::enqueue_held_op(
                 conn,
                 &draft.account_id,
@@ -1140,6 +1160,16 @@ pub async fn undo_send(app: AppHandle, state: State<'_, AppState>, op_id: i64) -
     let _ = app.emit("send:undone", json!({ "opId": op_id, "draftId": draft_id }));
     let _ = app.emit("drafts:updated", json!({}));
     Ok(draft_id)
+}
+
+/// Letters that could not be sent, for the sidebar to offer again and the
+/// composer to say what went wrong (fork addition).
+#[tauri::command]
+pub async fn unsent_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::Unsent>> {
+    state
+        .db
+        .read("unsent_drafts", |conn| drafts::unsent(conn))
+        .await
 }
 
 #[tauri::command]

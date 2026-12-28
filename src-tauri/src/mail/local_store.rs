@@ -191,6 +191,107 @@ pub fn store_message(
     }
 }
 
+/// Put a draft (`raw`, as it would be sent) in the account's local Drafts
+/// folder, creating the folder the first time. Saved again, it stays the same
+/// message, so a list showing it does not lose its place. Returns the folder.
+pub fn save_draft(
+    conn: &mut Connection,
+    data_dir: &Path,
+    draft: &crate::db::drafts::Draft,
+    raw: &[u8],
+) -> Result<i64> {
+    conn.execute(
+        "INSERT OR IGNORE INTO folders (account_id, imap_name, role, display_name, sort_order)
+         SELECT ?1, 'Drafts', 'drafts', 'Drafts', 1
+         WHERE NOT EXISTS (SELECT 1 FROM folders WHERE account_id = ?1 AND role = 'drafts')",
+        params![draft.account_id],
+    )?;
+    let folder = folder_by_role(conn, &draft.account_id, "drafts")?
+        .ok_or_else(|| crate::error::SkimError::other("mail", "no Drafts folder"))?;
+    let Some(copy) = draft_copy(conn, draft.id)? else {
+        if let Some(pk) = store_raw(conn, data_dir, &draft.account_id, folder, raw, true)? {
+            // Ids are used again: no other draft may still point at this one.
+            conn.execute(
+                "UPDATE drafts SET origin_message_id = CASE WHEN id = ?1 THEN ?2 END
+                 WHERE id = ?1 OR origin_message_id = ?2",
+                params![draft.id, pk],
+            )?;
+        }
+        return Ok(folder);
+    };
+    let size = u32::try_from(raw.len()).ok();
+    let msg = parse::parse_headers(
+        &draft.account_id,
+        folder,
+        0,
+        raw,
+        None,
+        size,
+        true,
+        false,
+        false,
+    );
+    conn.execute(
+        "UPDATE messages SET subject = ?2, to_addrs = ?3, cc_addrs = ?4, date = ?5, size = ?6,
+                             snippet = '' WHERE id = ?1",
+        params![
+            copy.0,
+            msg.subject,
+            queries::addresses_to_json(&msg.to_addrs),
+            queries::addresses_to_json(&msg.cc_addrs),
+            msg.date,
+            msg.size
+        ],
+    )?;
+    let dir = data_dir.join("attachments").join(copy.0.to_string());
+    write_body(conn, &dir, copy.0, &parse::parse_body(raw))?;
+    Ok(folder)
+}
+
+/// The message a draft is kept as in its account's local Drafts folder, and
+/// that folder: `(message, folder)`. `None` once it was moved out of there.
+fn draft_copy(conn: &Connection, draft_id: i64) -> rusqlite::Result<Option<(i64, i64)>> {
+    conn.query_row(
+        "SELECT m.id, f.id FROM drafts d
+         JOIN messages m ON m.id = d.origin_message_id
+         JOIN folders f ON f.id = m.folder_id AND f.role = 'drafts'
+         WHERE d.id = ?1 AND f.account_id = d.account_id",
+        params![draft_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
+/// A draft went out: take its copy out of the local Drafts folder. Returns
+/// the folder when there was one.
+pub fn remove_draft_copy(
+    conn: &mut Connection,
+    data_dir: &Path,
+    draft_id: i64,
+) -> rusqlite::Result<Option<i64>> {
+    let Some((message, folder)) = draft_copy(conn, draft_id)? else {
+        return Ok(None);
+    };
+    let tx = conn.transaction()?;
+    let thread: Option<i64> = tx.query_row(
+        "SELECT thread_id FROM messages WHERE id = ?1",
+        params![message],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "DELETE FROM messages_fts WHERE rowid = ?1",
+        params![message],
+    )?;
+    tx.execute("DELETE FROM messages WHERE id = ?1", params![message])?;
+    if let Some(thread) = thread {
+        threading::recompute_thread(&tx, thread)?;
+    }
+    queries::recompute_folder_unread(&tx, folder)?;
+    tx.commit()?;
+    let _ = std::fs::remove_dir_all(data_dir.join("attachments").join(message.to_string()));
+    Ok(Some(folder))
+}
+
 /// The body and attachment half of [`store_message`].
 fn write_body(
     conn: &mut Connection,
@@ -739,5 +840,142 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
             .await
             .unwrap();
         assert_eq!(left, vec![pk], "flags keep their existing local path");
+    }
+
+    /// A draft written on a POP3 account, put away the way the engine does.
+    fn put_away(db: &Db, dir: &Path, id: i64) -> i64 {
+        let dir = dir.to_path_buf();
+        db.with(move |conn| {
+            let draft = crate::db::drafts::get(conn, id)?.unwrap();
+            let files = crate::db::draft_attachments::load_for_send(conn, id)?;
+            let raw = crate::mail::smtp::build_message(
+                &account(),
+                &draft,
+                &Default::default(),
+                &files,
+                &[],
+                Some("draft-1@example.com"),
+                true,
+            )
+            .unwrap();
+            Ok(save_draft(conn, &dir, &draft, &raw).unwrap())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_saved_draft_is_one_message_in_drafts_until_it_is_sent() {
+        let db = db_with_account("pop3");
+        let dir = temp_dir("drafts");
+        let id = db
+            .with(|conn| {
+                let mut d =
+                    crate::db::drafts::create(conn, "acc", "new", None, "", "Offer", "First")?;
+                // Half an address: still being written.
+                d.to = "ann@example.com, bo".into();
+                d.bcc = "boss@example.com".into();
+                crate::db::drafts::update(conn, &d)?;
+                crate::db::draft_attachments::add(conn, d.id, "a.pdf", "application/pdf", b"PDF")?;
+                Ok(d.id)
+            })
+            .unwrap();
+        let drafts = put_away(&db, &dir, id);
+        let rows = |db: &Db| -> Vec<(i64, String, String, i64)> {
+            db.with(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.subject, m.snippet,
+                            (SELECT count(*) FROM attachments a WHERE a.message_id = m.id)
+                     FROM messages m WHERE m.folder_id = ?1",
+                )?;
+                let rows = stmt
+                    .query_map([drafts], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?
+                    .collect();
+                rows
+            })
+            .unwrap()
+        };
+        let first = rows(&db);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].1, "Offer");
+        assert!(first[0].2.contains("First"));
+        assert_eq!(first[0].3, 1);
+
+        // Opened from the folder it is the same draft, blind copies and all.
+        let opened = db
+            .with(|conn| crate::db::drafts::find_by_origin(conn, first[0].0))
+            .unwrap()
+            .expect("the message leads back to the draft");
+        assert_eq!(opened.id, id);
+        assert_eq!(opened.bcc, "boss@example.com");
+        assert_eq!(opened.to, "ann@example.com, bo");
+
+        // Saved again: the same message, with what it says now.
+        db.with(|conn| {
+            let mut d = opened;
+            d.subject = "Better offer".into();
+            d.body = "Second".into();
+            crate::db::drafts::update(conn, &d)
+        })
+        .unwrap();
+        assert_eq!(put_away(&db, &dir, id), drafts, "one Drafts folder");
+        let second = rows(&db);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, first[0].0);
+        assert_eq!(second[0].1, "Better offer");
+        assert!(second[0].2.contains("Second"));
+        assert_eq!(second[0].3, 1);
+        let hits: i64 = db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'better'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(hits, 1);
+
+        // Sent: the copy goes, its files with it.
+        let files = dir.join("attachments").join(first[0].0.to_string());
+        assert!(files.exists());
+        let d = dir.clone();
+        let left = db
+            .with(move |conn| remove_draft_copy(conn, &d, id))
+            .unwrap();
+        assert_eq!(left, Some(drafts));
+        assert!(rows(&db).is_empty());
+        assert!(!files.exists());
+        let d = dir.clone();
+        assert_eq!(
+            db.with(move |conn| remove_draft_copy(conn, &d, id))
+                .unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_draft_moved_to_the_trash_is_put_back_in_drafts_when_saved_again() {
+        let db = db_with_account("pop3");
+        let dir = temp_dir("drafts-trash");
+        let id = db
+            .with(|conn| crate::db::drafts::create(conn, "acc", "new", None, "", "Offer", "x"))
+            .unwrap()
+            .id;
+        let drafts = put_away(&db, &dir, id);
+        let copy = |db: &Db| {
+            db.with(move |conn| draft_copy(conn, id))
+                .unwrap()
+                .map(|(pk, _)| pk)
+        };
+        let first = copy(&db).unwrap();
+        db.with(move |conn| relocate(conn, &[first], Destination::Role("trash")))
+            .unwrap();
+        assert_eq!(copy(&db), None);
+        assert_eq!(put_away(&db, &dir, id), drafts);
+        assert!(copy(&db).is_some_and(|pk| pk != first));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

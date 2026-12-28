@@ -69,6 +69,10 @@
   // Set once the draft has been committed to the Drafts folder, so closing the
   // window keeps it instead of dropping the (now real) draft.
   let committed = $state(false);
+  // This letter was sent before and could not be delivered to the server
+  // (fork addition): why, and it is not dropped by closing the window — only
+  // by sending it or throwing it away.
+  let unsent = $state<string | null>(null);
 
   // For the From picker (several mailboxes, fresh compose only). Replies keep
   // the account of the message they answer; once a draft is committed to a
@@ -624,6 +628,8 @@
         showCc = d.cc.length > 0 || d.bcc.length > 0;
         quoteHtml = null;
         void loadQuote();
+        const failed = (await api.unsentDrafts().catch(() => [])).find((u) => u.draftId === draftId);
+        unsent = failed?.error ?? null;
         attachments = await api.listDraftAttachments(draftId);
         remindDays = await api.draftReminder(draftId).catch(() => null);
         wantReceipt = await api.draftReceipt(draftId).catch(() => false);
@@ -705,9 +711,23 @@
       void api.setSetting("last_from_account", draft.accountId).catch(() => {});
       onSent?.();
     } catch (e) {
-      error = errorMessage(e);
+      error = sendError(errorMessage(e));
       sending = false;
     }
+  }
+
+  /** Why a letter was not sent. An address that cannot be read is named. */
+  function sendError(message: string): string {
+    const bad = /^invalid recipient: ([\s\S]*)$/.exec(message);
+    return bad ? t("compose.bad_recipient", { address: bad[1] }) : message;
+  }
+
+  /** What was typed since the last autosave, written down now. */
+  async function flushLocal() {
+    if (!draft || !saveTimer) return;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    await api.updateDraft($state.snapshot(draft) as Draft).catch(() => {});
   }
 
   async function discard() {
@@ -755,7 +775,8 @@
     if (chrome) {
       // The window's ✕ saves nothing. Drop a never-saved local draft so it
       // doesn't linger as an orphaned row; a saved one stays in Drafts.
-      if (!committed && draft) await api.deleteDraft(draft.id).catch(() => {});
+      if (unsent !== null) await flushLocal();
+      else if (!committed && draft) await api.deleteDraft(draft.id).catch(() => {});
     } else {
       // Inline: closing keeps the draft — flush edits back to the server.
       await flushServer();
@@ -770,7 +791,8 @@
     if (settled) return;
     settled = true;
     if (chrome) {
-      if (!committed && draft) void api.deleteDraft(draft.id).catch(() => {});
+      if (unsent !== null) void flushLocal();
+      else if (!committed && draft) void api.deleteDraft(draft.id).catch(() => {});
     } else {
       void flushServer();
     }
@@ -998,6 +1020,10 @@
 
     {#if error}
       <div class="error">{error}</div>
+    {:else if unsent !== null}
+      <div class="error">
+        {t("compose.unsent_why")}{#if unsent}<br />{sendError(unsent)}{/if}
+      </div>
     {/if}
 
     <footer class="bar">
@@ -1059,7 +1085,8 @@
         {:else if saveState === "saved"}
           <span class="saved-label">{t("compose.saved")}</span>
         {/if}
-      {:else}
+      {/if}
+      {#if !chrome || unsent !== null}
         <button class="discard" onclick={discard} title={t("compose.discard")}>
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3 4h10M6.5 4V2.5h3V4M4.5 4l.5 9.5h6l.5-9.5M6.7 6.5v5M9.3 6.5v5" /></svg>
         </button>

@@ -1,7 +1,7 @@
 // Mail data store: the frontend's mirror of the Rust cache. Refreshed on
 // backend events, mutated optimistically by UI actions later.
 import { listen } from "@tauri-apps/api/event";
-import { api, errorCode, reportError, type ListFilter, type ListSort } from "../api";
+import { api, errorCode, reportError, type ListFilter, type ListSort, type UnsentDraft } from "../api";
 import { t } from "../i18n/index.svelte";
 import type { Account, Folder, SyncState, ThreadRow } from "../types";
 
@@ -50,6 +50,9 @@ const state = $state({
   // A send still held back, so it can be undone (fork addition): seconds left
   // tick down to zero, then the offer goes.
   heldSend: null as { opId: number; draftId: number; left: number } | null,
+  /** Letters that could not be sent (fork addition). Kept in the database, so
+   *  they are still here after a restart. */
+  unsent: [] as UnsentDraft[],
   // The last attempt to read folders or mail out of the cache failed. Without
   // this an empty list is ambiguous, and the app answers "nothing to skim" to
   // a mailbox full of mail — the one thing it must never do.
@@ -136,9 +139,17 @@ function showOpError(message: string) {
   }, 6000);
 }
 
+async function refreshUnsent() {
+  state.unsent = await api.unsentDrafts().catch(() => state.unsent);
+}
+
 async function attachListeners() {
   if (listenersAttached) return;
   listenersAttached = true;
+
+  // Emitted whenever a draft is sent, thrown away or sent again.
+  await listen("drafts:updated", () => void refreshUnsent());
+  void refreshUnsent();
 
   await listen("folders:updated", () => void refreshFolders());
   // The sync engine can adopt a display name from the mailbox's own sent mail;
@@ -214,14 +225,14 @@ async function attachListeners() {
   // optimistic state the backend rolled back (e.g. a reverted RSVP) reappears.
   await listen<{ kind?: string; message?: string }>("ops:failed", (e) => {
     const kind = e.payload?.kind;
+    // A letter is not a notice that clears itself: it stays offered in the
+    // sidebar until it is sent or thrown away.
+    if (kind === "send") {
+      void refreshUnsent();
+      return;
+    }
     const key =
-      kind === "rsvp"
-        ? "ops.rsvp_failed"
-        : kind === "send"
-          ? "ops.send_failed"
-          : kind === "move"
-            ? "ops.move_failed"
-            : "ops.failed";
+      kind === "rsvp" ? "ops.rsvp_failed" : kind === "move" ? "ops.move_failed" : "ops.failed";
     showOpError(t(key));
     void refreshThreads();
     void refreshFolders();
@@ -706,6 +717,14 @@ export const mail = {
   },
   get heldSend() {
     return state.heldSend;
+  },
+  get unsent() {
+    return state.unsent;
+  },
+  /** Open the oldest letter that could not be sent. */
+  async openUnsent() {
+    const first = state.unsent[0];
+    if (first) await api.openComposeWindow(first.draftId).catch(() => {});
   },
   /** Take the held send back and reopen it in a compose window. */
   async undoSend() {

@@ -466,6 +466,7 @@ pub fn run() {
             commands::compose::draft_quote_as_text,
             commands::compose::send_draft,
             commands::compose::undo_send,
+            commands::compose::unsent_drafts,
             commands::compose::set_draft_reminder,
             commands::compose::draft_reminder,
             commands::compose::set_draft_receipt,

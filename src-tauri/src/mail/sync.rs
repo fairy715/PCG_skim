@@ -2117,14 +2117,14 @@ impl Engine {
             let parsed: serde_json::Value = match serde_json::from_str(&payload) {
                 Ok(v) => v,
                 Err(_) => {
-                    let _ = self.finish_op(op_id, false).await;
+                    let _ = self.finish_op(op_id, Err("unreadable".into())).await;
                     continue;
                 }
             };
             match self.execute_op(&kind, &parsed).await {
                 Ok(folder_ids) => {
                     affected.extend(folder_ids);
-                    let _ = self.finish_op(op_id, true).await;
+                    let _ = self.finish_op(op_id, Ok(())).await;
                 }
                 Err(e) => {
                     tracing::warn!(op = %kind, error = %e, "op failed");
@@ -2134,7 +2134,7 @@ impl Engine {
                         "network" | "tls" | "oauth" => break,
                         _ => {
                             if attempts + 1 >= 5 {
-                                let _ = self.finish_op(op_id, false).await;
+                                let _ = self.finish_op(op_id, Err(e.to_string())).await;
                                 // A permanently failed RSVP must not keep showing
                                 // the optimistic "accepted" pill: drop the stored
                                 // answer so the card reverts on the next render.
@@ -2251,21 +2251,17 @@ impl Engine {
         }
     }
 
-    async fn finish_op(&self, op_id: i64, success: bool) -> Result<()> {
+    /// Take an op off the queue, or with `Err` give up on it for good.
+    async fn finish_op(&self, op_id: i64, outcome: std::result::Result<(), String>) -> Result<()> {
         self.db
-            .call(move |conn| {
-                if success {
-                    conn.execute(
+            .call(move |conn| match outcome {
+                Ok(()) => conn
+                    .execute(
                         "DELETE FROM pending_ops WHERE id = ?1",
                         rusqlite::params![op_id],
-                    )?;
-                } else {
-                    conn.execute(
-                        "UPDATE pending_ops SET state = 'failed' WHERE id = ?1",
-                        rusqlite::params![op_id],
-                    )?;
-                }
-                Ok(())
+                    )
+                    .map(|_| ()),
+                Err(error) => crate::db::bodies::fail_op(conn, op_id, &error),
             })
             .await
     }

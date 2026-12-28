@@ -230,6 +230,8 @@ export function invoke<T = any>(cmd: string, args: any = {}): Promise<T> {
       return ok([]);
     case "unsent_drafts":
       return ok([]);
+    case "waiting_sends":
+      return ok(0);
     case "suggest_addresses":
       return ok([]);
 

@@ -53,6 +53,8 @@ const state = $state({
   /** Letters that could not be sent (fork addition). Kept in the database, so
    *  they are still here after a restart. */
   unsent: [] as UnsentDraft[],
+  /** Letters still trying to go out after ten minutes. */
+  waitingSends: 0,
   // The last attempt to read folders or mail out of the cache failed. Without
   // this an empty list is ambiguous, and the app answers "nothing to skim" to
   // a mailbox full of mail — the one thing it must never do.
@@ -141,6 +143,11 @@ function showOpError(message: string) {
 
 async function refreshUnsent() {
   state.unsent = await api.unsentDrafts().catch(() => state.unsent);
+  void refreshWaiting();
+}
+
+async function refreshWaiting() {
+  state.waitingSends = await api.waitingSends().catch(() => state.waitingSends);
 }
 
 async function attachListeners() {
@@ -181,6 +188,8 @@ async function attachListeners() {
   await listen<{ state: SyncState; message: string | null; accountId?: string }>(
     "sync:status",
     (e) => {
+      // Nothing is reported while a letter just waits, so look when a round ends.
+      if (e.payload.state !== "syncing") void refreshWaiting();
       if (e.payload.accountId) {
         syncByAccount.set(e.payload.accountId, {
           state: e.payload.state,
@@ -720,6 +729,9 @@ export const mail = {
   },
   get unsent() {
     return state.unsent;
+  },
+  get waitingSends() {
+    return state.waitingSends;
   },
   /** Open the oldest letter that could not be sent. */
   async openUnsent() {

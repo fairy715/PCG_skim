@@ -8,8 +8,12 @@ use crate::mail::imap_client::Credentials;
 use lettre::address::Envelope;
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailbox, Message, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::{Credentials as SmtpCredentials, Mechanism};
-use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+use lettre::transport::smtp::authentication::{
+    Credentials as SmtpCredentials, Mechanism, DEFAULT_MECHANISMS,
+};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, Tls, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
+use lettre::{Address, Executor, Tokio1Executor};
 
 /// Read a recipient field as it was typed or pasted: the addresses in it, and
 /// every piece that is not one.
@@ -567,39 +571,99 @@ pub fn build_unsubscribe_mail(account: &Account, to: &str, subject: &str) -> Res
 
 /// Submit raw MIME over SMTP.
 pub async fn send(account: &Account, credentials: &Credentials, raw: &[u8]) -> Result<()> {
-    let mut builder = match account.smtp_security.as_str() {
-        "tls" => AsyncSmtpTransport::<Tokio1Executor>::relay(&account.smtp_host),
-        _ => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&account.smtp_host),
-    }
-    .map_err(|e| SkimError::other("send", format!("SMTP setup failed: {e}")))?
-    .port(account.smtp_port);
-
-    builder = match credentials {
-        Credentials::Password(password) => builder.credentials(SmtpCredentials::new(
-            account.login_user().to_string(),
-            password.clone(),
-        )),
-        Credentials::OauthToken(token) => builder
-            .credentials(SmtpCredentials::new(
-                account.login_user().to_string(),
-                token.clone(),
-            ))
-            .authentication(vec![Mechanism::Xoauth2]),
+    let tls = TlsParameters::new(account.smtp_host.clone())
+        .map_err(|e| SkimError::other("send", format!("SMTP setup failed: {e}")))?;
+    let tls = match account.smtp_security.as_str() {
+        "tls" => Tls::Wrapper(tls),
+        _ => Tls::Required(tls),
     };
-
-    let transport = builder.build();
+    let user = account.login_user().to_string();
+    let (login, mechanisms) = match credentials {
+        Credentials::Password(password) => (
+            SmtpCredentials::new(user, password.clone()),
+            DEFAULT_MECHANISMS,
+        ),
+        Credentials::OauthToken(token) => (
+            SmtpCredentials::new(user, token.clone()),
+            &[Mechanism::Xoauth2][..],
+        ),
+    };
 
     // Who gets it comes from all of To, Cc and Bcc; what they get has no Bcc.
     let envelope = envelope_from_raw(account, raw)?;
     let wire = without_bcc(raw);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        transport.send_raw(&envelope, &wire),
+    deliver(
+        sign_in(
+            &account.smtp_host,
+            account.smtp_port,
+            &tls,
+            Some((&login, mechanisms)),
+        ),
+        &envelope,
+        &wire,
+        CONNECT_TIME,
+        upload_time(wire.len()),
     )
     .await
-    .map_err(|_| SkimError::other("network", "SMTP send timed out"))?
-    .map_err(map_smtp_error)?;
-    Ok(())
+}
+
+/// Connect, encrypt and sign in. With `Tls::Required` nothing but the greeting
+/// goes out before the connection is encrypted, and a server that cannot do
+/// that is an error.
+async fn sign_in(
+    host: &str,
+    port: u16,
+    tls: &Tls,
+    login: Option<(&SmtpCredentials, &[Mechanism])>,
+) -> std::result::Result<AsyncSmtpConnection, lettre::transport::smtp::Error> {
+    let hello = ClientId::default();
+    let mut connection =
+        Tokio1Executor::connect(host, port, Some(CONNECT_TIME), &hello, tls).await?;
+    if let Some((credentials, mechanisms)) = login {
+        connection.auth(mechanisms, credentials).await?;
+    }
+    Ok(connection)
+}
+
+/// To reach the server and sign in.
+const CONNECT_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long handing over a message of `bytes` may take: a minute, and more for
+/// a large one, down to 32 KB a second — a 25 MB drawing goes out over a slow
+/// line, where a flat minute used to cut it off every time.
+fn upload_time(bytes: usize) -> std::time::Duration {
+    std::time::Duration::from_secs(60 + (bytes / (32 * 1024)) as u64)
+}
+
+/// Hand a message over in two steps that fail differently. Not getting through
+/// to the server is `network`: the computer is offline, nothing is wrong with
+/// the message, and it waits for as long as that takes. A connection that
+/// breaks once the message is on its way is `send_interrupted`: it may be the
+/// message (a server that hangs up on one it finds too large), so it is only
+/// tried so often — also because the server may have taken it after all.
+async fn deliver(
+    connecting: impl std::future::Future<
+        Output = std::result::Result<AsyncSmtpConnection, lettre::transport::smtp::Error>,
+    >,
+    envelope: &Envelope,
+    wire: &[u8],
+    connect_time: std::time::Duration,
+    upload_time: std::time::Duration,
+) -> Result<()> {
+    let mut connection = tokio::time::timeout(connect_time, connecting)
+        .await
+        .map_err(|_| SkimError::other("network", "the mail server did not answer"))?
+        .map_err(sign_in_error)?;
+    match tokio::time::timeout(upload_time, connection.send(envelope, wire)).await {
+        Ok(Ok(_)) => {
+            // It is out; a server that is slow to say goodbye changes nothing.
+            let goodbye = std::time::Duration::from_secs(5);
+            let _ = tokio::time::timeout(goodbye, connection.quit()).await;
+            Ok(())
+        }
+        Ok(Err(e)) => Err(delivery_error(e)),
+        Err(_) => Err(interrupted("it took too long")),
+    }
 }
 
 /// The message as its recipients get it: without the `Bcc` header, which
@@ -687,15 +751,37 @@ fn envelope_from_raw(account: &Account, raw: &[u8]) -> Result<lettre::address::E
         .map_err(|e| SkimError::other("send", format!("{e}")))
 }
 
-fn map_smtp_error(e: lettre::transport::smtp::Error) -> SkimError {
-    let msg = e.to_string();
-    if e.is_permanent() {
-        SkimError::other("send", format!("server rejected the message: {msg}"))
-    } else if e.is_client() || e.is_response() {
-        SkimError::other("send", msg)
+/// Why the server would not let us in. One that breaks off or does not speak
+/// SMTP is as good as not there; a refusal is about the account.
+fn sign_in_error(e: lettre::transport::smtp::Error) -> SkimError {
+    let code = if e.is_permanent() || e.is_client() {
+        "send_sign_in"
     } else {
-        SkimError::other("network", msg)
+        "network"
+    };
+    SkimError::other(code, e.to_string())
+}
+
+/// Why a message did not go through once we were in.
+fn delivery_error(e: lettre::transport::smtp::Error) -> SkimError {
+    if e.is_permanent() {
+        SkimError::other("send", format!("server rejected the message: {e}"))
+    } else if e.is_transient() {
+        // "Not now" is an answer: the message was not taken.
+        SkimError::other("send_later", e.to_string())
+    } else if e.is_client() {
+        SkimError::other("send", e.to_string())
+    } else {
+        interrupted(&e.to_string())
     }
+}
+
+fn interrupted(why: &str) -> SkimError {
+    // The composer knows this one by its first words.
+    SkimError::other(
+        "send_interrupted",
+        format!("the connection broke while sending: {why}"),
+    )
 }
 
 #[cfg(test)]
@@ -855,6 +941,138 @@ mod tests {
             &without_bcc(odd)[..],
             b"From: a@x.com\nSubject: s\n\nBcc: text\n"
         );
+    }
+
+    /// What the pretend server does once a message is on its way.
+    #[derive(Clone, Copy)]
+    enum Then {
+        Accept,
+        Refuse,
+        NotNow,
+        TurnAway,
+        HangUp,
+        SaysNothing,
+    }
+
+    /// Just enough of an SMTP server; returns its port and how many
+    /// connections it has had.
+    async fn smtp_server(then: Then) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut io = BufReader::new(stream);
+                    let greeting: &[u8] = match then {
+                        Then::TurnAway => b"554 not from here\r\n",
+                        _ => b"220 test ESMTP\r\n",
+                    };
+                    let _ = io.write_all(greeting).await;
+                    let mut line = String::new();
+                    let mut data = false;
+                    while matches!(io.read_line(&mut line).await, Ok(n) if n > 0) {
+                        let said = line.trim_end().to_string();
+                        line.clear();
+                        let reply: &[u8] = if data {
+                            if said != "." {
+                                continue;
+                            }
+                            data = false;
+                            match then {
+                                Then::Accept => b"250 taken\r\n",
+                                Then::Refuse => b"552 too large\r\n",
+                                Then::NotNow => b"451 try again later\r\n",
+                                Then::HangUp => return,
+                                Then::SaysNothing | Then::TurnAway => continue,
+                            }
+                        } else if said.starts_with("DATA") {
+                            data = true;
+                            b"354 go on\r\n"
+                        } else {
+                            b"250 ok\r\n"
+                        };
+                        if io.write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, count)
+    }
+
+    async fn hand_over(port: u16) -> std::result::Result<(), String> {
+        let raw = build_message(&account(), &draft(), &no_refs(), &[], &[], None, false).unwrap();
+        let envelope = envelope_from_raw(&account(), &raw).unwrap();
+        let second = std::time::Duration::from_secs(1);
+        deliver(
+            sign_in("127.0.0.1", port, &Tls::None, None),
+            &envelope,
+            &raw,
+            second * 5,
+            second,
+        )
+        .await
+        .map_err(|e| e.code().to_string())
+    }
+
+    #[tokio::test]
+    async fn only_not_getting_through_is_waited_out_for_ever() {
+        let (port, connections) = smtp_server(Then::Accept).await;
+        assert_eq!(hand_over(port).await, Ok(()));
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one sign-in, not two"
+        );
+
+        // Nobody there: offline.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nobody = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert_eq!(hand_over(nobody).await, Err("network".into()));
+
+        // There, and it breaks over the message.
+        for then in [Then::HangUp, Then::SaysNothing] {
+            let (port, _) = smtp_server(then).await;
+            assert_eq!(hand_over(port).await, Err("send_interrupted".into()));
+        }
+        // There, and it says no.
+        for (then, code) in [
+            (Then::Refuse, "send"),
+            (Then::NotNow, "send_later"),
+            (Then::TurnAway, "send_sign_in"),
+        ] {
+            let (port, _) = smtp_server(then).await;
+            assert_eq!(hand_over(port).await, Err(code.into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_without_encryption_never_sees_the_password() {
+        let (port, _) = smtp_server(Then::Accept).await;
+        let tls = Tls::Required(TlsParameters::new("127.0.0.1".into()).unwrap());
+        let login = SmtpCredentials::new("me".into(), "secret".into());
+        let refused = sign_in("127.0.0.1", port, &tls, Some((&login, DEFAULT_MECHANISMS)))
+            .await
+            .err()
+            .expect("no STARTTLS, no sign-in");
+        assert!(
+            refused.to_string().contains("STARTTLS") || refused.is_client(),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_large_message_gets_the_time_it_needs() {
+        assert_eq!(upload_time(2_000).as_secs(), 60);
+        // 25 MB of drawings, a third more once encoded.
+        assert!(upload_time(34 * 1024 * 1024).as_secs() > 15 * 60);
     }
 
     #[test]

@@ -270,6 +270,7 @@ export const api = {
   undoSend: (opId: number) => invoke<number>("undo_send", { opId }),
   /** Letters that could not be sent and are waiting for the user. */
   unsentDrafts: () => invoke<UnsentDraft[]>("unsent_drafts"),
+  waitingSends: () => invoke<number>("waiting_sends"),
   // Fork addition: "remind me if there's no reply".
   setDraftReminder: (draftId: number, days: number | null) =>
     invoke<void>("set_draft_reminder", { draftId, days }),

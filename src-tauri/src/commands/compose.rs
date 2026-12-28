@@ -1172,6 +1172,16 @@ pub async fn unsent_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::Uns
         .await
 }
 
+/// How many letters have been trying to go out for a while, so that the
+/// sidebar can say they have not (fork addition).
+#[tauri::command]
+pub async fn waiting_sends(state: State<'_, AppState>) -> Result<i64> {
+    state
+        .db
+        .read("waiting_sends", |conn| bodies::waiting_sends(conn))
+        .await
+}
+
 #[tauri::command]
 pub async fn open_compose_window(app: AppHandle, draft_id: i64) -> Result<()> {
     let label = format!("compose-{draft_id}");

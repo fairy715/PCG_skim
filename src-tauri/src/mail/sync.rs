@@ -2084,22 +2084,14 @@ impl Engine {
 
     async fn drain_ops(&mut self) {
         let mut affected: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        // The server mail goes out through could not be reached: whatever
+        // needs it waits for the next drain, and only that.
+        let mut held_up = false;
         loop {
             let account_id = self.account.id.clone();
-            let next: Option<(i64, String, String, i64)> = match self
+            let next = match self
                 .db
-                .call(move |conn| {
-                    use rusqlite::OptionalExtension;
-                    conn.query_row(
-                        "SELECT id, kind, payload, attempts FROM pending_ops
-                         WHERE account_id = ?1 AND state = 'pending'
-                           AND not_before <= unixepoch()
-                         ORDER BY id LIMIT 1",
-                        rusqlite::params![account_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()
-                })
+                .call(move |conn| bodies::next_op(conn, &account_id, held_up))
                 .await
             {
                 Ok(v) => v,
@@ -2128,12 +2120,15 @@ impl Engine {
                 }
                 Err(e) => {
                     tracing::warn!(op = %kind, error = %e, "op failed");
+                    let outgoing = bodies::is_outgoing(&kind);
                     self.reset_session();
-                    match e.code() {
+                    held_up |= outgoing && bodies::is_about_the_server(e.code());
+                    match bodies::allowed_failures(e.code()) {
                         // Transient — retry on the next drain.
-                        "network" | "tls" | "oauth" => break,
-                        _ => {
-                            if attempts + 1 >= 5 {
+                        None if outgoing => {}
+                        None => break,
+                        Some(allowed) => {
+                            if attempts + 1 >= allowed {
                                 let _ = self.finish_op(op_id, Err(e.to_string())).await;
                                 // A permanently failed RSVP must not keep showing
                                 // the optimistic "accepted" pill: drop the stored
@@ -2215,17 +2210,14 @@ impl Engine {
                                     json!({ "kind": kind, "message": e.to_string() }),
                                 );
                             } else {
-                                let dbc = self.db.clone();
-                                let _ = dbc
-                                    .call(move |conn| {
-                                        conn.execute(
-                                            "UPDATE pending_ops SET attempts = attempts + 1 WHERE id = ?1",
-                                            rusqlite::params![op_id],
-                                        )
-                                        .map(|_| ())
-                                    })
+                                let counted = self
+                                    .db
+                                    .call(move |conn| bodies::count_failure(conn, op_id))
                                     .await;
-                                break;
+                                // Uncounted, it would be tried again without end.
+                                if !outgoing || counted.is_err() {
+                                    break;
+                                }
                             }
                         }
                     }

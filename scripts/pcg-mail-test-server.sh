@@ -152,7 +152,8 @@ class Deliver:
 
 def auth(server, session, envelope, mechanism, data):
     ok = isinstance(data, LoginPassword) and data.login == b"ming" and data.password == b"Secret-123"
-    return AuthResult(success=ok)
+    # Not "handled": aiosmtpd then answers a wrong password with 535 itself.
+    return AuthResult(success=ok, handled=False)
 
 ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
 ctx.load_cert_chain("$DIR/server.crt", "$DIR/server.key")

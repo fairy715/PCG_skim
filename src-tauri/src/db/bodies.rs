@@ -624,6 +624,83 @@ pub fn cancel_held_op(
     Ok(payload.and_then(|p| serde_json::from_str(&p).ok()))
 }
 
+/// Ops that go out through the SMTP server. The rest of the queue is about
+/// the mailbox itself and has no reason to wait behind one of these.
+const OUTGOING: &str = "('send', 'rsvp', 'unsubscribe', 'receipt')";
+
+pub fn is_outgoing(kind: &str) -> bool {
+    OUTGOING.contains(&format!("'{kind}'"))
+}
+
+/// An op due now: `(id, kind, payload, attempts)`, oldest first. With
+/// `held_up`, the server mail goes out through cannot be reached, and ops that
+/// need it are passed over.
+pub fn next_op(
+    conn: &Connection,
+    account_id: &str,
+    held_up: bool,
+) -> rusqlite::Result<Option<(i64, String, String, i64)>> {
+    conn.prepare_cached(&format!(
+        "SELECT id, kind, payload, attempts FROM pending_ops
+         WHERE account_id = ?1 AND state = 'pending' AND not_before <= unixepoch()
+           AND NOT (?2 AND kind IN {OUTGOING})
+         ORDER BY id LIMIT 1"
+    ))?
+    .query_row(params![account_id, held_up], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })
+    .optional()
+}
+
+/// How often an op may fail with this error before it is given up on. `None`
+/// for one that says nothing about the op: there is no connection.
+pub fn allowed_failures(code: &str) -> Option<i64> {
+    match code {
+        "network" | "tls" | "oauth" => None,
+        // The server may have taken the message before the line broke, so
+        // each further try may be one more copy for everybody in it.
+        "send_interrupted" => Some(3),
+        // "Not now" (greylisting, a full mailbox): with a minute or more
+        // between two tries, this is most of an hour.
+        "send_later" => Some(20),
+        _ => Some(5),
+    }
+}
+
+/// Whether an outgoing op failed over the server or the account, so that the
+/// others would fail the same way — and a wrong password tried once for each
+/// letter in the queue is how an account gets locked.
+pub fn is_about_the_server(code: &str) -> bool {
+    allowed_failures(code).is_none() || code == "send_sign_in"
+}
+
+/// Letters that have been trying to go out for longer than anyone would
+/// expect, and still are.
+pub fn waiting_sends(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT count(*) FROM pending_ops
+         WHERE kind = 'send' AND state = 'pending' AND created_at <= unixepoch() - 600",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Count a failure of an op. An outgoing one is then left alone for a minute,
+/// so that what is queued behind it gets its turn. The others keep their
+/// place: "read" and "unread" for one message must not swap.
+pub fn count_failure(conn: &Connection, op_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "UPDATE pending_ops SET attempts = attempts + 1,
+               not_before = CASE WHEN kind IN {OUTGOING} THEN unixepoch() + 60
+                                 ELSE not_before END
+             WHERE id = ?1"
+        ),
+        params![op_id],
+    )?;
+    Ok(())
+}
+
 /// Give up on an op for good, keeping what it failed with.
 pub fn fail_op(conn: &Connection, op_id: i64, error: &str) -> rusqlite::Result<()> {
     conn.execute(
@@ -793,6 +870,87 @@ mod held_op_tests {
             let payload = cancel_held_op(conn, held, "send")?.expect("still held");
             assert_eq!(payload["draftId"], 7);
             assert_eq!(cancel_held_op(conn, held, "send")?, None, "gone once taken");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_letter_that_cannot_go_out_does_not_hold_up_the_rest() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            account(conn);
+            let nothing = serde_json::json!({});
+            for kind in ["send", "archive", "receipt", "send", "delete"] {
+                enqueue_op(conn, "a1", kind, &nothing)?;
+            }
+            let kinds = |conn: &Connection, held_up: bool| -> Vec<String> {
+                let tx = conn.unchecked_transaction().unwrap();
+                let mut out = Vec::new();
+                while let Some((id, kind, _, _)) = next_op(&tx, "a1", held_up).unwrap() {
+                    tx.execute("DELETE FROM pending_ops WHERE id = ?1", [id])
+                        .unwrap();
+                    out.push(kind);
+                }
+                tx.rollback().unwrap();
+                out
+            };
+            assert_eq!(
+                kinds(conn, false),
+                ["send", "archive", "receipt", "send", "delete"]
+            );
+            assert_eq!(kinds(conn, true), ["archive", "delete"]);
+
+            // One that failed steps aside for the next and keeps its count.
+            let first = next_op(conn, "a1", false)?.unwrap().0;
+            count_failure(conn, first)?;
+            assert_eq!(kinds(conn, false), ["archive", "receipt", "send", "delete"]);
+            conn.execute("UPDATE pending_ops SET not_before = 0", [])?;
+            assert_eq!(next_op(conn, "a1", false)?.unwrap().3, 1);
+            // What changes the mailbox keeps its place.
+            let archive = next_op(conn, "a1", true)?.unwrap();
+            count_failure(conn, archive.0)?;
+            let again = next_op(conn, "a1", true)?.unwrap();
+            assert_eq!((again.0, again.3), (archive.0, 1));
+            Ok(())
+        })
+        .unwrap();
+        for kind in ["send", "rsvp", "unsubscribe", "receipt"] {
+            assert!(is_outgoing(kind));
+        }
+        for kind in ["save_draft", "archive", "move", "seen"] {
+            assert!(!is_outgoing(kind));
+        }
+        assert_eq!(allowed_failures("network"), None);
+        assert_eq!(allowed_failures("send_interrupted"), Some(3));
+        assert_eq!(allowed_failures("send"), Some(5));
+        // The next letter is only spared what it would run into as well.
+        for (code, all) in [
+            ("network", true),
+            ("oauth", true),
+            ("send_sign_in", true),
+            ("send", false),
+            ("send_later", false),
+            ("send_interrupted", false),
+        ] {
+            assert_eq!(is_about_the_server(code), all, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_letter_still_waiting_after_ten_minutes_is_counted() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            account(conn);
+            for kind in ["send", "receipt", "send"] {
+                enqueue_op(conn, "a1", kind, &serde_json::json!({}))?;
+            }
+            assert_eq!(waiting_sends(conn)?, 0);
+            conn.execute("UPDATE pending_ops SET created_at = created_at - 601", [])?;
+            assert_eq!(waiting_sends(conn)?, 2);
+            let op = next_op(conn, "a1", false)?.unwrap().0;
+            fail_op(conn, op, "550")?;
+            assert_eq!(waiting_sends(conn)?, 1, "that one is reported as not sent");
             Ok(())
         })
         .unwrap();

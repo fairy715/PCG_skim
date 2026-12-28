@@ -75,7 +75,7 @@ async function download(background: boolean) {
 /** Fork: once an update is downloaded, install it at the first moment nobody
  * would be interrupted — window in the tray or minimized, or no keyboard or
  * mouse for AWAY_SECS — and never while a message is being written in its own
- * window or is still on its way out. The "Restart" button stays for anyone who
+ * window or is still on its way out, or mail is being imported or exported. The "Restart" button stays for anyone who
  * wants it now. */
 function watchForMoment() {
   if (momentTimer) return;

@@ -158,6 +158,10 @@ pub async fn prepare_update(state: State<'_, AppState>, show: Option<bool>) -> R
     let relaunch = if show.unwrap_or(true) { "1" } else { "hidden" };
     let started = std::time::Instant::now();
 
+    // Fork: an import is paused before its engine is stopped, which would end
+    // it for good; it goes on when the new version starts.
+    crate::mail::pst_import::pause_all().await;
+
     // Park every engine first: no new writes means the flag below can't queue
     // behind a backfill, and no IMAP session is cut off mid-transaction.
     for handle in state.engines.lock().await.values() {
@@ -227,7 +231,8 @@ mod endpoint_tests {
 /// unasked. The install closes every window and restarts the app, so it waits
 /// for a moment nobody would notice: the window put away in the tray, or the
 /// computer left alone for a while — and never while a message is being
-/// written in its own window or is still on its way out.
+/// written in its own window or is still on its way out, or while mail is being
+/// imported or exported.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateMoment {
@@ -235,7 +240,8 @@ pub struct UpdateMoment {
     idle_secs: u64,
     /// The main window is in the tray or minimized.
     hidden: bool,
-    /// A compose window is open, or a send has not gone out yet.
+    /// A compose window is open, a send has not gone out yet, or an import or
+    /// export is running.
     busy: bool,
 }
 
@@ -248,6 +254,7 @@ pub async fn update_moment(app: AppHandle, state: State<'_, AppState>) -> Result
         .webview_windows()
         .keys()
         .any(|label| label.starts_with("compose-"));
+    let moving_mail = crate::mail::pst_import::is_running() || crate::mail::export::is_running();
     let sending = state
         .db
         .read("update_moment", |conn| {
@@ -262,7 +269,7 @@ pub async fn update_moment(app: AppHandle, state: State<'_, AppState>) -> Result
     Ok(UpdateMoment {
         idle_secs: idle_secs(),
         hidden,
-        busy: composing || sending,
+        busy: composing || moving_mail || sending,
     })
 }
 

@@ -826,6 +826,8 @@ pub fn identify(path: &Path) -> Result<Identity> {
 
 struct Running {
     cancel: Arc<AtomicBool>,
+    /// Stopped by the app rather than the user: the next start goes on.
+    paused: bool,
     last: Option<Progress>,
 }
 
@@ -867,6 +869,48 @@ pub fn cancel(account_id: &str) {
     }
 }
 
+/// Whether any import is running.
+pub fn is_running() -> bool {
+    registry().lock().is_ok_and(|r| !r.is_empty())
+}
+
+/// Stop every running import because the app is about to be restarted; each
+/// goes on by itself at the next start. One the user stopped stays stopped.
+/// Waits a moment for the messages in hand to be written down.
+pub async fn pause_all() {
+    if let Ok(mut registry) = registry().lock() {
+        for run in registry.values_mut() {
+            run.paused = !run.cancel.swap(true, Ordering::Relaxed);
+        }
+    }
+    for _ in 0..50 {
+        if !is_running() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Take an import that ended off the list, and forget its file unless it is
+/// to go on at the next start: after a pause, or after an error (the file was
+/// on a drive that went away).
+fn ended(db: &Db, account_id: &str, phase: Phase) {
+    let paused = registry()
+        .lock()
+        .is_ok_and(|r| r.get(account_id).is_some_and(|run| run.paused));
+    let go_on = phase == Phase::Error || (paused && phase == Phase::Cancelled);
+    let _ = db.with(|conn| {
+        if !go_on {
+            delete_setting(conn, &setting_key(account_id))?;
+        }
+        // It ended without bringing the app down.
+        delete_setting(conn, &tries_key(account_id))
+    });
+    if let Ok(mut registry) = registry().lock() {
+        registry.remove(account_id);
+    }
+}
+
 /// Start importing `path` into `account_id` on a background thread. A second
 /// call for an account that is already importing does nothing.
 pub fn launch(app: &AppHandle, db: &Db, data_dir: &Path, account_id: &str, path: PathBuf) {
@@ -882,6 +926,7 @@ pub fn launch(app: &AppHandle, db: &Db, data_dir: &Path, account_id: &str, path:
             account_id.to_string(),
             Running {
                 cancel: cancel.clone(),
+                paused: false,
                 last: None,
             },
         );
@@ -936,16 +981,7 @@ pub fn launch(app: &AppHandle, db: &Db, data_dir: &Path, account_id: &str, path:
                 }
             }
         };
-        // Finished or deliberately stopped: nothing to resume. After an error
-        // (the file was on a drive that went away) the next start tries again.
-        if last.phase != Phase::Error {
-            let _ = db.with(|conn| delete_setting(conn, &key));
-        }
-        // It ended without bringing the app down.
-        let _ = db.with(|conn| delete_setting(conn, &tries));
-        if let Ok(mut registry) = registry().lock() {
-            registry.remove(&account_id);
-        }
+        ended(&db, &account_id, last.phase);
         let _ = app.emit("import:progress", &last);
         let _ = app.emit("folders:updated", serde_json::json!({}));
         let _ = app.emit("mail:updated", serde_json::json!({}));
@@ -1456,6 +1492,80 @@ mod tests {
         assert_eq!(resumed.imported, 4 - stopped.imported, "only the rest");
         assert_eq!(count(&db, "SELECT count(*) FROM messages"), 4);
         let _ = stored;
+    }
+
+    #[tokio::test]
+    async fn an_import_the_app_stops_goes_on_and_one_the_user_stops_does_not() {
+        let db = archive_db();
+        let dir = temp_dir("pause");
+        let start = |cancel: &Arc<AtomicBool>| {
+            registry().lock().unwrap().insert(
+                "arc".into(),
+                Running {
+                    cancel: cancel.clone(),
+                    paused: false,
+                    last: None,
+                },
+            );
+            db.with(|conn| {
+                crate::db::queries::set_setting(conn, &setting_key("arc"), "sample.pst")
+            })
+            .unwrap();
+        };
+        let remembered = || {
+            db.with(|conn| crate::db::queries::get_setting(conn, &setting_key("arc")))
+                .unwrap()
+                .is_some()
+        };
+
+        // An update installs while the import runs on its own thread.
+        let cancel = Arc::new(AtomicBool::new(false));
+        start(&cancel);
+        assert!(is_running());
+        let (reached, second) = std::sync::mpsc::channel();
+        let import_thread = std::thread::spawn({
+            let (db, dir) = (db.clone(), dir.clone());
+            move || {
+                let p = run_reporting_every(&db, &dir, &cancel, 1, |p| {
+                    // Hold still after the second message until told to stop.
+                    if p.imported == 2 {
+                        let _ = reached.send(());
+                        while !cancel.load(Ordering::Relaxed) {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+                ended(&db, "arc", p.phase);
+                p
+            }
+        });
+        second.recv().unwrap();
+        pause_all().await;
+        assert!(!is_running(), "waited for the import to put things away");
+        // What stopping the engines does right after; it changes nothing now.
+        super::cancel("arc");
+        let stopped = import_thread.join().unwrap();
+        // The message in hand is finished first.
+        assert_eq!((stopped.phase, stopped.imported), (Phase::Cancelled, 3));
+        assert!(remembered(), "the next start goes on");
+        assert!(may_resume(&db, "arc"));
+        assert_eq!(import(&db, &dir).imported, 1, "with the rest");
+        assert_eq!(count(&db, "SELECT count(*) FROM messages"), 4);
+
+        // The user presses Stop, and the update comes right after.
+        start(&Arc::new(AtomicBool::new(false)));
+        super::cancel("arc");
+        tokio::join!(pause_all(), async {
+            ended(&db, "arc", Phase::Cancelled);
+        });
+        assert!(!remembered(), "stopped means stopped");
+
+        // Finished in the same moment: nothing left to go on with.
+        start(&Arc::new(AtomicBool::new(false)));
+        tokio::join!(pause_all(), async {
+            ended(&db, "arc", Phase::Done);
+        });
+        assert!(!remembered());
     }
 
     #[test]

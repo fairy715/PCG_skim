@@ -20,6 +20,7 @@ use crate::error::{Result, SkimError};
 use base64::Engine;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Messages read per database visit.
 const BATCH: usize = 200;
@@ -62,6 +63,30 @@ pub struct ExportSummary {
     pub messages: usize,
 }
 
+/// Exports being written right now.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether an export is being written. A restart would cut its files short.
+pub fn is_running() -> bool {
+    RUNNING.load(Ordering::Relaxed) > 0
+}
+
+/// Counts one export for as long as it lives, however the export ends.
+struct Exporting;
+
+impl Exporting {
+    fn start() -> Self {
+        RUNNING.fetch_add(1, Ordering::Relaxed);
+        Exporting
+    }
+}
+
+impl Drop for Exporting {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Write every folder of `account_id` under `dest`. Returns the directory the
 /// files went to (a new one named after the account) and the counts.
 pub async fn export_account(
@@ -69,6 +94,7 @@ pub async fn export_account(
     account_id: &str,
     dest: &Path,
 ) -> Result<(PathBuf, ExportSummary)> {
+    let _exporting = Exporting::start();
     let account = account_id.to_string();
     let (email, delimiter, folders) = db
         .read("export_folders", move |conn| {

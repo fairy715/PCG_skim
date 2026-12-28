@@ -1333,21 +1333,53 @@
             <div class="rare">
               {#each mail.accounts as account (account.id)}
                 {@const archive = isArchive(account)}
+                <!-- Fork: a POP3 mailbox is no copy of the server's. Sent mail,
+                     archives and drafts are only here, and so is whatever has
+                     passed its days on the server: say so, and offer the way
+                     out right where it is needed. -->
+                {@const pop3 = isLocalMailbox(account) && !archive}
+                {@const exporting = exportsState[account.id]}
                 {#if confirmingRemoveId === account.id}
                   <div class="confirm">
                     <div class="warn">
-                      {archive ? t("settings.remove_archive_confirm") : t("settings.remove_confirm")}
+                      {archive
+                        ? t("settings.remove_archive_confirm")
+                        : pop3
+                          ? t("settings.remove_pop3_confirm")
+                          : t("settings.remove_confirm")}
                     </div>
+                    {#if pop3 && exporting?.line}
+                      <div class="export-line" class:warn={exporting.error} class:dim={!exporting.error}>
+                        {exporting.line}
+                      </div>
+                    {/if}
                     <div class="acts">
-                      <button class="danger" onclick={() => removeAccount(account.id)}>
-                        {archive ? t("settings.confirm_remove_archive") : t("settings.confirm_remove")}
+                      {#if pop3}
+                        <button class="ghost" disabled={exporting?.busy} onclick={() => void exportMbox(account)}>
+                          {t("settings.export_first")}
+                        </button>
+                      {/if}
+                      <button
+                        class="danger"
+                        disabled={pop3 && exporting?.busy}
+                        onclick={() => removeAccount(account.id)}
+                      >
+                        {archive
+                          ? t("settings.confirm_remove_archive")
+                          : pop3
+                            ? t("settings.remove_pop3")
+                            : t("settings.confirm_remove")}
                       </button>
                       <button class="ghost" onclick={() => (confirmingRemoveId = null)}>{t("settings.cancel")}</button>
                     </div>
                   </div>
                 {:else}
                   <button class="rare-link" onclick={() => (confirmingRemoveId = account.id)}>
-                    {archive ? t("settings.remove_archive") : t("settings.remove_account")}{mail.accounts.length > 1
+                    {archive
+                      ? t("settings.remove_archive")
+                      : pop3
+                        ? t("settings.remove_pop3")
+                        : t("settings.remove_account")}{mail.accounts.length > 1
                       ? `：${account.displayName || account.email}`
                       : ""} ›
                   </button>
@@ -2492,6 +2524,9 @@
     color: var(--text);
   }
   .ghost:disabled {
+    opacity: 0.5;
+  }
+  .danger:disabled {
     opacity: 0.5;
   }
   .danger {

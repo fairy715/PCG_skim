@@ -241,7 +241,13 @@ async function attachListeners() {
       return;
     }
     const key =
-      kind === "rsvp" ? "ops.rsvp_failed" : kind === "move" ? "ops.move_failed" : "ops.failed";
+      kind === "rsvp"
+        ? "ops.rsvp_failed"
+        : kind === "move"
+          ? "ops.move_failed"
+          : kind === "delete"
+            ? "ops.delete_failed"
+            : "ops.failed";
     showOpError(t(key));
     void refreshThreads();
     void refreshFolders();

@@ -663,6 +663,8 @@ pub fn allowed_failures(code: &str) -> Option<i64> {
         // "Not now" (greylisting, a full mailbox): with a minute or more
         // between two tries, this is most of an hour.
         "send_later" => Some(20),
+        // The server will not have the folder; it says the same every time.
+        "no_folder" => Some(1),
         _ => Some(5),
     }
 }
@@ -924,6 +926,7 @@ mod held_op_tests {
         assert_eq!(allowed_failures("network"), None);
         assert_eq!(allowed_failures("send_interrupted"), Some(3));
         assert_eq!(allowed_failures("send"), Some(5));
+        assert_eq!(allowed_failures("no_folder"), Some(1));
         // The next letter is only spared what it would run into as well.
         for (code, all) in [
             ("network", true),

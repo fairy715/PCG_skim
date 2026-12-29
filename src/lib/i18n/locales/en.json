@@ -571,6 +571,7 @@
   "ops.rsvp_failed": "Couldn't send your invitation response",
   "ops.send_failed": "Couldn't send your message",
   "ops.move_failed": "Couldn't move your message",
+  "ops.delete_failed": "Not deleted — the message is still in its folder",
   "folder.edit": "Rename or delete",
   "folder.rename": "Rename",
   "folder.delete": "Delete",

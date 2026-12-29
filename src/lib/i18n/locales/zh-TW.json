@@ -567,6 +567,7 @@
   "ops.rsvp_failed": "無法傳送你的邀請回覆",
   "ops.send_failed": "無法傳送你的郵件",
   "ops.move_failed": "無法移動你的郵件",
+  "ops.delete_failed": "信沒有刪除成功，還在原來的資料夾",
   "folder.edit": "重新命名或刪除",
   "folder.rename": "重新命名",
   "folder.delete": "刪除",

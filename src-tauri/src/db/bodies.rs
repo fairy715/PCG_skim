@@ -352,10 +352,32 @@ pub fn list_cid_files(
     Ok(rows)
 }
 
+/// The address an answer goes to: the one the sender asked for in `Reply-To`,
+/// or else the one the message came from. A `Reply-To` that is no address, or
+/// is the user's own (a scanner set up to say so), is passed over.
+pub fn answer_to(from: Option<&str>, reply_to: Option<&str>, own: &str) -> Option<String> {
+    let asked = reply_to.map(str::trim).filter(|a| {
+        a.split_once('@')
+            .is_some_and(|(name, host)| !name.is_empty() && !host.is_empty())
+            && !a.contains(|c: char| c.is_whitespace() || "<>,;".contains(c))
+            && !a.eq_ignore_ascii_case(own)
+    });
+    asked.or(from).map(str::to_string)
+}
+
 fn row_to_meta(r: &rusqlite::Row) -> rusqlite::Result<MessageMeta> {
     let to_json: Option<String> = r.get(6)?;
     let cc_json: Option<String> = r.get(7)?;
     let list_unsubscribe: Option<String> = r.get(14)?;
+    let from_addr = r.get::<_, Option<String>>(5)?.unwrap_or_default();
+    let reply_to: Option<String> = r.get(17)?;
+    let own: Option<String> = r.get(18)?;
+    let reply_to = answer_to(
+        Some(&from_addr),
+        reply_to.as_deref(),
+        &own.unwrap_or_default(),
+    )
+    .filter(|a| !a.eq_ignore_ascii_case(&from_addr));
     Ok(MessageMeta {
         id: r.get(0)?,
         folder_id: r.get(1)?,
@@ -363,8 +385,9 @@ fn row_to_meta(r: &rusqlite::Row) -> rusqlite::Result<MessageMeta> {
         subject: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
         from: Address {
             name: r.get(4)?,
-            addr: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            addr: from_addr,
         },
+        reply_to,
         to: addresses_from_json(to_json.as_deref()),
         cc: addresses_from_json(cc_json.as_deref()),
         date: r.get(8)?,
@@ -384,7 +407,8 @@ pub fn get_thread(conn: &Connection, thread_id: i64) -> rusqlite::Result<Option<
     let mut stmt = conn.prepare_cached(
         "SELECT id, folder_id, thread_id, subject, from_name, from_addr, to_addrs, cc_addrs,
                 date, snippet, is_read, is_starred, has_attachments, body_state,
-                list_unsubscribe, list_unsubscribe_one_click, message_id
+                list_unsubscribe, list_unsubscribe_one_click, message_id, reply_to_addr,
+                (SELECT email FROM accounts WHERE accounts.id = messages.account_id)
          FROM messages WHERE thread_id = ?1 ORDER BY date, id",
     )?;
     let mut seen: HashSet<String> = HashSet::new();
@@ -825,6 +849,32 @@ mod translation_tests {
             Ok(())
         })
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod answer_to_tests {
+    use super::answer_to;
+
+    #[test]
+    fn an_answer_goes_where_the_sender_asked() {
+        let to = |reply_to| answer_to(Some("erp@pci.co.id"), reply_to, "me@pci.co.id");
+        assert_eq!(to(Some("ann@pci.co.id")).as_deref(), Some("ann@pci.co.id"));
+        assert_eq!(
+            to(Some(" ann@pci.co.id ")).as_deref(),
+            Some("ann@pci.co.id")
+        );
+        for useless in [
+            None,
+            Some(""),
+            Some("nobody"),
+            Some("@pci.co.id"),
+            Some("a@x.com, b@y.com"),
+            Some("ME@pci.co.id"),
+        ] {
+            assert_eq!(to(useless).as_deref(), Some("erp@pci.co.id"), "{useless:?}");
+        }
+        assert_eq!(answer_to(None, None, "me@pci.co.id"), None);
     }
 }
 

@@ -790,9 +790,20 @@ async fn create_draft(db: &Db, args: &Value) -> ToolResult {
             let original: Option<(String, Option<String>, Option<String>)> = match reply_to {
                 Some(id) => conn
                     .query_row(
-                        "SELECT account_id, from_addr, subject FROM messages WHERE id = ?1",
+                        "SELECT m.account_id, m.from_addr, m.subject, m.reply_to_addr, a.email
+                         FROM messages m JOIN accounts a ON a.id = m.account_id WHERE m.id = ?1",
                         rusqlite::params![id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| {
+                            let from: Option<String> = r.get(1)?;
+                            let reply_to: Option<String> = r.get(3)?;
+                            let own: String = r.get(4)?;
+                            let to = crate::db::bodies::answer_to(
+                                from.as_deref(),
+                                reply_to.as_deref(),
+                                &own,
+                            );
+                            Ok((r.get(0)?, to, r.get(2)?))
+                        },
                     )
                     .optional()?,
                 None => None,

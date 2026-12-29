@@ -170,6 +170,7 @@
   "reading.hint_browse": "jelajahi",
   "reading.hint_command": "cari & semua perintah",
   "reading.to_me": "kepada saya",
+  "reading.reply_to": "Balasan dikirim ke {address}",
   "reading.you": "Anda",
   "reading.earlier": "Sebelumnya di utas ({n})",
   "reading.later": "Selanjutnya di utas ({n})",

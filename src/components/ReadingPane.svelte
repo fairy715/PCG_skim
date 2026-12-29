@@ -187,8 +187,8 @@
     if (!m) return false;
     const mine = mail.myEmails;
     const others = new Set<string>();
-    for (const a of [m.from, ...m.to, ...m.cc]) {
-      const addr = a.addr?.toLowerCase();
+    for (const to of [m.replyTo ?? m.from.addr, ...[...m.to, ...m.cc].map((a) => a.addr)]) {
+      const addr = to?.toLowerCase();
       if (addr && !mine.includes(addr)) others.add(addr);
     }
     return others.size > 1;
@@ -784,6 +784,9 @@
           <ChatAffordance email={message.from.addr} subject={message.subject ?? ""} />
         </div>
         {@render recipientsLine(message)}
+        {#if message.replyTo}
+          <div class="microlabel recipients">{t("reading.reply_to", { address: message.replyTo })}</div>
+        {/if}
       </div>
       <span class="date microlabel">{formatFull(message.date)}</span>
     </div>

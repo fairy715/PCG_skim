@@ -82,6 +82,8 @@ export interface MessageMeta {
   threadId: number | null;
   subject: string;
   from: Address;
+  /** Where an answer goes, when that is not the sender's own address. */
+  replyTo: string | null;
   to: Address[];
   cc: Address[];
   date: number;

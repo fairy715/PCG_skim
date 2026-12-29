@@ -605,10 +605,12 @@ fn build_reply_draft(
         Option<String>,
         Option<String>,
         i64,
+        Option<String>,
     );
     let row: Option<SourceRow> = conn
         .query_row(
-            "SELECT account_id, subject, from_name, from_addr, to_addrs, cc_addrs, date
+            "SELECT account_id, subject, from_name, from_addr, to_addrs, cc_addrs, date,
+                            reply_to_addr
                      FROM messages WHERE id = ?1",
             rusqlite::params![message_id],
             |r| {
@@ -620,11 +622,13 @@ fn build_reply_draft(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
         .optional()?;
-    let Some((account_id, subject, from_name, from_addr, to_json, cc_json, date)) = row else {
+    let Some((account_id, subject, from_name, from_addr, to_json, cc_json, date, reply_to)) = row
+    else {
         return Ok(None);
     };
     let account_email: String = conn.query_row(
@@ -635,13 +639,12 @@ fn build_reply_draft(
     let sign_off = SignOff::of(conn, &account_id)?;
 
     // Recipients.
+    let answer_to = bodies::answer_to(from_addr.as_deref(), reply_to.as_deref(), &account_email);
     let to_field = match mode_for_db {
-        "reply" => from_addr.clone().unwrap_or_default(),
+        "reply" => answer_to.unwrap_or_default(),
         "reply_all" => {
             let mut all: Vec<String> = Vec::new();
-            if let Some(f) = &from_addr {
-                all.push(f.clone());
-            }
+            all.extend(answer_to);
             for a in crate::db::queries::addresses_from_json(to_json.as_deref())
                 .iter()
                 .chain(crate::db::queries::addresses_from_json(cc_json.as_deref()).iter())
@@ -1537,6 +1540,52 @@ mod tests {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
+    }
+
+    #[test]
+    fn an_answer_goes_to_the_address_the_sender_asked_for() {
+        let dir = scratch("reply-to");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(conn, &dir, None, Some("Hello"), &[]);
+            conn.execute(
+                r#"UPDATE messages SET reply_to_addr = 'orders@asics.com',
+                     to_addrs = '[{"name":null,"addr":"me@example.com"}]',
+                     cc_addrs = '[{"name":null,"addr":"ann@example.com"}]'"#,
+                [],
+            )?;
+            for (mode, to) in [
+                ("reply", "orders@asics.com"),
+                ("reply_all", "orders@asics.com, ann@example.com"),
+                ("forward", ""),
+            ] {
+                let draft = super::build_reply_draft(conn, message, mode)?.expect("draft");
+                assert_eq!(draft.to, to, "{mode}");
+                // The quote still says who wrote it.
+                assert!(
+                    draft.body.contains("Kiya <kiya@asics.com> wrote:"),
+                    "{}",
+                    draft.body
+                );
+            }
+            let thread: i64 = conn.query_row("SELECT thread_id FROM messages", [], |r| r.get(0))?;
+            let shown = |conn: &rusqlite::Connection| {
+                let thread = crate::db::bodies::get_thread(conn, thread)
+                    .unwrap()
+                    .unwrap();
+                thread.messages[0].reply_to.clone()
+            };
+            assert_eq!(shown(conn).as_deref(), Some("orders@asics.com"));
+            conn.execute("UPDATE messages SET reply_to_addr = 'Kiya@asics.com'", [])?;
+            assert_eq!(
+                shown(conn),
+                None,
+                "nothing to say when it is the sender's own"
+            );
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

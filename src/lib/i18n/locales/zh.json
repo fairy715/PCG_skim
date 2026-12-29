@@ -163,6 +163,7 @@
   "reading.hint_browse": "浏览",
   "reading.hint_command": "搜索与命令",
   "reading.to_me": "发给我",
+  "reading.reply_to": "回复会发到 {address}",
   "reading.you": "你",
   "reading.earlier": "会话中较早的邮件（{n}）",
   "reading.later": "会话中较新的邮件（{n}）",

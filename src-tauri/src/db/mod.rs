@@ -3,6 +3,7 @@ pub mod bodies;
 pub mod draft_attachments;
 pub mod drafts;
 pub mod follow_ups;
+pub mod fts;
 pub mod maintenance;
 pub mod models;
 pub mod queries;

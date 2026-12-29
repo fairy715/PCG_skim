@@ -2205,6 +2205,9 @@ impl Engine {
                                         .await;
                                     let _ = self.app.emit("folders:updated", json!({}));
                                 }
+                                if matches!(kind.as_str(), "delete" | "archive" | "junk" | "move") {
+                                    self.bring_back(&parsed).await;
+                                }
                                 let _ = self.app.emit(
                                     "ops:failed",
                                     json!({ "kind": kind, "message": e.to_string() }),
@@ -2240,6 +2243,29 @@ impl Engine {
             if let Ok(name) = name {
                 let _ = self.sync_folder(folder_id, &name).await;
             }
+        }
+    }
+
+    /// Mail that could not be moved is still where it was on the server, but
+    /// its rows here went when the user asked, and a sync only looks for newer
+    /// mail. Fetch it again, so that it does not seem lost.
+    async fn bring_back(&mut self, payload: &serde_json::Value) {
+        let (Some(folder_id), Some(imap_name)) =
+            (payload["folderId"].as_i64(), payload["imapName"].as_str())
+        else {
+            return;
+        };
+        let uids = payload_uids(payload);
+        let fetched = async {
+            self.ensure_selected(imap_name).await?;
+            for set in uid_sets(&uids) {
+                self.fetch_headers(folder_id, &set, true, 0).await?;
+            }
+            Ok::<_, SkimError>(())
+        };
+        if let Err(e) = fetched.await {
+            tracing::warn!(error = %e, "cannot show mail again after a failed move");
+            self.reset_session();
         }
     }
 
@@ -2291,14 +2317,7 @@ impl Engine {
         }
         let imap_name = payload["imapName"].as_str().unwrap_or_default().to_string();
         let folder_id = payload["folderId"].as_i64();
-        let uids: Vec<u32> = payload["uids"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_u64().map(|u| u as u32))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let uids = payload_uids(payload);
         if imap_name.is_empty() || uids.is_empty() {
             return Ok(Vec::new());
         }
@@ -2341,13 +2360,14 @@ impl Engine {
                 }
             }
             "delete" => {
-                let dest = self.role_folder("trash", "Trash").await.ok();
-                match dest {
-                    Some(dest) if !dest.eq_ignore_ascii_case(&imap_name) => {
-                        self.move_uids(&uids, &dest).await?;
-                    }
-                    // Already in trash (or no trash folder): permanent delete.
-                    _ => self.delete_and_expunge(&uids).await?,
+                // Without a trash folder nothing is deleted: the mail would be
+                // gone for good, and nobody asked for that.
+                let dest = self.role_folder("trash", "Trash").await?;
+                if dest.eq_ignore_ascii_case(&imap_name) {
+                    // Deleting from the trash is the permanent delete.
+                    self.delete_and_expunge(&uids).await?;
+                } else {
+                    self.move_uids(&uids, &dest).await?;
                 }
             }
             "junk" => {
@@ -2959,15 +2979,23 @@ impl Engine {
             return Ok(name);
         }
 
-        let session = self.session().await?;
-        session
-            .create(create_name)
-            .await
-            .map_err(|e| SkimError::other("folder", format!("cannot create {create_name}: {e}")))?;
         let account_id = self.account.id.clone();
-        let name = create_name.to_string();
+        let delimiter: Option<String> = self
+            .db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT folder_delimiter FROM accounts WHERE id = ?1",
+                    rusqlite::params![account_id],
+                    |r| r.get(0),
+                )
+            })
+            .await?;
+        let session = self.session().await?;
+        let created = create_mailbox(session, create_name, delimiter.as_deref()).await?;
+        let account_id = self.account.id.clone();
+        let name = created.clone();
         let role_owned = role.to_string();
-        let display = create_name.to_string();
+        let display = display_name(&created, &self.account.provider);
         self.db
             .call(move |conn| {
                 conn.execute(
@@ -2979,7 +3007,7 @@ impl Engine {
             })
             .await?;
         let _ = self.app.emit("folders:updated", json!({}));
-        Ok(create_name.to_string())
+        Ok(created)
     }
 }
 
@@ -3131,6 +3159,45 @@ fn select_err(imap_name: &str, e: async_imap::error::Error) -> SkimError {
         e if e.code() == "network" => e,
         e => SkimError::other("folder", format!("cannot open {imap_name}: {e}")),
     }
+}
+
+/// Create the mailbox `name`, or find that the server has it already, and
+/// return what it is called there: some servers keep everything below INBOX
+/// and refuse any other place. An answer of "no" to both is `no_folder`, which
+/// trying again will not change.
+async fn create_mailbox<T>(
+    session: &mut async_imap::Session<T>,
+    name: &str,
+    delimiter: Option<&str>,
+) -> Result<String>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    use async_imap::error::Error;
+    let below_inbox = delimiter
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("INBOX{d}{name}"));
+    let mut refusal = String::new();
+    for candidate in std::iter::once(name.to_string()).chain(below_inbox) {
+        match session.create(&candidate).await {
+            Ok(()) => return Ok(candidate),
+            Err(e @ (Error::No(_) | Error::Bad(_))) => {
+                match session.status(&candidate, "(MESSAGES)").await {
+                    Ok(_) => return Ok(candidate),
+                    Err(Error::No(_) | Error::Bad(_)) => {}
+                    Err(e) => return Err(imap_err(e)),
+                }
+                if refusal.is_empty() {
+                    refusal = e.to_string();
+                }
+            }
+            Err(e) => return Err(imap_err(e)),
+        }
+    }
+    Err(SkimError::other(
+        "no_folder",
+        format!("cannot create {name}: {refusal}"),
+    ))
 }
 
 /// One NOOP on a short leash: does this session still have a server on the
@@ -3321,6 +3388,18 @@ fn display_name(imap_name: &str, _provider: &str) -> String {
         .or_else(|| imap_name.strip_prefix("[Google Mail]/"))
         .unwrap_or(imap_name);
     decode_imap_utf7(stripped)
+}
+
+/// The messages an op is about.
+fn payload_uids(payload: &serde_json::Value) -> Vec<u32> {
+    payload["uids"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_u64().map(|u| u as u32))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Longest sequence-set we will put on the wire. IMAP command lines are bounded
@@ -3888,6 +3967,87 @@ mod fetch_tests {
     #[tokio::test]
     async fn a_dropped_connection_fails_the_probe_at_once() {
         assert!(!probe_against(AfterLogin::CloseSocket, PROBE_TIMEOUT).await);
+    }
+}
+
+#[cfg(test)]
+mod create_mailbox_tests {
+    use super::create_mailbox;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// Ask a server that already `has` some mailboxes and only allows new ones
+    /// whose name starts with `allowed` (`None`: hangs up instead) for a trash.
+    async fn ask_for_trash(
+        has: &'static [&'static str],
+        allowed: Option<&'static str>,
+        delimiter: Option<&str>,
+    ) -> Result<String, String> {
+        let (client, server) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            let mut io = BufReader::new(server);
+            io.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut line = String::new();
+            while matches!(io.read_line(&mut line).await, Ok(n) if n > 0) {
+                let mut words = line.split_whitespace();
+                let tag = words.next().unwrap_or_default().to_string();
+                let command = words.next().unwrap_or_default().to_string();
+                let name = words.next().unwrap_or_default().replace('"', "");
+                line.clear();
+                let reply = match (command.as_str(), allowed) {
+                    ("CREATE", None) => return,
+                    ("CREATE", _) if has.contains(&name.as_str()) => "NO [ALREADYEXISTS] exists",
+                    ("CREATE", Some(prefix)) if !name.starts_with(prefix) => "NO not there",
+                    ("STATUS", _) if !has.contains(&name.as_str()) => "NO [NONEXISTENT] none",
+                    ("STATUS", _) => {
+                        let status = format!("* STATUS \"{name}\" (MESSAGES 3)\r\n");
+                        io.write_all(status.as_bytes()).await.unwrap();
+                        "OK done"
+                    }
+                    _ => "OK done",
+                };
+                let reply = format!("{tag} {reply}\r\n");
+                io.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let mut client = async_imap::Client::new(client);
+        client.read_response().await.unwrap().unwrap();
+        let mut session = client.login("u", "p").await.map_err(|(e, _)| e).unwrap();
+        create_mailbox(&mut session, "Trash", delimiter)
+            .await
+            .map_err(|e| e.code().to_string())
+    }
+
+    #[tokio::test]
+    async fn a_missing_folder_is_made_where_the_server_allows_it() {
+        let any = Some("");
+        assert_eq!(ask_for_trash(&[], any, None).await, Ok("Trash".into()));
+        let below = Some("INBOX.");
+        assert_eq!(
+            ask_for_trash(&[], below, Some(".")).await,
+            Ok("INBOX.Trash".into())
+        );
+        // There all along, only never listed as one.
+        for name in ["Trash", "INBOX.Trash"] {
+            let has: &'static [&'static str] = match name {
+                "Trash" => &["Trash"],
+                _ => &["INBOX.Trash"],
+            };
+            assert_eq!(ask_for_trash(has, below, Some(".")).await, Ok(name.into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_folder_is_told_from_no_answer() {
+        let never = Some("nowhere");
+        assert_eq!(
+            ask_for_trash(&[], never, Some("/")).await,
+            Err("no_folder".into())
+        );
+        // A line that broke says nothing about folders: try again later.
+        assert_eq!(
+            ask_for_trash(&[], None, Some("/")).await,
+            Err("network".into())
+        );
     }
 }
 

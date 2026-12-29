@@ -1,3 +1,4 @@
+use crate::db::fts::{is_cjk, spaced};
 use crate::db::queries::addresses_from_json;
 use crate::error::Result;
 use crate::state::AppState;
@@ -38,10 +39,17 @@ fn raw_terms(input: &str) -> Vec<String> {
 }
 
 /// Free text → quoted, prefix-starred FTS5 terms. Empty for no searchable terms.
+/// A term with Chinese or Japanese in it is looked for as its characters one
+/// after the other (see `db::fts`) — or as one word, the way messages not yet
+/// indexed anew have it.
 fn fts_terms(input: &str) -> Vec<String> {
     raw_terms(input)
         .into_iter()
-        .map(|t| format!("\"{t}\"*"))
+        .map(|t| match spaced(&t) {
+            std::borrow::Cow::Borrowed(t) => format!("\"{t}\"*"),
+            std::borrow::Cow::Owned(apart) if apart == t => format!("\"{t}\"*"),
+            std::borrow::Cow::Owned(apart) => format!("(\"{apart}\"* OR \"{t}\"*)"),
+        })
         .collect()
 }
 
@@ -52,7 +60,8 @@ pub fn build_fts_query(input: &str) -> Option<String> {
     if terms.is_empty() {
         None
     } else {
-        Some(terms.join(" "))
+        // Spelled out: a bracketed term cannot follow another without it.
+        Some(terms.join(" AND "))
     }
 }
 
@@ -296,10 +305,11 @@ fn fold(c: char) -> char {
 
 /// Char index of the first word in `text` that starts with one of the
 /// (already folded) `terms` — the same prefix-of-a-token rule FTS matched by.
+/// Every Chinese or Japanese character is a word.
 fn find_term(text: &str, terms: &[Vec<char>]) -> Option<usize> {
     let folded: Vec<char> = text.chars().map(fold).collect();
     (0..folded.len()).find(|&i| {
-        (i == 0 || !folded[i - 1].is_alphanumeric())
+        (i == 0 || !folded[i - 1].is_alphanumeric() || is_cjk(folded[i - 1]) || is_cjk(folded[i]))
             && terms
                 .iter()
                 .any(|t| !t.is_empty() && folded[i..].starts_with(t))
@@ -318,7 +328,7 @@ fn excerpt(body: &str, terms: &[Vec<char>]) -> Option<String> {
     let mut start = at.saturating_sub(BEFORE);
     // Don't open mid-word: skip ahead to the next word start (never past the match).
     if start > 0 {
-        while start < at && chars[start - 1] != ' ' {
+        while start < at && chars[start - 1] != ' ' && !is_cjk(chars[start]) {
             start += 1;
         }
     }
@@ -675,10 +685,31 @@ mod tests {
     use super::{build_fts_query, build_fts_query_any};
 
     #[test]
+    fn a_chinese_match_is_shown_with_what_is_around_it() {
+        let terms = vec!["開會".chars().collect::<Vec<_>>()];
+        let body = format!("{}明天上午十點開會，請準時出席。", "前文".repeat(40));
+        let shown = super::excerpt(&body, &terms).unwrap();
+        assert!(
+            shown.starts_with("…前文") && shown.contains("十點開會，請"),
+            "{shown}"
+        );
+        assert_eq!(super::find_term("下週會開始", &terms), None);
+    }
+
+    #[test]
+    fn a_chinese_term_is_asked_for_character_by_character() {
+        assert_eq!(
+            build_fts_query("會議 plan").as_deref(),
+            Some("(\"會 議\"* OR \"會議\"*) AND \"plan\"*")
+        );
+        assert_eq!(build_fts_query("會").as_deref(), Some("\"會\"*"));
+    }
+
+    #[test]
     fn builds_prefix_queries() {
         assert_eq!(
             build_fts_query("hello world"),
-            Some("\"hello\"* \"world\"*".into())
+            Some("\"hello\"* AND \"world\"*".into())
         );
         assert_eq!(build_fts_query("  "), None);
         // embedded quotes can't break out of the term

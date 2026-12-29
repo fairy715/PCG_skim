@@ -1,3 +1,4 @@
+use super::fts::spaced;
 use super::models::{Address, Folder, NewMessage, ThreadRow};
 use crate::mail::threading;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -117,9 +118,9 @@ fn fts_index_headers(conn: &Connection, message_pk: i64, msg: &NewMessage) -> ru
     )?
     .execute(params![
         message_pk,
-        msg.subject.as_deref().unwrap_or(""),
-        from_text.trim(),
-        to_text,
+        spaced(msg.subject.as_deref().unwrap_or("")),
+        spaced(from_text.trim()),
+        spaced(&to_text),
     ])?;
     Ok(())
 }
@@ -167,10 +168,10 @@ pub fn fts_index_body(conn: &Connection, message_pk: i64, body_text: &str) -> ru
     )?
     .execute(params![
         message_pk,
-        subject.as_deref().unwrap_or(""),
-        from_text.trim(),
-        to_text,
-        body_text,
+        spaced(subject.as_deref().unwrap_or("")),
+        spaced(from_text.trim()),
+        spaced(&to_text),
+        spaced(body_text),
     ])?;
     Ok(())
 }

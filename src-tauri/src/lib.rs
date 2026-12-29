@@ -287,6 +287,9 @@ pub fn run() {
                 }
             }
 
+            // Fork: mail indexed before Chinese could be searched by any word.
+            tauri::async_runtime::spawn(db::fts::catch_up(db.clone()));
+
             // Fork: a model picked from an older version of the Settings list
             // follows that list to the current model of the same tier.
             let _ = db.with(|conn| ai::anthropic::upgrade_saved_model(conn));

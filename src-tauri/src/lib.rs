@@ -200,6 +200,9 @@ pub fn run() {
                             "content-type",
                             mime.as_deref().unwrap_or("application/octet-stream"),
                         )
+                        // The type is the sender's word. As a picture this
+                        // changes nothing; opened as a page it can run nothing.
+                        .header("content-security-policy", "sandbox; default-src 'none'")
                         .body(bytes)
                         .unwrap_or_else(|_| not_found()),
                     Err(_) => not_found(),
@@ -353,22 +356,8 @@ pub fn run() {
                     Ok(outcome) => append_log("skim-maintenance.log", &format!("{outcome:?}")),
                     Err(e) => append_log("skim-maintenance.log", &format!("failed: {e}")),
                 }
-                let accounts = match state.db.call(|conn| db::accounts::list(conn)).await {
-                    Ok(a) => a,
-                    Err(e) => {
-                        tracing::error!(error = %e, "cannot list accounts on startup");
-                        return;
-                    }
-                };
-                let mut engines = state.engines.lock().await;
-                for account in accounts {
-                    let sync_handle = mail::spawn_engine(
-                        handle.clone(),
-                        state.db.clone(),
-                        account.clone(),
-                        state.data_dir.clone(),
-                    );
-                    engines.insert(account.id, sync_handle);
+                if let Err(e) = mail::spawn_all(&handle).await {
+                    tracing::error!(error = %e, "cannot list accounts on startup");
                 }
             });
 
@@ -517,6 +506,7 @@ pub fn run() {
             commands::settings::log_frontend_error,
             commands::settings::open_credential_manager,
             commands::settings::prepare_update,
+            commands::settings::update_not_installed,
             commands::settings::update_moment,
         ])
         .run(tauri::generate_context!())

@@ -347,6 +347,8 @@ export const api = {
   /** Park the sync engines and checkpoint the database before the updater
    *  hands over to the installer — which kills this process outright. */
   prepareUpdate: (show = true) => invoke<void>("prepare_update", { show }),
+  /** Fork: the installer did not start — sync again. */
+  updateNotInstalled: () => invoke<void>("update_not_installed"),
   /** Fork: whether now is a quiet moment to install a downloaded update. */
   updateMoment: () =>
     invoke<{ idleSecs: number; hidden: boolean; busy: boolean }>("update_moment"),

@@ -115,6 +115,7 @@ async function install(show: boolean) {
   } catch {
     // Falls through to the error state below.
   }
+  void api.updateNotInstalled().catch(() => {});
   state.status = "error";
 }
 

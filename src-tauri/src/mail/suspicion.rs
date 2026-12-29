@@ -147,14 +147,13 @@ pub fn extract_links(html: &str) -> Vec<(String, String)> {
             rest = after_open;
             continue;
         }
-        let Some(tag_end) = after_open.find('>') else {
+        let Some((href, tag_end)) = read_tag(after_open) else {
             break;
         };
-        let tag = &after_open[..tag_end];
         let body_start = &after_open[tag_end + 1..];
         let close = find_ignore_ascii_case(body_start, "</a").unwrap_or(body_start.len());
         let inner = &body_start[..close];
-        if let Some(href) = attr_value(tag, "href") {
+        if let Some(href) = href {
             let text = super::parse::html_to_text(inner);
             out.push((decode_entities(&href), text));
         }
@@ -175,14 +174,43 @@ fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
         .filter(|_| h.len() >= n.len())
 }
 
-/// Read a double-quoted attribute out of a tag's attribute string. Quotes
-/// inside values are entity-escaped by the serializer, so the first closing
-/// quote is always the real one.
-fn attr_value(tag: &str, name: &str) -> Option<String> {
-    let pat = format!("{name}=\"");
-    let start = find_ignore_ascii_case(tag, &pat)? + pat.len();
-    let end = tag[start..].find('"')?;
-    Some(tag[start..start + end].to_string())
+/// The `href` of the tag whose attributes start at `tag`, and where its `>`
+/// is. Attribute by attribute: another one's value may hold a `>`, or read
+/// `href=` itself, and must not be taken for the real thing.
+fn read_tag(tag: &str) -> Option<(Option<String>, usize)> {
+    let mut href = None;
+    let mut at = 0;
+    loop {
+        at += tag[at..].find(|c: char| !c.is_ascii_whitespace() && c != '/')?;
+        if tag[at..].starts_with('>') {
+            return Some((href, at));
+        }
+        let name_end =
+            at + tag[at..].find(|c: char| c.is_ascii_whitespace() || "=>".contains(c))?;
+        let name = &tag[at..name_end];
+        at = name_end;
+        if !tag[at..].starts_with('=') {
+            // An attribute without a value; one that is a bare "=" cannot be.
+            at += usize::from(name.is_empty());
+            continue;
+        }
+        at += 1;
+        let (value, after) = match tag[at..].chars().next()? {
+            // Quotes inside a value are escaped by the serializer.
+            quote @ ('"' | '\'') => {
+                let end = at + 1 + tag[at + 1..].find(quote)?;
+                (&tag[at + 1..end], end + 1)
+            }
+            _ => {
+                let end = at + tag[at..].find(|c: char| c.is_ascii_whitespace() || c == '>')?;
+                (&tag[at..end], end)
+            }
+        };
+        if name.eq_ignore_ascii_case("href") {
+            href.get_or_insert(value.to_string());
+        }
+        at = after;
+    }
 }
 
 /// Decode the entities the sanitizer's serializer can emit in attributes and
@@ -713,6 +741,36 @@ mod tests {
         assert_eq!(links[0].0, "https://example.com/a?x=1&y=2");
         assert_eq!(links[0].1, "click here");
         assert_eq!(links[1].0, "mailto:a@b.com");
+    }
+
+    #[test]
+    fn a_title_cannot_hide_where_a_link_goes() {
+        for title in [
+            "href=",
+            "&quot; href=&quot;https://bank.example/",
+            "a > b",
+            "x",
+        ] {
+            let html = format!(
+                r#"<a title="{title}" href="https://evil.example/login">https://bank.example/login</a>"#
+            );
+            let s = super::super::sanitize::sanitize_email_html(&html, 1, true);
+            let links = extract_links(&s.html);
+            assert_eq!(links.len(), 1, "{}", s.html);
+            assert_eq!(links[0].0, "https://evil.example/login", "{}", s.html);
+            assert_eq!(links[0].1, "https://bank.example/login");
+        }
+        // Broken off, odd, or without a link: no panic, no link.
+        for html in [
+            "<a href=",
+            "<a ",
+            "<a = >x</a>",
+            "<a href>x</a>",
+            "<a title='>'",
+        ] {
+            assert!(extract_links(html).is_empty(), "{html}");
+        }
+        assert_eq!(extract_links("<a href=x>y</a>"), [("x".into(), "y".into())]);
     }
 
     #[test]

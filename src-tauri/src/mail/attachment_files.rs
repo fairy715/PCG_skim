@@ -86,15 +86,21 @@ pub fn mark_from_internet(path: &Path) {
 
 /// File kinds that run code, or hand it to something that does, when opened:
 /// programs, scripts, shortcuts, installers, disk images (which hide their
-/// contents from the Mark of the Web) and help files. One click on such an
+/// contents from the Mark of the Web), help files, and files that connect the
+/// computer to a server of the sender's choosing (remote desktops, libraries,
+/// themes). One click on such an
 /// attachment would run whatever a sender chose, so it is never opened from
 /// the mail; it can still be saved, marked, and opened deliberately.
 const RUNS_CODE: &[&str] = &[
     "ade",
     "adp",
     "app",
-    "appref-ms",
+    "appinstaller",
     "application",
+    "appref-ms",
+    "appx",
+    "appxbundle",
+    "bas",
     "bat",
     "cer",
     "chm",
@@ -102,6 +108,8 @@ const RUNS_CODE: &[&str] = &[
     "com",
     "cpl",
     "crt",
+    "deskthemepack",
+    "diagcab",
     "dll",
     "exe",
     "gadget",
@@ -110,47 +118,66 @@ const RUNS_CODE: &[&str] = &[
     "img",
     "inf",
     "ins",
+    "iqy",
     "iso",
     "isp",
     "jar",
+    "jnlp",
     "js",
     "jse",
     "lib",
+    "library-ms",
     "lnk",
     "mde",
     "msc",
     "msh",
+    "msh1",
+    "msh2",
     "msi",
     "msix",
     "msixbundle",
     "msp",
     "mst",
+    "msu",
     "ocx",
     "pif",
     "ps1",
     "ps1xml",
     "ps2",
+    "ps2xml",
     "psc1",
+    "psc2",
     "psd1",
     "psm1",
+    "py",
+    "pyc",
+    "pyw",
+    "pyz",
+    "pyzw",
+    "rdp",
     "reg",
     "scf",
     "scr",
     "sct",
     "search-ms",
+    "searchconnector-ms",
     "settingcontent-ms",
     "shb",
     "shs",
     "sys",
+    "theme",
+    "themepack",
     "url",
     "vb",
     "vbe",
     "vbs",
     "vhd",
     "vhdx",
+    "vsix",
     "vxd",
     "website",
     "ws",
+    "wsb",
     "wsc",
     "wsf",
     "wsh",
@@ -194,6 +221,28 @@ mod tests {
         assert_eq!(safe_file_name("a. "), "a");
         assert_eq!(safe_file_name(".."), "attachment");
         assert_eq!(safe_file_name(""), "attachment");
+    }
+
+    #[test]
+    fn files_that_connect_to_a_senders_server_are_not_opened_either() {
+        for name in [
+            "Server.rdp",
+            "Docs.library-ms",
+            "x.theme",
+            "setup.appinstaller",
+            "a.pyw",
+        ] {
+            assert!(runs_code(name), "{name}");
+        }
+        for name in [
+            "plan.one",
+            "report.html",
+            "drawing.svg",
+            "stock.mdb",
+            "python",
+        ] {
+            assert!(!runs_code(name), "{name}");
+        }
     }
 
     #[test]

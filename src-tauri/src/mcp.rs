@@ -860,6 +860,51 @@ async fn create_draft(db: &Db, args: &Value) -> ToolResult {
     })
 }
 
+/// The role that keeps mail out of the mailbox `imap_name`, if one does:
+/// trash, junk, drafts and sent are the user's to fill, and so is anything
+/// inside them (a server may empty a trash with all it holds). Asked about the
+/// name the server will see — the same folder can be asked for in several
+/// spellings — and about folders that do not exist yet, which take their role
+/// from their name.
+fn off_limits(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    imap_name: &str,
+) -> rusqlite::Result<Option<String>> {
+    let delimiter: Option<String> = conn.query_row(
+        "SELECT folder_delimiter FROM accounts WHERE id = ?1",
+        rusqlite::params![account_id],
+        |r| r.get(0),
+    )?;
+    let delimiter = delimiter
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/".into());
+    let ends = imap_name
+        .match_indices(delimiter.as_str())
+        .map(|(at, _)| at)
+        .chain([imap_name.len()]);
+    for end in ends {
+        let folder = &imap_name[..end];
+        let known: Option<Option<String>> = conn
+            .query_row(
+                "SELECT role FROM folders WHERE account_id = ?1 AND imap_name = ?2 COLLATE NOCASE
+                 ORDER BY role IS NULL LIMIT 1",
+                rusqlite::params![account_id, folder],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let role = known
+            .flatten()
+            .or_else(|| crate::mail::sync::detect_role(folder, ""));
+        if let Some(role) = role {
+            if matches!(role.as_str(), "trash" | "junk" | "drafts" | "sent") {
+                return Ok(Some(role));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Mark, star, archive or file mail, through the same offline op queue as
 /// the app's own buttons. The running app is then asked to send the queue to
 /// the server and refresh what it shows.
@@ -989,29 +1034,34 @@ async fn organize_emails(db: &Db, data_dir: Option<&Path>, args: &Value) -> Tool
                     ),
                 };
             let (acc, wanted) = (account.clone(), name.clone());
-            let existing: Option<(i64, Option<String>)> = db
+            let (existing, refused) = db
                 .read("mcp_organize_folder", move |conn| {
-                    conn.query_row(
-                        "SELECT id, role FROM folders WHERE account_id = ?1
+                    let existing: Option<(i64, String)> = conn
+                        .query_row(
+                            "SELECT id, imap_name FROM folders WHERE account_id = ?1
                                AND (role = lower(?2) OR display_name = ?2 COLLATE NOCASE
                                     OR imap_name = ?2 COLLATE NOCASE)
                              ORDER BY role IS NULL, id LIMIT 1",
-                        rusqlite::params![acc, wanted],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
+                            rusqlite::params![acc, wanted],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let imap_name = match &existing {
+                        Some((_, imap_name)) => imap_name.clone(),
+                        None => crate::commands::mail::wire_folder_name(conn, &acc, &wanted)?.0,
+                    };
+                    let refused = off_limits(conn, &acc, &imap_name)?;
+                    Ok((existing.map(|(id, _)| id), refused))
                 })
                 .await
                 .map_err(db_err)?;
-            if let Some((_, Some(role))) = &existing {
-                if matches!(role.as_str(), "trash" | "junk" | "drafts" | "sent") {
-                    return Err(format!(
-                        "Claude may not move mail into {role}; that stays with the user"
-                    ));
-                }
+            if let Some(role) = refused {
+                return Err(format!(
+                    "Claude may not move mail into {role}; that stays with the user"
+                ));
             }
             let (folder_id, new_name) = match existing {
-                Some((id, _)) => (Some(id), None),
+                Some(id) => (Some(id), None),
                 None if bool_arg(args, "create_folder") => (None, Some(name.clone())),
                 None => {
                     return Err(format!(
@@ -1383,13 +1433,45 @@ mod tests {
         assert!(!err, "{done}");
         assert_eq!(state(&db).2, "Orders");
 
-        // Trash is out of reach; archiving is not.
-        let (refused, err) = tool(
+        // Trash is out of reach, however it is spelled; archiving is not.
+        for folder in ["trash", "Trash/Old", "Deleted Items", "INBOX/Spam"] {
+            let (refused, err) = tool(
+                &mut server,
+                "organize_emails",
+                json!({"ids": [id], "action": "move", "folder": folder, "create_folder": true}),
+            );
+            assert!(err && refused.contains("may not"), "{folder}: {refused}");
+        }
+        assert_eq!(state(&db).2, "Orders");
+        // A server that separates by dots, with its folders below INBOX.
+        db.with(|conn| {
+            conn.execute("UPDATE accounts SET folder_delimiter = '.'", [])?;
+            conn.execute(
+                "UPDATE folders SET imap_name = 'INBOX.Papierkorb', display_name = 'INBOX.Papierkorb'
+                 WHERE role = 'trash'",
+                [],
+            )
+        })
+        .unwrap();
+        for folder in [
+            "INBOX/Papierkorb",
+            "inbox.papierkorb",
+            "INBOX/Papierkorb/2025",
+        ] {
+            let (refused, err) = tool(
+                &mut server,
+                "organize_emails",
+                json!({"ids": [id], "action": "move", "folder": folder, "create_folder": true}),
+            );
+            assert!(err && refused.contains("may not"), "{folder}: {refused}");
+        }
+        let (done, err) = tool(
             &mut server,
             "organize_emails",
-            json!({"ids": [id], "action": "move", "folder": "trash"}),
+            json!({"ids": [id], "action": "move", "folder": "INBOX/Trash fabric", "create_folder": true}),
         );
-        assert!(err && refused.contains("may not"), "{refused}");
+        assert!(!err, "an ordinary folder is none of these: {done}");
+        assert_eq!(state(&db).2, "INBOX.Trash fabric");
         let (done, err) = tool(
             &mut server,
             "organize_emails",

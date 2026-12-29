@@ -3333,7 +3333,7 @@ fn reconcile_folders(
     (renames, goners)
 }
 
-fn detect_role(imap_name: &str, attrs_lower: &str) -> Option<String> {
+pub(crate) fn detect_role(imap_name: &str, attrs_lower: &str) -> Option<String> {
     if imap_name.eq_ignore_ascii_case("INBOX") {
         return Some("inbox".into());
     }

@@ -201,6 +201,18 @@ pub async fn prepare_update(state: State<'_, AppState>, show: Option<bool>) -> R
     Ok(())
 }
 
+/// The install [`prepare_update`] made way for did not happen (fork addition):
+/// take it back. Without this the engines stayed stopped, and no mail came or
+/// went until the app was started again.
+#[tauri::command]
+pub async fn update_not_installed(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
+    state
+        .db
+        .call(|conn| queries::set_setting(conn, "update_relaunch", "0"))
+        .await?;
+    crate::mail::spawn_all(&app).await
+}
+
 #[cfg(test)]
 mod endpoint_tests {
     use super::same_server;

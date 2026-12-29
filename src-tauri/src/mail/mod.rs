@@ -48,3 +48,26 @@ mod server_tests;
 #[cfg(test)]
 #[path = "threading_tests.rs"]
 mod threading_tests;
+
+/// Start the engine of every account: when the app starts, and again when an
+/// update they were stopped for did not install.
+pub async fn spawn_all(app: &tauri::AppHandle) -> crate::error::Result<()> {
+    use tauri::Manager;
+    let state = app.state::<crate::state::AppState>();
+    let accounts = state
+        .db
+        .call(|conn| crate::db::accounts::list(conn))
+        .await?;
+    let mut engines = state.engines.lock().await;
+    for account in accounts {
+        let id = account.id.clone();
+        let handle = spawn_engine(
+            app.clone(),
+            state.db.clone(),
+            account,
+            state.data_dir.clone(),
+        );
+        engines.insert(id, handle);
+    }
+    Ok(())
+}

@@ -14,7 +14,8 @@
 //!
 //! The input is attacker-controlled, so every read is bounds-checked and the
 //! parser returns what it has instead of panicking: a truncated or malformed
-//! stream yields the attachments that were complete.
+//! stream yields the attachments that were complete, and says that there was
+//! more, so that the wrapper itself is kept.
 
 const SIGNATURE: u32 = 0x223E_9F78;
 
@@ -32,6 +33,7 @@ const LVL_ATTACHMENT: u8 = 2;
 
 // MAPI property ids.
 const PR_BODY: u16 = 0x1000;
+const PR_RTF_COMPRESSED: u16 = 0x1009;
 const PR_BODY_HTML: u16 = 0x1013;
 const PR_ATTACH_DATA: u16 = 0x3701;
 const PR_ATTACH_FILENAME: u16 = 0x3704;
@@ -64,6 +66,13 @@ pub struct Tnef {
     pub attachments: Vec<TnefAttachment>,
     pub text: Option<String>,
     pub html: Option<String>,
+    /// Something in the wrapper could not be brought out: the stream was cut
+    /// short or damaged, a named file came without its content, or an attached
+    /// message was reduced to the files in it. The wrapper is the only place
+    /// that still has it.
+    pub incomplete: bool,
+    /// The text is there only as rich text, which is not decoded.
+    pub rtf_only: bool,
 }
 
 /// Cheap test for "this is a TNEF stream", by its 4-byte signature.
@@ -128,14 +137,25 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
     // Content for the attachment in hand actually arrived — possibly empty.
     // A name whose content never came (a cut-short stream) is not a file.
     let mut has_data = false;
+    let mut has_rtf = false;
 
     // Every `?`-like exit below is a `break`: whatever was complete is kept.
-    while let Some(level) = r.u8() {
-        let Some(tag) = r.u32() else { break };
-        let Some(len) = r.u32() else { break };
-        let Some(value) = r.take(len as usize) else {
+    loop {
+        // Some gateways leave a line break or padding behind the last attribute.
+        if data[r.pos..].iter().all(|b| b" \t\r\n\0".contains(b)) {
+            break;
+        }
+        let header = (r.u8(), r.u32(), r.u32());
+        let (Some(level), Some(tag), Some(len)) = header else {
+            out.incomplete = true;
             break;
         };
+        let Some(value) = r.take(len as usize) else {
+            out.incomplete = true;
+            break;
+        };
+        // There are no other levels: from here on the stream is out of step.
+        out.incomplete |= !matches!(level, LVL_MESSAGE | LVL_ATTACHMENT);
         if r.u16().is_none() {
             // Missing checksum on the last attribute: the value itself is whole.
         }
@@ -154,8 +174,9 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
                 }
             }
             (LVL_MESSAGE, ATT_MAPI_PROPS) => {
-                for prop in parse_props(value) {
+                for prop in parse_props(value).0 {
                     match (prop.id, &prop.value) {
+                        (PR_RTF_COMPRESSED, _) => has_rtf = true,
                         (PR_BODY, PropValue::Text(t)) if !t.trim().is_empty() => {
                             out.text.get_or_insert_with(|| t.clone());
                         }
@@ -201,7 +222,9 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
             (LVL_ATTACHMENT, ATT_ATTACHMENT) => {
                 let att = current.get_or_insert_with(TnefAttachment::default);
                 let mut short_name = None;
-                for prop in parse_props(value) {
+                let (props, whole) = parse_props(value);
+                out.incomplete |= !whole;
+                for prop in props {
                     match (prop.id, prop.value) {
                         (PR_ATTACH_LONG_FILENAME, v) => att.filename = v.into_text(codepage),
                         (PR_ATTACH_FILENAME, v) => short_name = v.into_text(codepage),
@@ -221,6 +244,10 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
                                 .flatten();
                             match inner {
                                 Some(inner) => {
+                                    out.incomplete |= inner.incomplete
+                                        || inner.rtf_only
+                                        || inner.text.is_some()
+                                        || inner.html.is_some();
                                     out.attachments.extend(inner.attachments);
                                     expanded = true;
                                 }
@@ -245,7 +272,9 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
         }
     }
     finish(&mut out, current, legacy_title, expanded, has_data);
+    out.incomplete |= out.attachments.len() > MAX_ATTACHMENTS;
     out.attachments.truncate(MAX_ATTACHMENTS);
+    out.rtf_only = has_rtf && out.text.is_none() && out.html.is_none();
     Some(out)
 }
 
@@ -278,6 +307,8 @@ fn finish(
     let empty_file = has_data && att.filename.is_some();
     if !expanded && (!att.data.is_empty() || empty_file) {
         out.attachments.push(att);
+    } else if !expanded && att.filename.is_some() {
+        out.incomplete = true;
     }
 }
 
@@ -314,19 +345,20 @@ struct Prop {
 }
 
 /// Parse a MAPI property block, returning the string/binary properties and
-/// skipping over everything else. Stops at the first value it cannot size.
-fn parse_props(data: &[u8]) -> Vec<Prop> {
+/// skipping over everything else. Stops at the first value it cannot size, and
+/// says whether it got to the end.
+fn parse_props(data: &[u8]) -> (Vec<Prop>, bool) {
     let mut props = Vec::new();
     let mut r = Reader::new(data);
     let Some(count) = r.u32() else {
-        return props;
+        return (props, false);
     };
     for _ in 0..count {
         if parse_prop(&mut r, &mut props).is_none() {
-            break;
+            return (props, false);
         }
     }
-    props
+    (props, true)
 }
 
 fn parse_prop(r: &mut Reader<'_>, props: &mut Vec<Prop>) -> Option<()> {
@@ -745,6 +777,72 @@ mod tests {
         let t = decode(&data).unwrap();
         assert_eq!(t.attachments.len(), 1);
         assert_eq!(t.attachments[0].filename.as_deref(), Some("whole.txt"));
+        assert!(t.incomplete);
+    }
+
+    #[test]
+    fn what_could_not_be_brought_out_is_reported() {
+        let start = || attribute(LVL_ATTACHMENT, ATT_ATTACH_RENDDATA, &[0; 14]);
+        let whole = one_file("a.txt", b"a");
+        assert!(!decode(&whole).unwrap().incomplete);
+        // Padding behind the last attribute is not a piece of a file.
+        assert!(
+            !decode(&[&whole[..], b"\r\n\0\0"].concat())
+                .unwrap()
+                .incomplete
+        );
+
+        // Cut anywhere past the first attribute.
+        let two = [&whole[..], &one_file("b.txt", b"b")[6..]].concat();
+        for cut in [two.len() - 30, whole.len() + 3, whole.len() - 30] {
+            assert!(decode(&two[..cut]).unwrap().incomplete, "cut at {cut}");
+        }
+        // Damaged in the middle: an attribute of a level that does not exist.
+        assert!(
+            decode(&stream(&[start(), attribute(7, 1, b"?")]))
+                .unwrap()
+                .incomplete
+        );
+        // A name, and no content for it.
+        let named = [
+            start(),
+            attribute(LVL_ATTACHMENT, ATT_ATTACH_TITLE, b"plan.dwg\0"),
+        ];
+        assert!(decode(&stream(&named)).unwrap().incomplete);
+        // A file's properties stop at something unknown.
+        let odd = props(&[
+            prop_unicode(PR_ATTACH_LONG_FILENAME, "a.txt"),
+            vec![0xEE, 0x0E, 0x01, 0x30],
+        ]);
+        let data = attribute(LVL_ATTACHMENT, ATT_ATTACH_DATA, b"a");
+        let stopped = [
+            start(),
+            data,
+            attribute(LVL_ATTACHMENT, ATT_ATTACHMENT, &odd),
+        ];
+        let t = decode(&stream(&stopped)).unwrap();
+        assert!(t.incomplete && t.attachments.len() == 1);
+    }
+
+    #[test]
+    fn an_attached_message_with_a_text_of_its_own_is_not_just_its_files() {
+        let holding = |inner: Vec<u8>| {
+            let object = [&[0u8; 16][..], &inner].concat();
+            decode(&stream(&[
+                attribute(LVL_ATTACHMENT, ATT_ATTACH_RENDDATA, &[0; 14]),
+                attribute(
+                    LVL_ATTACHMENT,
+                    ATT_ATTACHMENT,
+                    &props(&[prop_binary(PT_OBJECT, PR_ATTACH_DATA, &object)]),
+                ),
+            ]))
+            .unwrap()
+        };
+        assert!(!holding(one_file("a.txt", b"a")).incomplete);
+        let text = stream(&[attribute(LVL_MESSAGE, ATT_BODY, b"See below\0")]);
+        assert!(holding(text).incomplete);
+        let rtf = props(&[prop_binary(PT_BINARY, PR_RTF_COMPRESSED, b"LZFu")]);
+        assert!(holding(stream(&[attribute(LVL_MESSAGE, ATT_MAPI_PROPS, &rtf)])).incomplete);
     }
 
     #[test]
@@ -827,7 +925,9 @@ mod tests {
                         }
                     }
                     println!(
-                        "{name}: [{}] text={} html={}",
+                        "{name}: incomplete={} rtf_only={} [{}] text={} html={}",
+                        t.incomplete,
+                        t.rtf_only,
                         files.join(" | "),
                         t.text.as_ref().map_or(0, |s| s.len()),
                         t.html.as_ref().map_or(0, |s| s.len())

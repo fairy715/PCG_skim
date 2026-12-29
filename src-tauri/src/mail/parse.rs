@@ -485,10 +485,10 @@ fn name_for(mime_type: Option<&str>) -> Option<String> {
 /// gateway's extension blocking sees a PDF, and we would hand out the
 /// executable.
 ///
-/// It is dropped once it has given something up, or when the message has a
-/// body anyway: what is left in it then is rich-text formatting nobody can
-/// open. A wrapper that yields nothing on a message with no body is kept, so
-/// that the only trace of the content is never thrown away.
+/// It is dropped when everything in it has been brought out and the message
+/// has a body: what is left in it then is rich-text formatting nobody can
+/// open. Otherwise it is listed next to the files that did come out, so that
+/// the only trace of the rest is never thrown away.
 fn unwrap_tnef(mut body: ParsedBody) -> ParsedBody {
     if !body.attachments.iter().any(is_tnef_wrapper) {
         return body;
@@ -504,22 +504,21 @@ fn unwrap_tnef(mut body: ParsedBody) -> ParsedBody {
             attachments.push(wrapper);
             continue;
         };
-        if body.html.is_none() && body.text.is_none() {
+        if !says_something(&body) && (tnef.html.is_some() || tnef.text.is_some()) {
             body.html = tnef.html;
             body.text = tnef.text.or_else(|| body.html.as_deref().map(html_to_text));
             if let Some(text) = &body.text {
                 body.snippet = make_snippet(text);
             }
         }
-        let has_body = body.html.is_some() || body.text.is_some();
-        if tnef.attachments.is_empty() && !has_body {
-            attachments.push(wrapper);
-            continue;
-        }
+        let has_body = says_something(&body);
         let pictures = Pictures::of(body.html.as_deref());
         // The per-wrapper cap holds for the whole message too: a mail of many
         // small wrappers must not unfold into tens of thousands of files.
         let room = crate::mail::tnef::MAX_ATTACHMENTS.saturating_sub(attachments.len());
+        let keep = tnef.incomplete
+            || tnef.attachments.len() > room
+            || (!has_body && (tnef.attachments.is_empty() || tnef.rtf_only));
         attachments.extend(
             tnef.attachments
                 .into_iter()
@@ -533,9 +532,21 @@ fn unwrap_tnef(mut body: ParsedBody) -> ParsedBody {
                     data: a.data,
                 }),
         );
+        if keep {
+            attachments.push(wrapper);
+        }
     }
     body.attachments = attachments;
     body
+}
+
+/// Whether there is anything to read in a message. An empty text part comes
+/// with HTML made from it, so HTML alone proves nothing — unless it shows a
+/// picture.
+fn says_something(body: &ParsedBody) -> bool {
+    let text = body.text.as_deref().unwrap_or_default();
+    let html = body.html.as_deref().unwrap_or_default();
+    !text.trim().is_empty() || html.to_ascii_lowercase().contains("<img")
 }
 
 /// Whether a part is labelled as Outlook's TNEF wrapper and holds a TNEF
@@ -1512,6 +1523,37 @@ mod tnef_tests {
         let body = parse_body(&raw);
         assert_eq!(body.attachments.len(), 1);
         assert_eq!(body.attachments[0].filename.as_deref(), Some("winmail.dat"));
+    }
+
+    #[test]
+    fn a_wrapper_that_did_not_open_in_full_stays_next_to_what_came_out() {
+        let names = |raw: &[u8]| -> Vec<String> {
+            let files = parse_body(raw).attachments;
+            files.into_iter().filter_map(|a| a.filename).collect()
+        };
+        let one = one_file("one.pdf", b"pdf");
+        let mut cut = [&one[..], &one_file("two.pdf", &[b'x'; 400])[6..]].concat();
+        cut.truncate(one.len() + 200);
+        for text in [Some("See attached."), None] {
+            assert_eq!(names(&message(text, &cut, "")), ["one.pdf", "winmail.dat"]);
+        }
+        // Whole, but the text is only there as rich text.
+        let props = [
+            &1u32.to_le_bytes()[..],
+            b"\x02\x01\x09\x10\x01\0\0\0\x04\0\0\0LZFu",
+        ]
+        .concat();
+        let rtf = [&one[..], &attribute(1, 0x9003, &props)].concat();
+        for blank in [None, Some(" ")] {
+            assert_eq!(names(&message(blank, &rtf, "")), ["one.pdf", "winmail.dat"]);
+        }
+        assert_eq!(names(&message(Some("Same text"), &rtf, "")), ["one.pdf"]);
+
+        // An empty text part does not hide the text in the wrapper either.
+        let text = stream(&[attribute(1, 0x800C, b"Real text\0")]);
+        let body = parse_body(&message(Some(" "), &text, ""));
+        assert_eq!(body.text.as_deref(), Some("Real text"));
+        assert!(body.attachments.is_empty());
     }
 
     #[test]

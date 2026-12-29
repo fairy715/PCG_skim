@@ -352,6 +352,7 @@ export function threadDetail(threadId: number) {
         threadId: t.id,
         subject: t.subject,
         from: { name: t.fromName, addr: t.fromAddr },
+        replyTo: null,
         to: [{ name: "Alex Morgan", addr: "alex@brightwave.io" }],
         cc: [],
         date: t.date,

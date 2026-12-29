@@ -86,6 +86,8 @@ pub struct MessageMeta {
     pub thread_id: Option<i64>,
     pub subject: String,
     pub from: Address,
+    /// Where an answer goes, when that is not the sender's own address.
+    pub reply_to: Option<String>,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
     pub date: i64,

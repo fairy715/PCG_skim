@@ -170,6 +170,7 @@
   "reading.hint_browse": "瀏覽",
   "reading.hint_command": "搜尋與所有指令",
   "reading.to_me": "寄給我",
+  "reading.reply_to": "回覆會寄到 {address}",
   "reading.you": "你",
   "reading.earlier": "對話串中較早的郵件（{n}）",
   "reading.later": "對話串中較新的郵件（{n}）",

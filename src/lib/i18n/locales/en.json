@@ -170,6 +170,7 @@
   "reading.hint_browse": "browse",
   "reading.hint_command": "search & any command",
   "reading.to_me": "to me",
+  "reading.reply_to": "Replies go to {address}",
   "reading.you": "You",
   "reading.earlier": "Earlier in thread ({n})",
   "reading.later": "Later in thread ({n})",

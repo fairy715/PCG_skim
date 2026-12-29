@@ -441,6 +441,7 @@
   "settings.import_done": "Imported {count} messages",
   "settings.import_done_contacts": "Imported {count} messages and {contacts} contacts",
   "settings.import_stopped": "Import stopped — {count} imported. Import the same file again to continue.",
+  "settings.import_some_failed": "· {count} could not be read",
   "settings.import_failed": "Import failed: {message}",
   "settings.export_mbox": "Export",
   "settings.export_mbox_hint": "Save this mailbox as mbox files, one per folder",

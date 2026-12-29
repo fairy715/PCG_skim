@@ -210,6 +210,8 @@ type OpenedMessage = (Rc<dyn Message>, Vec<Rc<dyn Attachment>>);
 struct Folders {
     mail: Vec<PstFolder>,
     contacts: Vec<Rc<dyn Folder>>,
+    /// Folders passed over because the app went down on them.
+    lost: u64,
 }
 
 /// A mail folder found in the file.
@@ -276,7 +278,11 @@ const MAX_FOLDERS: usize = 20_000;
 
 /// Walk the mailbox tree, collecting mail folders in display order and the
 /// contacts folders. `None` when `cancel` was raised during the walk.
-fn collect_folders(source: &Source, cancel: &AtomicBool) -> Result<Option<Folders>> {
+fn collect_folders(
+    source: &Source,
+    cancel: &AtomicBool,
+    footing: &Footing<'_>,
+) -> Result<Option<Folders>> {
     let root_id = source
         .store()
         .properties()
@@ -286,10 +292,11 @@ fn collect_folders(source: &Source, cancel: &AtomicBool) -> Result<Option<Folder
     let mut walk = Walk {
         source,
         cancel,
+        footing,
         seen: HashSet::from([u32::from(root.properties().node_id())]),
         out: Folders::default(),
     };
-    if !walk.descend(&root, &[], 0) {
+    if !walk.descend(&root, &[], 0)? {
         return Ok(None);
     }
     Ok(Some(walk.out))
@@ -298,6 +305,7 @@ fn collect_folders(source: &Source, cancel: &AtomicBool) -> Result<Option<Folder
 struct Walk<'a> {
     source: &'a Source,
     cancel: &'a AtomicBool,
+    footing: &'a Footing<'a>,
     /// Every folder taken so far. A hierarchy table may name a folder that is
     /// already in the tree — its own parent, or itself — and each folder is
     /// visited once, so such a file cannot make the walk repeat or loop.
@@ -307,21 +315,30 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// Collect the folders under `parent`. False when cancelled.
-    fn descend(&mut self, parent: &Rc<dyn Folder>, path: &[String], depth: u8) -> bool {
+    fn descend(&mut self, parent: &Rc<dyn Folder>, path: &[String], depth: u8) -> Result<bool> {
         if self.cancel.load(Ordering::Relaxed) {
-            return false;
+            return Ok(false);
         }
         // Deeper than any real mailbox; also keeps the recursion shallow.
         if depth > 32 {
-            return true;
+            return Ok(true);
+        }
+        let node = u32::from(parent.properties().node_id());
+        if !self.footing.step(&format!("folders in {node}"))? {
+            self.out.lost += 1;
+            return Ok(true);
         }
         let Some(table) = parent.hierarchy_table() else {
-            return true;
+            return Ok(true);
         };
         let mut children: Vec<(String, Rc<dyn Folder>)> = Vec::new();
         for row in table.rows_matrix() {
             let id = u32::from(row.id());
             if self.seen.len() >= MAX_FOLDERS || !self.seen.insert(id) {
+                continue;
+            }
+            if !self.footing.step(&format!("open folder {id}"))? {
+                self.out.lost += 1;
                 continue;
             }
             let Ok(folder) = self.source.folder(NodeId::from(id)) else {
@@ -348,11 +365,11 @@ impl Walk<'_> {
                 self.out.contacts.push(folder.clone());
             }
             // Mail folders can sit under a non-mail parent, so always descend.
-            if !self.descend(&folder, &child_path, depth + 1) {
-                return false;
+            if !self.descend(&folder, &child_path, depth + 1)? {
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -643,6 +660,70 @@ pub fn run(
     run_with(db, data_dir, account_id, path, cancel, REPORT_EVERY, report)
 }
 
+/// Where an import was when the app went down, so that a damaged item cannot
+/// stop everything behind it for ever. The release build aborts on a panic, and
+/// the PST library panics (or runs out of memory) on some damaged files: what
+/// is about to be read is written down first, and an item the app went down on
+/// twice is passed over. Once proves nothing — it may have been a power cut.
+struct Footing<'a> {
+    db: &'a Db,
+    key: String,
+    /// The item the app went down on, and how often in a row.
+    fell_on: (String, u32),
+    /// Items passed over, now or in an earlier import of the same file.
+    passed: std::cell::RefCell<HashSet<String>>,
+    passed_key: String,
+}
+
+impl<'a> Footing<'a> {
+    fn new(db: &'a Db, account_id: &str) -> Self {
+        let key = at_key(account_id);
+        let passed_key = format!("pst_import_passed:{account_id}");
+        let saved = |key: &str| {
+            db.with(|conn| crate::db::queries::get_setting(conn, key))
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
+        let fell_on = saved(&key)
+            .split_once('|')
+            .and_then(|(n, item)| Some((item.to_string(), n.parse().ok()?)))
+            .unwrap_or_default();
+        let passed = saved(&passed_key).lines().map(str::to_string).collect();
+        Footing {
+            db,
+            key,
+            fell_on,
+            passed: std::cell::RefCell::new(passed),
+            passed_key,
+        }
+    }
+
+    /// About to read `item`. False when it is to be passed over.
+    fn step(&self, item: &str) -> Result<bool> {
+        let mut passed = self.passed.borrow_mut();
+        if passed.contains(item) {
+            return Ok(false);
+        }
+        let falls = match &self.fell_on {
+            (on, n) if on == item => *n,
+            _ => 0,
+        };
+        if falls >= 2 {
+            tracing::warn!(item, "passing over a PST item that stops the app");
+            passed.insert(item.to_string());
+            let list = passed.iter().cloned().collect::<Vec<_>>().join("\n");
+            self.db
+                .with(|conn| crate::db::queries::set_setting(conn, &self.passed_key, &list))?;
+            return Ok(false);
+        }
+        let mark = format!("{}|{item}", falls + 1);
+        self.db
+            .with(|conn| crate::db::queries::set_setting(conn, &self.key, &mark))?;
+        Ok(true)
+    }
+}
+
 fn run_with(
     db: &Db,
     data_dir: &Path,
@@ -652,6 +733,13 @@ fn run_with(
     report_every: u64,
     mut report: impl FnMut(&Progress),
 ) -> Result<Progress> {
+    let footing = Footing::new(db, account_id);
+    if !footing.step("the file itself")? {
+        return Err(SkimError::other(
+            "pst",
+            "this file is too damaged to be read",
+        ));
+    }
     let source = Source::open(path)?;
     let mut progress = Progress {
         account_id: account_id.to_string(),
@@ -666,12 +754,14 @@ fn run_with(
     let Some(Folders {
         mail: folders,
         contacts: contact_folders,
-    }) = collect_folders(&source, cancel)?
+        lost,
+    }) = collect_folders(&source, cancel, &footing)?
     else {
         progress.phase = Phase::Cancelled;
         report(&progress);
         return Ok(progress);
     };
+    progress.failed = lost;
     progress.total = folders
         .iter()
         .map(|f| u64::try_from(f.folder.properties().content_count().unwrap_or(0)).unwrap_or(0))
@@ -698,7 +788,7 @@ fn run_with(
 
     // The address book first: it is quick, and merging by address makes it
     // safe to repeat when an interrupted import resumes.
-    if !contact_folders.is_empty() {
+    if !contact_folders.is_empty() && footing.step("contacts")? {
         // Cancelled while reading: nothing is imported, and the mail loop
         // below sees the same flag and stops at once.
         let found =
@@ -720,6 +810,12 @@ fn run_with(
 
     let mut io_failures = 0u32;
     'folders: for pst_folder in &folders {
+        let properties = pst_folder.folder.properties();
+        if !footing.step(&format!("folder {}", u32::from(properties.node_id())))? {
+            let lost = properties.content_count().unwrap_or(0);
+            progress.failed += u64::try_from(lost).unwrap_or(0).max(1);
+            continue;
+        }
         let Some(table) = pst_folder.folder.contents_table() else {
             continue;
         };
@@ -740,6 +836,10 @@ fn run_with(
             // message in several tables (or twice in one), and it is stored
             // once.
             if !already.insert(node) {
+                continue;
+            }
+            if !footing.step(&format!("message {node}"))? {
+                progress.failed += 1;
                 continue;
             }
             let (message, attachments) = match source.message(NodeId::from(node)) {
@@ -845,6 +945,11 @@ fn tries_key(account_id: &str) -> String {
     format!("pst_import_tries:{account_id}")
 }
 
+/// What the import is reading, for [`Footing`].
+fn at_key(account_id: &str) -> String {
+    format!("pst_import_at:{account_id}")
+}
+
 /// Automatic restarts allowed without progress. The release build aborts on
 /// a panic, and a malformed file can make the PST library panic (or run out
 /// of memory): without a limit, such a file would take the app down a few
@@ -904,6 +1009,7 @@ fn ended(db: &Db, account_id: &str, phase: Phase) {
             delete_setting(conn, &setting_key(account_id))?;
         }
         // It ended without bringing the app down.
+        delete_setting(conn, &at_key(account_id))?;
         delete_setting(conn, &tries_key(account_id))
     });
     if let Ok(mut registry) = registry().lock() {
@@ -1566,6 +1672,63 @@ mod tests {
             ended(&db, "arc", Phase::Done);
         });
         assert!(!remembered());
+    }
+
+    /// The node of the fixture's Projects folder.
+    fn projects() -> u32 {
+        let db = archive_db();
+        let source = Source::open(&fixture()).unwrap();
+        let footing = Footing::new(&db, "arc");
+        let folders = collect_folders(&source, &AtomicBool::new(false), &footing);
+        let folders = folders.unwrap().unwrap().mail;
+        let found = folders.iter().find(|f| f.path == ["Projects"]).unwrap();
+        u32::from(found.folder.properties().node_id())
+    }
+
+    #[test]
+    fn an_item_the_app_went_down_on_twice_is_passed_over() {
+        let db = archive_db();
+        let dir = temp_dir("footing");
+        let first: u32 = {
+            let source = Source::open(&fixture()).unwrap();
+            let folders =
+                collect_folders(&source, &AtomicBool::new(false), &Footing::new(&db, "arc"))
+                    .unwrap()
+                    .unwrap();
+            let rows = folders.mail.iter().filter_map(|f| {
+                let table = f.folder.contents_table()?;
+                let row = table.rows_matrix().next()?;
+                Some(u32::from(row.id()))
+            });
+            rows.into_iter().next().unwrap()
+        };
+        let item = format!("message {first}");
+        // The app dies on it: what is written down stays there.
+        // Once may have been anything: it is tried again, and imports.
+        assert!(Footing::new(&db, "arc").step(&item).unwrap());
+        let p = import(&db, &dir);
+        assert_eq!((p.imported, p.failed), (4, 0));
+
+        let db = archive_db();
+        for _ in 0..2 {
+            assert!(Footing::new(&db, "arc").step(&item).unwrap());
+        }
+        let p = import(&db, &dir);
+        assert_eq!((p.phase, p.imported, p.failed), (Phase::Done, 3, 1));
+        // For good: the next import of this file does not trip over it.
+        ended(&db, "arc", p.phase);
+        let again = import(&db, &dir);
+        assert_eq!((again.imported, again.failed), (0, 1));
+
+        // A damaged folder costs what is in it, not the rest of the file.
+        let db = archive_db();
+        for _ in 0..2 {
+            assert!(Footing::new(&db, "arc")
+                .step(&format!("open folder {}", projects()))
+                .unwrap());
+        }
+        let p = import(&db, &dir);
+        assert_eq!((p.phase, p.imported, p.failed), (Phase::Done, 2, 1));
     }
 
     #[test]

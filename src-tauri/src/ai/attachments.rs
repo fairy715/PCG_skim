@@ -241,13 +241,16 @@ async fn extract_pdf_text(path: &str, max: usize) -> Option<String> {
         return None;
     }
     let path = path.to_string();
-    tokio::task::spawn_blocking(move || {
-        let doc = lopdf::Document::load(&path).ok()?;
+    let reading = tokio::task::spawn_blocking(move || {
+        let doc = pdf::load(&std::fs::read(&path).ok()?)?;
         pdf::extract_text(&doc, max)
-    })
-    .await
-    .ok()
-    .flatten()
+    });
+    // One made to take for ever must not keep the question waiting.
+    tokio::time::timeout(std::time::Duration::from_secs(20), reading)
+        .await
+        .ok()?
+        .ok()
+        .flatten()
 }
 
 /// Plain-text extraction from PDFs, built on lopdf primitives. Unlike lopdf's
@@ -257,13 +260,55 @@ async fn extract_pdf_text(path: &str, max: usize) -> Option<String> {
 mod pdf {
     use super::prompts;
     use lopdf::content::{Content, Operation};
-    use lopdf::{Dictionary, Document, Encoding, Object, ObjectId};
+    use lopdf::{Dictionary, Document, Encoding, LoadOptions, Object, ObjectId};
     use std::collections::{BTreeMap, HashSet};
 
     /// Per-stream decompressed-size cap: guards against decompression bombs.
     const STREAM_LIMIT: usize = 10 * 1024 * 1024;
+    /// What a file's index and object streams may unpack to all together. They
+    /// are unpacked while it is opened, all of them, and kept.
+    const LOAD_LIMIT: usize = 64 * 1024 * 1024;
     /// Max nesting of Form XObjects invoked via `Do`.
     const MAX_FORM_DEPTH: usize = 8;
+
+    /// Open a PDF, giving each stream that is unpacked on the way an equal
+    /// share of [`LOAD_LIMIT`]: a megabyte of attachment can hold gigabytes,
+    /// in one stream or in a thousand. One that is over its share is left out.
+    pub fn load(data: &[u8]) -> Option<Document> {
+        let share = LOAD_LIMIT / unpacked_streams(data).max(1);
+        let options = LoadOptions::with_max_decompressed_size(share.min(STREAM_LIMIT));
+        Document::load_mem_with_options(data, options).ok()
+    }
+
+    /// How many streams say they are of a type that is unpacked when the file
+    /// is opened. A name may be written with `#xx` for any of its letters.
+    pub fn unpacked_streams(data: &[u8]) -> usize {
+        let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+        data.split(|b| *b == b'/')
+            .skip(1)
+            .filter(|rest| {
+                let mut name = [0u8; 7];
+                let (mut len, mut at) = (0, 0);
+                while let Some(&b) = rest.get(at) {
+                    let decoded = match (b, hex(rest.get(at + 1)), hex(rest.get(at + 2))) {
+                        (b'#', Some(high), Some(low)) => {
+                            at += 2;
+                            (high * 16 + low) as u8
+                        }
+                        _ if b.is_ascii_alphanumeric() => b,
+                        _ => break,
+                    };
+                    if len == name.len() {
+                        return false;
+                    }
+                    name[len] = decoded;
+                    len += 1;
+                    at += 1;
+                }
+                matches!(&name[..len], b"ObjStm" | b"XRef")
+            })
+            .count()
+    }
 
     /// Text of all pages in order, truncated to `max` chars. `None` when the
     /// document yields no text at all. Pages that fail to parse are skipped.
@@ -652,6 +697,74 @@ mod tests {
             pdf::extract_text(&doc, 5).as_deref(),
             Some("Hello\n…(truncated)")
         );
+    }
+
+    /// A saved PDF with `streams` object streams of `size` bytes each, holding
+    /// one small object apiece, next to a page that says "Hello".
+    fn pdf_with_object_streams(streams: u32, size: usize) -> Vec<u8> {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let mut doc = Document::with_version("1.5");
+        let content = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 72 700 Td (Hello) Tj ET".to_vec(),
+        ));
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        });
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+        });
+        let kids = dictionary! {
+            "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+        };
+        doc.objects.insert(pages, Object::Dictionary(kids));
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        for n in 0..streams {
+            let index = format!("{} 0 ", 1000 + n);
+            let mut body = format!("{index}(kept)").into_bytes();
+            body.resize(size.max(body.len()), b' ');
+            let header = dictionary! {
+                "Type" => "ObjXXX", "N" => 1, "First" => index.len() as i64,
+            };
+            let mut stream = Stream::new(header, body);
+            stream.compress().unwrap();
+            doc.add_object(stream);
+        }
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        // Saving leaves object streams out, so they go by another name till now.
+        while let Some(at) = out.windows(6).position(|w| w == b"ObjXXX") {
+            out[at..at + 6].copy_from_slice(b"ObjStm");
+        }
+        out
+    }
+
+    #[test]
+    fn a_small_pdf_cannot_unpack_into_gigabytes() {
+        let kept = |data: &[u8]| -> usize {
+            let doc = pdf::load(data).expect("still opens");
+            assert_eq!(pdf::extract_text(&doc, 100).as_deref(), Some("Hello"));
+            let ids = doc.objects.keys().filter(|(id, _)| *id >= 1000);
+            ids.count()
+        };
+        // An ordinary file: every stream is read.
+        assert_eq!(kept(&pdf_with_object_streams(40, 50_000)), 40);
+        // One huge stream, and many that are too much together.
+        let one = pdf_with_object_streams(1, 11 * 1024 * 1024);
+        assert!(one.len() < 100_000);
+        assert_eq!(kept(&one), 0);
+        assert_eq!(kept(&pdf_with_object_streams(40, 2 * 1024 * 1024)), 0);
+    }
+
+    #[test]
+    fn streams_are_counted_however_their_type_is_written() {
+        let count = pdf::unpacked_streams;
+        assert_eq!(count(b"<</Type/ObjStm/N 1>> <</Type /XRef>>"), 2);
+        assert_eq!(count(b"/#4fbjStm /Obj#53tm /#4F#62#6a#53#74#6D"), 3);
+        assert_eq!(count(b"/ObjStmX /Page /Obj /F#20 ObjStm / /#"), 0);
     }
 
     #[test]

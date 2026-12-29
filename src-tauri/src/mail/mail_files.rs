@@ -90,10 +90,20 @@ fn name_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn stem_of(path: &Path) -> String {
-    path.file_stem()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+/// What the folder in an mbox file is called. Thunderbird's files are named
+/// after the folder and nothing else, so only the extension exports use comes
+/// off: "Reports.2019" and "Reports.2020" are two folders.
+fn mbox_folder(path: &Path) -> String {
+    let name = name_of(path);
+    match name.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && (ext.eq_ignore_ascii_case("mbox") || ext.eq_ignore_ascii_case("mbx")) =>
+        {
+            stem.to_string()
+        }
+        _ => name,
+    }
 }
 
 /// Everything importable under `root`, in a stable order. `None` when
@@ -109,7 +119,7 @@ fn collect(root: &Path, cancel: &AtomicBool) -> Result<Option<Vec<Item>>> {
         let kind = classify(root).ok_or_else(not_mail)?;
         let folder = match kind {
             Kind::Eml => "Inbox".to_string(),
-            Kind::Mbox => stem_of(root),
+            Kind::Mbox => mbox_folder(root),
         };
         return Ok(Some(vec![Item {
             folder: vec![folder],
@@ -179,7 +189,7 @@ fn collect(root: &Path, cancel: &AtomicBool) -> Result<Option<Vec<Item>>> {
                     }),
                     Some(Kind::Mbox) => {
                         let mut f = folder.clone();
-                        f.push(stem_of(&path));
+                        f.push(mbox_folder(&path));
                         items.push(Item {
                             folder: f,
                             path,
@@ -706,6 +716,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("skim-mailfiles-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_an_exports_extension_comes_off_a_folder_name() {
+        for (file, folder) in [
+            ("Reports.2019", "Reports.2019"),
+            ("example.com", "example.com"),
+            ("Inbox", "Inbox"),
+            ("Inbox.mbox", "Inbox"),
+            ("Old mail.MBX", "Old mail"),
+            (".mbox", ".mbox"),
+        ] {
+            assert_eq!(mbox_folder(Path::new(file)), folder);
+        }
     }
 
     #[test]

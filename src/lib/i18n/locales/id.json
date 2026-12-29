@@ -437,6 +437,7 @@
   "settings.import_done": "{count} pesan diimpor",
   "settings.import_done_contacts": "{count} pesan dan {contacts} kontak diimpor",
   "settings.import_stopped": "Impor dihentikan — {count} diimpor. Impor file yang sama lagi untuk melanjutkan.",
+  "settings.import_some_failed": "· {count} pesan tidak dapat dibaca",
   "settings.import_failed": "Impor gagal: {message}",
   "settings.export_mbox": "Ekspor",
   "settings.export_mbox_hint": "Simpan kotak surat ini sebagai berkas mbox, satu per folder",

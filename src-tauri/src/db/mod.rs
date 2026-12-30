@@ -90,7 +90,7 @@ impl Db {
     fn init(mut conn: Connection) -> Result<Self> {
         // First: it sets how long to wait for the Claude connector's process.
         Self::prepare(&conn)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        switch_to_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
 
         assert_fts5(&conn)?;
@@ -162,6 +162,25 @@ impl Db {
     pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> rusqlite::Result<T>) -> Result<T> {
         let mut guard = self.conn.lock().expect("db mutex poisoned");
         Ok(f(&mut guard)?)
+    }
+}
+
+/// Set on a new database once; it stays in the file. SQLite does not wait its
+/// turn for this one the way it does for everything else (the busy timeout is
+/// passed over), so a second process opening the file just then is waited for
+/// here.
+fn switch_to_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < give_up =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            done => return done,
+        }
     }
 }
 

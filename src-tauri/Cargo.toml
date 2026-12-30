@@ -80,12 +80,15 @@ windows = { version = "0.61", features = [
   "Win32_Storage_FileSystem",
   "Win32_System_SystemInformation",
   "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 winreg = "0.55"
 # `rustls-platform-verifier`: SMTP trusts the Windows certificate store, same as
 # IMAP — a company CA (or a self-signed server cert) installed in Windows is
 # honored for sending too, not only for receiving.
-lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "rustls-platform-verifier", "smtp-transport", "builder", "hostname"] }
+# From 0.11.26: before it, long plain-text bodies took minutes to put together
+# (RUSTSEC-2026-0666).
+lettre = { version = "0.11.26", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "rustls-platform-verifier", "smtp-transport", "builder", "hostname"] }
 # default features off: chrono/jiff/time are only for PDF date fields, rayon
 # only parallelizes page ops — none of that serves plain text extraction.
 lopdf = { version = "0.44", default-features = false }

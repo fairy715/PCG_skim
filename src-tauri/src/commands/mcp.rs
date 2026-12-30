@@ -149,27 +149,38 @@ pub fn mcp_add_to_claude_desktop() -> Result<()> {
         ));
     }
     let exe = exe()?;
-    for dir in dirs {
-        let path = dir.join(CONFIG_FILE);
-        let existing = std::fs::read_to_string(&path).ok();
-        let config = with_connector(existing.as_deref(), &exe).ok_or_else(|| {
-            SkimError::other(
-                "claude_config",
-                format!(
-                    "{} could not be read, so it was left unchanged.",
-                    path.display()
-                ),
-            )
-        })?;
-        if let Some(existing) = &existing {
-            std::fs::write(dir.join(format!("{CONFIG_FILE}.bak")), existing)?;
-        }
-        let text = serde_json::to_string_pretty(&config)
-            .map_err(|e| SkimError::other("claude_config", e.to_string()))?;
-        let tmp = dir.join(format!("{CONFIG_FILE}.tmp"));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)?;
+    dirs.iter().try_for_each(|dir| add_connector(dir, &exe))
+}
+
+fn add_connector(dir: &Path, exe: &Path) -> Result<()> {
+    let path = dir.join(CONFIG_FILE);
+    let unreadable = || {
+        SkimError::other(
+            "claude_config",
+            format!(
+                "{} could not be read, so it was left unchanged.",
+                path.display()
+            ),
+        )
+    };
+    // Only a file that is not there may be started afresh. One that is
+    // locked, or not in UTF-8, holds the user's other connectors.
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(unreadable()),
+    };
+    let config = with_connector(existing.as_deref(), exe).ok_or_else(unreadable)?;
+    // Pressed again, the file is our own work: the copy to keep is the
+    // one from before.
+    if let Some(existing) = existing.as_deref().filter(|_| !is_added(dir)) {
+        std::fs::write(dir.join(format!("{CONFIG_FILE}.bak")), existing)?;
     }
+    let text = serde_json::to_string_pretty(&config)
+        .map_err(|e| SkimError::other("claude_config", e.to_string()))?;
+    let tmp = dir.join(format!("{CONFIG_FILE}.tmp"));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -199,5 +210,38 @@ mod tests {
         assert!(with_connector(Some("{oops"), exe).is_none());
         assert!(with_connector(Some("[1]"), exe).is_none());
         assert!(with_connector(Some(r#"{"mcpServers":3}"#), exe).is_none());
+    }
+
+    #[test]
+    fn a_configuration_that_cannot_be_read_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("skim-claude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, bak) = (
+            dir.join(CONFIG_FILE),
+            dir.join(format!("{CONFIG_FILE}.bak")),
+        );
+        let exe = Path::new("shiba.exe");
+        // Saved by Notepad as UTF-16: ours to leave alone.
+        let utf16 = b"\xff\xfe{\0}\0";
+        std::fs::write(&path, utf16).unwrap();
+        assert_eq!(
+            add_connector(&dir, exe).unwrap_err().code(),
+            "claude_config"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), utf16);
+        // Pressed twice: the copy is still the file from before.
+        std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        add_connector(&dir, exe).unwrap();
+        add_connector(&dir, exe).unwrap();
+        assert!(is_added(&dir));
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            r#"{"theme":"dark"}"#
+        );
+        // No file yet.
+        std::fs::remove_file(&path).unwrap();
+        add_connector(&dir, exe).unwrap();
+        assert!(is_added(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -598,6 +598,8 @@
   "compose.waiting_why": "目前連不上寄信伺服器，或伺服器暫時不收信，會自動再試。",
   "compose.send_interrupted": "傳送途中連線中斷，對方可能已經收到，重寄前請先確認。",
   "compose.bad_recipient": "這不是有效的 email 地址：{address}",
+  "compose.forward_no_original": "原信還沒下載成功，內文和附件都沒有帶過來。請確認網路後，重新轉寄一次。",
+  "compose.forward_left_out": "沒有帶過來的附件（超過 25 MB，或已不在這台電腦上）：{files}",
   "compose.attach_missing": "內文提到附件，但沒有附加檔案。",
   "compose.send_anyway": "仍要寄出",
   "followup.title": "待回覆",

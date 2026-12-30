@@ -298,6 +298,9 @@ export const api = {
     invoke<DraftAttachment>("add_draft_inline_image", { draftId, filename, data }),
   listDraftAttachments: (draftId: number) =>
     invoke<DraftAttachment[]>("list_draft_attachments", { draftId }),
+  /** What a forward could not take along; null when it has everything. */
+  draftLeftOut: (draftId: number) =>
+    invoke<{ original: boolean; files: string[] } | null>("draft_left_out", { draftId }),
   removeDraftAttachment: (attachmentId: number) =>
     invoke<void>("remove_draft_attachment", { attachmentId }),
   openComposeWindow: (draftId: number) => invoke<void>("open_compose_window", { draftId }),

@@ -260,6 +260,9 @@ impl<S: Stream> Pop3<S> {
             ));
         }
         let as_auth = |e: SkimError| match e.code() {
+            // "Not now" (RFC 2449, RFC 3206): the mailbox is open on another
+            // device, or the server is busy. The password is not at fault.
+            "pop3" if says_later(&e.to_string()) => SkimError::other("network", e.to_string()),
             "pop3" => crate::mail::imap_client::password_login_error(e),
             _ => e,
         };
@@ -393,6 +396,14 @@ fn oauth_login_error(reply: &str) -> SkimError {
         let detail = decoded.trim_start_matches("-ERR").trim();
         SkimError::other("auth", format!("sign-in failed: {detail}"))
     }
+}
+
+/// Whether a refusal to sign in carries a code that means "try again later".
+fn says_later(reply: &str) -> bool {
+    let reply = reply.to_ascii_uppercase();
+    ["[IN-USE]", "[LOGIN-DELAY]", "[SYS/TEMP]"]
+        .iter()
+        .any(|code| reply.contains(code))
 }
 
 fn parse_uidl(body: &[u8]) -> Vec<Listing> {
@@ -674,6 +685,25 @@ mod tests {
         drop(server);
         let mut pop = Pop3::new(client);
         assert_eq!(pop.read_greeting().await.unwrap_err().code(), "network");
+    }
+
+    #[tokio::test]
+    async fn a_busy_mailbox_is_not_a_wrong_password() {
+        for (reply, code) in [
+            (
+                "-ERR [IN-USE] mailbox locked by another session\r\n",
+                "network",
+            ),
+            ("-ERR [AUTH] wrong password\r\n", "auth"),
+        ] {
+            let mut pop = scripted(
+                "+OK ready\r\n",
+                vec![("USER me", "+OK\r\n"), ("PASS x", reply)],
+            )
+            .await;
+            pop.read_greeting().await.unwrap();
+            assert_eq!(pop.login("me", "x").await.unwrap_err().code(), code);
+        }
     }
 
     #[tokio::test]

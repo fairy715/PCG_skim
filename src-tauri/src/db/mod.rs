@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0023_signature_image.sql"),
     include_str!("migrations/0024_attachments_shown.sql"),
     include_str!("migrations/0025_draft_thread.sql"),
+    include_str!("migrations/0026_draft_left_out.sql"),
 ];
 
 /// A read the user is waiting on has this long to answer before it is worth
@@ -87,8 +88,9 @@ impl Db {
     }
 
     fn init(mut conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // First: it sets how long to wait for the Claude connector's process.
         Self::prepare(&conn)?;
+        switch_to_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
 
         assert_fts5(&conn)?;
@@ -163,6 +165,25 @@ impl Db {
     }
 }
 
+/// Set on a new database once; it stays in the file. SQLite does not wait its
+/// turn for this one the way it does for everything else (the busy timeout is
+/// passed over), so a second process opening the file just then is waited for
+/// here.
+fn switch_to_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < give_up =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            done => return done,
+        }
+    }
+}
+
 fn assert_fts5(conn: &Connection) -> Result<()> {
     let has: bool = conn
         .prepare("SELECT 1 FROM pragma_compile_options WHERE compile_options = 'ENABLE_FTS5'")?
@@ -184,7 +205,13 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
             // The migration and its version bump commit together: a failing
             // statement rolls the whole step back, so a later start retries it
             // from scratch instead of hitting "table already exists" forever.
-            let tx = conn.transaction()?;
+            // The Claude connector opens the same file in a process of its
+            // own: whoever comes second finds the step done, and skips it.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if now >= target {
+                continue;
+            }
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", target)?;
             tx.commit()?;
@@ -383,6 +410,29 @@ mod tests {
         };
         assert_eq!(state(1), (Some(-1), None), "garbled folder must resync");
         assert_eq!(state(2), (Some(9), Some(9)), "clean folder stays as is");
+    }
+
+    /// The app and the Claude connector start together after an update.
+    #[test]
+    fn two_processes_may_open_a_new_database_at_once() {
+        let dir = std::env::temp_dir().join(format!("skim-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skim.db");
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        gate.wait();
+                        Db::open(&path).map(|_| ()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for one in all {
+                assert_eq!(one.join().unwrap(), Ok(()));
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

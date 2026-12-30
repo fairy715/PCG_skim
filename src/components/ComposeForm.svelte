@@ -128,6 +128,8 @@
   // ---- Attachments ----
   const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
   let attachments = $state<DraftAttachment[]>([]);
+  /** What a forward could not take along from its original. */
+  let leftOut = $state<{ original: boolean; files: string[] } | null>(null);
   let dragActive = $state(false);
   let fileInput = $state<HTMLInputElement | null>(null);
 
@@ -631,6 +633,7 @@
         const failed = (await api.unsentDrafts().catch(() => [])).find((u) => u.draftId === draftId);
         unsent = failed?.error ?? null;
         attachments = await api.listDraftAttachments(draftId);
+        leftOut = await api.draftLeftOut(draftId).catch(() => null);
         remindDays = await api.draftReminder(draftId).catch(() => null);
         wantReceipt = await api.draftReceipt(draftId).catch(() => false);
         accounts = await api.listAccounts();
@@ -1006,6 +1009,18 @@
             </button>
           </div>
         {/each}
+      </div>
+    {/if}
+
+    {#if leftOut}
+      <div class="nudge" role="status">
+        <span class="nudge-text">
+          {#if leftOut.original}
+            {t("compose.forward_no_original")}
+          {:else}
+            {t("compose.forward_left_out", { files: leftOut.files.join(", ") })}
+          {/if}
+        </span>
       </div>
     {/if}
 

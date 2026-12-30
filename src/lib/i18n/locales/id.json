@@ -598,6 +598,8 @@
   "compose.waiting_why": "Server email tidak dapat dihubungi atau belum menerima email. Akan dicoba lagi secara otomatis.",
   "compose.send_interrupted": "Koneksi terputus saat mengirim. Penerima mungkin sudah menerimanya, jadi periksa dulu sebelum mengirim lagi.",
   "compose.bad_recipient": "Ini bukan alamat email: {address}",
+  "compose.forward_no_original": "Email asli belum berhasil diunduh, jadi isi dan lampirannya tidak ikut. Periksa koneksi, lalu teruskan lagi.",
+  "compose.forward_left_out": "Lampiran yang tidak ikut (lebih dari 25 MB, atau sudah tidak ada di komputer ini): {files}",
   "compose.attach_missing": "Anda menyebut lampiran, tetapi belum ada file yang dilampirkan.",
   "compose.send_anyway": "Tetap kirim",
   "followup.title": "Menunggu balasan",

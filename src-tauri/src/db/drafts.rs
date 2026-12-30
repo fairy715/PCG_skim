@@ -364,6 +364,38 @@ pub fn quote(conn: &Connection, draft_id: i64) -> rusqlite::Result<Option<Quote>
     .optional()
 }
 
+/// What a forward could not take along from the message it forwards.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LeftOut {
+    /// The message itself: it was never downloaded, so its text is missing,
+    /// and which files it has is not known.
+    pub original: bool,
+    /// Files that are over the size limit or no longer on this computer.
+    pub files: Vec<String>,
+}
+
+/// Note what a forward could not take along.
+pub fn set_left_out(conn: &Connection, draft_id: i64, what: &LeftOut) -> rusqlite::Result<()> {
+    let json = serde_json::to_string(what).unwrap_or_default();
+    conn.execute(
+        "UPDATE drafts SET left_out = ?2 WHERE id = ?1",
+        params![draft_id, json],
+    )?;
+    Ok(())
+}
+
+pub fn left_out(conn: &Connection, draft_id: i64) -> rusqlite::Result<Option<LeftOut>> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT left_out FROM drafts WHERE id = ?1",
+            [draft_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+}
+
 /// Send the draft with its quoted original, or without it. The original
 /// stays on the draft either way, so the choice can be taken back.
 pub fn set_quote_on(conn: &Connection, draft_id: i64, on: bool) -> rusqlite::Result<()> {

@@ -114,8 +114,13 @@ pub struct FollowUp {
     pub message_id: Option<i64>,
 }
 
+/// Somebody else wrote back. A second letter of one's own in the conversation
+/// is no answer.
 const ANSWERED: &str = "EXISTS (SELECT 1 FROM message_refs r JOIN messages m ON m.id = r.message_id
-                                WHERE m.account_id = f.account_id AND r.ref = f.message_id)";
+                                WHERE m.account_id = f.account_id AND r.ref = f.message_id
+                                  AND lower(COALESCE(m.from_addr, '')) <>
+                                      (SELECT lower(email) FROM accounts
+                                        WHERE id = f.account_id))";
 
 /// The reminders that have come due without an answer, oldest first. Ones an
 /// answer has arrived for are dropped on the way: they have done their job.
@@ -256,6 +261,13 @@ mod tests {
             record_sent(conn, "a1", draft, RAW, "Jadwal", "sup@x.com")?;
             make_due(conn);
             answer(conn)?;
+            // A second letter of one's own is not an answer.
+            conn.execute(
+                "UPDATE messages SET from_addr = (SELECT upper(email) FROM accounts)",
+                [],
+            )?;
+            assert_eq!(due(conn)?.len(), 1);
+            conn.execute("UPDATE messages SET from_addr = 'sup@x.com'", [])?;
             assert!(take_newly_due(conn)?.is_empty());
             Ok(())
         })

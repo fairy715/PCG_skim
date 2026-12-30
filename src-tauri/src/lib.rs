@@ -256,9 +256,10 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir).ok();
             notify::register_aumid();
             notify::register_url_scheme();
-            let db = db::Db::open(&data_dir.join("skim.db"))?;
-            // Fork addition: the address book's tables, before anything asks.
-            db.with(|conn| contacts::ensure_schema(conn))?;
+            let db = match open_database(&data_dir) {
+                Ok(db) => db,
+                Err(e) => cannot_start(&data_dir, &e),
+            };
             app.manage(AppState::new(db.clone(), data_dir.clone()));
 
             let locale = db
@@ -485,6 +486,7 @@ pub fn run() {
             commands::compose::add_draft_attachment,
             commands::compose::add_draft_inline_image,
             commands::compose::list_draft_attachments,
+            commands::compose::draft_left_out,
             commands::compose::remove_draft_attachment,
             commands::invites::rsvp_invite,
             commands::invites::open_invite_ics,
@@ -516,6 +518,50 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+fn open_database(data_dir: &std::path::Path) -> error::Result<db::Db> {
+    let db = db::Db::open(&data_dir.join("skim.db"))?;
+    // Fork addition: the address book's tables, before anything asks.
+    db.with(|conn| contacts::ensure_schema(conn))?;
+    Ok(db)
+}
+
+/// The mail database cannot be opened: say so and end. The app used to
+/// vanish at launch without a word. The user's language is in that database,
+/// so the text comes in two.
+fn cannot_start(data_dir: &std::path::Path, error: &error::SkimError) -> ! {
+    append_log(
+        "skim-startup.log",
+        &format!("cannot open the database: {error}"),
+    );
+    let text = format!(
+        "無法開啟這台電腦上的信件資料，所以不能啟動。\n\
+         請確認磁碟還有空間，重新開機後再試一次。還是不行的話，請把這個畫面給 IT，\
+         不要刪除下面的資料夾，信都在裡面。\n\n\
+         The mail stored on this computer cannot be opened. Make sure the disk \
+         is not full, restart the computer and try again. If that does not \
+         help, show this to IT. Do not delete the folder below: your mail is \
+         in it.\n\n{}\n{error}",
+        data_dir.display()
+    );
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        // SAFETY: both strings outlive the call; there is no owner window.
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(text.as_str()),
+                &HSTRING::from(brand::NAME),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    eprintln!("{text}");
+    std::process::exit(1)
 }
 
 pub(crate) fn show_main_window(app: &tauri::AppHandle) {

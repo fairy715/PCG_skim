@@ -571,6 +571,8 @@
   "compose.waiting_why": "目前连不上发信服务器，或服务器暂时不收信，会自动重试。",
   "compose.send_interrupted": "发送途中连接中断，对方可能已经收到，重发前请先确认。",
   "compose.bad_recipient": "这不是有效的 email 地址：{address}",
+  "compose.forward_no_original": "原邮件还没有下载成功，正文和附件都没有带过来。请检查网络后，重新转发一次。",
+  "compose.forward_left_out": "没有带过来的附件（超过 25 MB，或已不在这台电脑上）：{files}",
   "compose.attach_missing": "正文提到附件，但没有添加文件。",
   "compose.send_anyway": "仍要发送",
   "followup.title": "待回复",

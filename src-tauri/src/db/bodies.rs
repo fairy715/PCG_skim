@@ -677,10 +677,13 @@ pub fn next_op(
 }
 
 /// How often an op may fail with this error before it is given up on. `None`
-/// for one that says nothing about the op: there is no connection.
+/// for one that says nothing about the op: there is no connection, or the
+/// account cannot sign in. Given up on, mail archived or written before the
+/// user got to typing the new password would be lost to it.
 pub fn allowed_failures(code: &str) -> Option<i64> {
     match code {
         "network" | "tls" | "oauth" => None,
+        "auth" | "oauth_expired" | "basic_auth_disabled" | "imap_disabled" => None,
         // The server may have taken the message before the line broke, so
         // each further try may be one more copy for everybody in it.
         "send_interrupted" => Some(3),
@@ -973,7 +976,9 @@ mod held_op_tests {
         for kind in ["save_draft", "archive", "move", "seen"] {
             assert!(!is_outgoing(kind));
         }
-        assert_eq!(allowed_failures("network"), None);
+        for code in ["network", "auth", "oauth_expired", "imap_disabled"] {
+            assert_eq!(allowed_failures(code), None, "{code}");
+        }
         assert_eq!(allowed_failures("send_interrupted"), Some(3));
         assert_eq!(allowed_failures("send"), Some(5));
         assert_eq!(allowed_failures("no_folder"), Some(1));

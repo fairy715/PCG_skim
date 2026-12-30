@@ -1503,7 +1503,7 @@ impl Engine {
             .map_err(|e| select_err(imap_name, e))?;
         self.selected = Some(imap_name.to_string());
 
-        let uidvalidity = mailbox.uid_validity.unwrap_or(0) as i64;
+        let told = mailbox.uid_validity.map(i64::from);
         let exists = mailbox.exists;
 
         let db = self.db.clone();
@@ -1517,6 +1517,8 @@ impl Engine {
             })
             .await?;
         let (stored_validity, mut last_seen_uid) = stored;
+        // An answer that leaves it out does not say that it changed.
+        let uidvalidity = told.or(stored_validity).unwrap_or(0);
 
         if stored_validity != Some(uidvalidity) {
             if stored_validity.is_some() {

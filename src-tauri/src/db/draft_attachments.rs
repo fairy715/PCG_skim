@@ -201,38 +201,37 @@ pub fn inline_image(
 /// cache — inline `cid:` parts (logos in a signature) stay behind, the same
 /// way the reading pane shows no chip for them. A file that is no longer in
 /// the cache, or is over `max_bytes` (the limit a hand-picked file gets), is
-/// left out; the chips on the draft show exactly what did come along.
-/// Returns how many were copied and how many were left out.
+/// left out. Returns the names of those, for the composer to say so.
 pub fn copy_from_message(
     conn: &Connection,
     message_pk: i64,
     draft_id: i64,
     max_bytes: usize,
-) -> rusqlite::Result<(usize, usize)> {
+) -> rusqlite::Result<Vec<String>> {
     let files = crate::db::bodies::list_attachment_files(conn, message_pk)?;
-    let (mut copied, mut left_out) = (0, 0);
+    let mut left_out = Vec::new();
     for file in files {
         let data = file
             .cache_path
             .as_deref()
             .and_then(|path| std::fs::read(path).ok())
             .filter(|data| data.len() <= max_bytes);
+        let name = file.filename.unwrap_or_else(|| "attachment".into());
         let Some(data) = data else {
-            left_out += 1;
+            left_out.push(name);
             continue;
         };
         add(
             conn,
             draft_id,
-            file.filename.as_deref().unwrap_or("attachment"),
+            &name,
             file.mime_type
                 .as_deref()
                 .unwrap_or("application/octet-stream"),
             &data,
         )?;
-        copied += 1;
     }
-    Ok((copied, left_out))
+    Ok(left_out)
 }
 
 #[cfg(test)]
@@ -393,7 +392,8 @@ mod tests {
             )?;
             let draft = drafts::create(conn, "a1", "forward", Some(message), "", "Fwd: PO 4411", "")?;
 
-            assert_eq!(copy_from_message(conn, message, draft.id, 32)?, (2, 2));
+            let left_out = copy_from_message(conn, message, draft.id, 32)?;
+            assert_eq!(left_out.len(), 2, "{left_out:?}");
             let sent = load_for_send(conn, draft.id)?;
             assert_eq!(
                 sent,

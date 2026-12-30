@@ -149,7 +149,7 @@ pub async fn login(
     };
     tokio::time::timeout(LOGIN_TIMEOUT, attempt)
         .await
-        .map_err(|_| SkimError::other("auth", format!("{host} did not answer the sign-in")))?
+        .map_err(|_| SkimError::other("network", format!("{host} did not answer the sign-in")))?
 }
 
 /// Turn a refused password into a user-facing error. Microsoft 365 refuses

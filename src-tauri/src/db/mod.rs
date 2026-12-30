@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0023_signature_image.sql"),
     include_str!("migrations/0024_attachments_shown.sql"),
     include_str!("migrations/0025_draft_thread.sql"),
+    include_str!("migrations/0026_draft_left_out.sql"),
 ];
 
 /// A read the user is waiting on has this long to answer before it is worth
@@ -87,8 +88,9 @@ impl Db {
     }
 
     fn init(mut conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // First: it sets how long to wait for the Claude connector's process.
         Self::prepare(&conn)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
 
         assert_fts5(&conn)?;
@@ -184,7 +186,13 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
             // The migration and its version bump commit together: a failing
             // statement rolls the whole step back, so a later start retries it
             // from scratch instead of hitting "table already exists" forever.
-            let tx = conn.transaction()?;
+            // The Claude connector opens the same file in a process of its
+            // own: whoever comes second finds the step done, and skips it.
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let now: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if now >= target {
+                continue;
+            }
             tx.execute_batch(sql)?;
             tx.pragma_update(None, "user_version", target)?;
             tx.commit()?;
@@ -383,6 +391,29 @@ mod tests {
         };
         assert_eq!(state(1), (Some(-1), None), "garbled folder must resync");
         assert_eq!(state(2), (Some(9), Some(9)), "clean folder stays as is");
+    }
+
+    /// The app and the Claude connector start together after an update.
+    #[test]
+    fn two_processes_may_open_a_new_database_at_once() {
+        let dir = std::env::temp_dir().join(format!("skim-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("skim.db");
+        let gate = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        gate.wait();
+                        Db::open(&path).map(|_| ()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for one in all {
+                assert_eq!(one.join().unwrap(), Ok(()));
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

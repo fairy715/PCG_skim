@@ -604,6 +604,8 @@
   "compose.waiting_why": "The mail server cannot be reached or is not taking mail right now. It is tried again automatically.",
   "compose.send_interrupted": "The connection broke while it was being sent. The recipient may have it already, so check before sending again.",
   "compose.bad_recipient": "This is not an email address: {address}",
+  "compose.forward_no_original": "The original could not be downloaded, so its text and files are not included. Check the connection, then forward it again.",
+  "compose.forward_left_out": "Not included, because they are over 25 MB or no longer on this computer: {files}",
   "compose.attach_missing": "You mention an attachment, but nothing is attached.",
   "compose.send_anyway": "Send anyway",
   "followup.title": "Waiting for reply",

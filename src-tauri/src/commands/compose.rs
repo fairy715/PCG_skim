@@ -729,10 +729,17 @@ fn build_reply_draft(
     // Fork: a forward takes the original's files along — the order,
     // the drawing, the quote are usually the point of forwarding.
     if mode_for_db == "forward" {
-        let (copied, left_out) =
-            draft_attachments::copy_from_message(&tx, message_id, draft.id, MAX_ATTACHMENT_BYTES)?;
-        if left_out > 0 {
-            tracing::warn!(copied, left_out, "forward left attachments behind");
+        let left_out = drafts::LeftOut {
+            original: bodies::body_state(&tx, message_id)? == Some(0),
+            files: draft_attachments::copy_from_message(
+                &tx,
+                message_id,
+                draft.id,
+                MAX_ATTACHMENT_BYTES,
+            )?,
+        };
+        if left_out != drafts::LeftOut::default() {
+            drafts::set_left_out(&tx, draft.id, &left_out)?;
         }
     }
     tx.commit()?;
@@ -763,6 +770,18 @@ fn draft_quote_for_display(
     let own = draft_attachments::inline_ids(conn, draft_id)?;
     let own: Vec<&str> = own.iter().map(String::as_str).collect();
     Ok(sanitize::quote_for_display(&quote.html, &own, draft_id))
+}
+
+/// What this forward could not take along; `None` when it has everything.
+#[tauri::command]
+pub async fn draft_left_out(
+    state: State<'_, AppState>,
+    draft_id: i64,
+) -> Result<Option<drafts::LeftOut>> {
+    state
+        .db
+        .call(move |conn| drafts::left_out(conn, draft_id))
+        .await
 }
 
 /// Send this reply with the original it quotes, or without (the composer's
@@ -1335,6 +1354,20 @@ mod tests {
             }
 
             assert!(super::build_reply_draft(conn, message + 1, "forward")?.is_none());
+
+            // What could not come along is written down for the composer.
+            use crate::db::drafts::{left_out, LeftOut};
+            assert_eq!(left_out(conn, forward.id)?, None);
+            std::fs::remove_file(dir.join("po.pdf")).unwrap();
+            let forward = super::build_reply_draft(conn, message, "forward")?.expect("draft");
+            let expected = LeftOut {
+                original: false,
+                files: vec!["PO 4411.pdf".into()],
+            };
+            assert_eq!(left_out(conn, forward.id)?, Some(expected));
+            conn.execute_batch("DELETE FROM attachments; UPDATE messages SET body_state = 0")?;
+            let forward = super::build_reply_draft(conn, message, "forward")?.expect("draft");
+            assert!(left_out(conn, forward.id)?.expect("noted").original);
             Ok(())
         })
         .unwrap();

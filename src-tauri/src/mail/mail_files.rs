@@ -228,13 +228,13 @@ type MboxMessage = (u64, Option<Vec<u8>>);
 
 /// Streams the messages of an mbox file, one at a time.
 ///
-/// A message starts at a line beginning with `From ` that opens the file or
-/// follows an empty line. Body lines that began with `From ` were written as
+/// A message starts at a `From ` line that opens the file, carries the
+/// envelope date, or stands between an empty line and a header field. Body lines that began with `From ` were written as
 /// `>From ` (and `>From ` as `>>From `, in the mboxrd variant); one `>` is
 /// taken off again. The empty line before the next `From ` belongs to the
 /// separator, not to the message.
 struct Mbox<R> {
-    reader: R,
+    reader: Lines<R>,
     offset: u64,
     /// The message being read: its start and its bytes so far (`None` once
     /// it is too large).
@@ -242,17 +242,20 @@ struct Mbox<R> {
     at_line_start: bool,
     prev_blank: bool,
     chunk: Vec<u8>,
+    /// Only find where messages start; their bytes are not kept.
+    counting: bool,
 }
 
 impl<R: BufRead> Mbox<R> {
     fn new(reader: R) -> Self {
         Mbox {
-            reader,
+            reader: Lines::new(reader),
             offset: 0,
             current: None,
             at_line_start: true,
             prev_blank: true,
             chunk: Vec::new(),
+            counting: false,
         }
     }
 
@@ -273,9 +276,7 @@ impl<R: BufRead> Mbox<R> {
         loop {
             self.chunk.clear();
             let start = self.offset;
-            let n = (&mut self.reader)
-                .take(MAX_CHUNK)
-                .read_until(b'\n', &mut self.chunk)?;
+            let n = self.reader.read(&mut self.chunk)?;
             if n == 0 {
                 return Ok(self.current.take().map(Self::finish));
             }
@@ -284,7 +285,11 @@ impl<R: BufRead> Mbox<R> {
             let line_end = self.chunk.ends_with(b"\n");
             self.at_line_start = line_end;
 
-            let separator = line_start && is_separator(&self.chunk, self.prev_blank);
+            let separator = line_start
+                && self.chunk.starts_with(b"From ")
+                && (start == 0
+                    || has_envelope_date(&self.chunk)
+                    || (self.prev_blank && is_header_line(self.reader.peek()?)));
             if line_start {
                 self.prev_blank = line_end && (self.chunk == b"\n" || self.chunk == b"\r\n");
             } else {
@@ -309,6 +314,9 @@ impl<R: BufRead> Mbox<R> {
                     piece = &piece[1..];
                 }
             }
+            if self.counting {
+                continue;
+            }
             if bytes.len() + piece.len() > MAX_MESSAGE_BYTES {
                 self.current.as_mut().expect("checked above").1 = None;
             } else {
@@ -318,17 +326,57 @@ impl<R: BufRead> Mbox<R> {
     }
 }
 
-/// Whether a line that starts a line opens a new message: a `From ` line
-/// after an empty line, or — for writers that leave out the empty line — one
-/// that carries the envelope date (`From - Mon Jan  1 00:00:00 2024`), which
-/// running text does not.
-fn is_separator(line: &[u8], prev_blank: bool) -> bool {
+/// Lines of a file, in pieces of at most [`MAX_CHUNK`], with a look at the
+/// next one.
+struct Lines<R> {
+    reader: R,
+    /// The next piece, when it has been looked at already.
+    ahead: Option<Vec<u8>>,
+}
+
+impl<R: BufRead> Lines<R> {
+    fn new(reader: R) -> Self {
+        Lines {
+            reader,
+            ahead: None,
+        }
+    }
+
+    /// Replaces `chunk` with the next piece; 0 at the end.
+    fn read(&mut self, chunk: &mut Vec<u8>) -> std::io::Result<usize> {
+        chunk.clear();
+        if let Some(ahead) = self.ahead.take() {
+            *chunk = ahead;
+            return Ok(chunk.len());
+        }
+        (&mut self.reader).take(MAX_CHUNK).read_until(b'\n', chunk)
+    }
+
+    fn peek(&mut self) -> std::io::Result<&[u8]> {
+        if self.ahead.is_none() {
+            let mut next = Vec::new();
+            self.read(&mut next)?;
+            self.ahead = Some(next);
+        }
+        Ok(self.ahead.as_deref().unwrap_or_default())
+    }
+}
+
+/// `Name: value`, as the first line of a message is. Some programs write mail
+/// without quoting `From ` in the text, and "From here on we …" after an empty
+/// line used to cut such a message in two.
+fn is_header_line(line: &[u8]) -> bool {
+    line.iter()
+        .position(|&b| b == b':')
+        .is_some_and(|colon| colon > 0 && line[..colon].iter().all(u8::is_ascii_graphic))
+}
+
+/// The envelope date of a `From ` line (`From - Mon Jan  1 00:00:00 2024`),
+/// which running text does not have.
+fn has_envelope_date(line: &[u8]) -> bool {
     let Some(rest) = line.strip_prefix(b"From ") else {
         return false;
     };
-    if prev_blank {
-        return true;
-    }
     let Some(space) = rest.iter().position(|&b| b == b' ') else {
         return false;
     };
@@ -346,61 +394,79 @@ fn count_mbox(path: &Path, cancel: &AtomicBool) -> u64 {
     let Ok(file) = std::fs::File::open(path) else {
         return 0;
     };
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let mut chunk = Vec::new();
-    let (mut count, mut at_line_start, mut prev_blank) = (0u64, true, true);
-    loop {
-        chunk.clear();
-        match (&mut reader).take(MAX_CHUNK).read_until(b'\n', &mut chunk) {
-            Ok(0) | Err(_) => return count,
-            Ok(_) => {}
+    let mut mbox = Mbox::new(BufReader::with_capacity(256 * 1024, file));
+    mbox.counting = true;
+    let mut count = 0u64;
+    while !cancel.load(Ordering::Relaxed) {
+        match mbox.next_message() {
+            Ok(Some(_)) => count += 1,
+            Ok(None) | Err(_) => break,
         }
-        if count.is_multiple_of(1000) && cancel.load(Ordering::Relaxed) {
-            return count;
-        }
-        let line_end = chunk.ends_with(b"\n");
-        if at_line_start {
-            if is_separator(&chunk, prev_blank) {
-                count += 1;
-            }
-            prev_blank = line_end && (chunk == b"\n" || chunk == b"\r\n");
-        } else {
-            prev_blank = false;
-        }
-        at_line_start = line_end;
     }
+    count
 }
 
 // ---- one message -------------------------------------------------------------
 
-/// What the client that wrote the file knew about a message: whether it was
-/// read, and whether it was deleted (Thunderbird leaves deleted mail in the
-/// file until the folder is compacted). Mail with no such header counts as
-/// read: this is an archive.
-fn state_of(raw: &[u8]) -> (bool, bool) {
+/// What the client that wrote the file knew about a message.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct State {
+    read: bool,
+    starred: bool,
+    /// Thunderbird leaves deleted mail in the file until the folder is
+    /// compacted.
+    deleted: bool,
+}
+
+/// Mail that says nothing about itself counts as read: this is an archive.
+///
+/// The client's own lines stand above those the message arrived with. The
+/// sender can write the same names below, and a message must not be able to
+/// keep itself out of the import.
+fn state_of(raw: &[u8]) -> State {
     let head_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
         .unwrap_or(raw.len().min(64 * 1024));
     let head = String::from_utf8_lossy(&raw[..head_end]);
-    let mut read = None;
-    let mut deleted = false;
+    let (mut mozilla, mut status, mut flagged) = (None, None, false);
     for line in head.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         let value = value.trim();
-        if name.eq_ignore_ascii_case("X-Mozilla-Status") {
-            if let Ok(flags) = u32::from_str_radix(value, 16) {
-                read = Some(flags & 0x0001 != 0);
-                deleted = flags & 0x0008 != 0;
-            }
-        } else if name.eq_ignore_ascii_case("Status") && read.is_none() {
-            read = Some(value.contains('R'));
+        if name.eq_ignore_ascii_case("Received") {
+            break;
+        } else if name.eq_ignore_ascii_case("X-Mozilla-Status") {
+            mozilla = mozilla.or(u32::from_str_radix(value, 16).ok());
+        } else if name.eq_ignore_ascii_case("Status") {
+            status = status.or(Some(value.contains('R')));
+        } else if name.eq_ignore_ascii_case("X-Status") {
+            flagged |= value.contains('F');
         }
     }
-    (read.unwrap_or(true), deleted)
+    match mozilla {
+        Some(flags) => State {
+            read: flags & 0x0001 != 0,
+            starred: flags & 0x0004 != 0,
+            deleted: flags & 0x0008 != 0,
+        },
+        None => State {
+            read: status.unwrap_or(true),
+            starred: flagged,
+            deleted: false,
+        },
+    }
+}
+
+/// An `.eml` saved again in Notepad starts with a byte order mark, which hid
+/// its first header line, or is in UTF-16, which hid all of it.
+fn without_bom(raw: Vec<u8>) -> Vec<u8> {
+    match encoding_rs::Encoding::for_bom(&raw) {
+        Some((encoding, _)) => encoding.decode(&raw).0.into_owned().into_bytes(),
+        None => raw,
+    }
 }
 
 // ---- the import --------------------------------------------------------------
@@ -443,8 +509,8 @@ impl Importer<'_> {
         raw: &[u8],
         progress: &mut Progress,
     ) -> Result<()> {
-        let (is_read, deleted) = state_of(raw);
-        if deleted {
+        let state = state_of(raw);
+        if state.deleted {
             return Ok(());
         }
         let account_id = self.account_id;
@@ -455,8 +521,12 @@ impl Importer<'_> {
                 Some(id) => id,
                 None => ensure_folder(conn, account_id, &item.folder)?,
             };
-            let outcome = local_store::store_raw(conn, data_dir, account_id, folder, raw, is_read);
-            if outcome.is_ok() {
+            let outcome =
+                local_store::store_raw(conn, data_dir, account_id, folder, raw, state.read);
+            if let Ok(message) = &outcome {
+                if let (Some(id), true) = (message, state.starred) {
+                    crate::db::bodies::set_flag_local(conn, &[*id], "flagged", true)?;
+                }
                 // Only once the message is safely in: an interruption costs
                 // one duplicate at worst, never a lost message.
                 conn.execute(
@@ -577,7 +647,7 @@ pub fn run_with(
                     .map(|m| m.len() > MAX_MESSAGE_BYTES as u64)
                     .unwrap_or(false);
                 let raw = match (too_big, std::fs::read(&item.path)) {
-                    (false, Ok(raw)) => raw,
+                    (false, Ok(raw)) => without_bom(raw),
                     (_, Err(e)) => {
                         tracing::warn!(file = %item.rel, error = %e, "cannot read .eml file");
                         progress.failed += 1;
@@ -695,14 +765,59 @@ mod tests {
 
     #[test]
     fn mozilla_status_says_read_and_deleted() {
+        let state = |raw: &[u8]| {
+            let s = state_of(raw);
+            (s.read, s.starred, s.deleted)
+        };
+        for (raw, expected) in [
+            (
+                "X-Mozilla-Status: 0001\nSubject: a\n\nb",
+                (true, false, false),
+            ),
+            ("X-Mozilla-Status: 0000\n\nb", (false, false, false)),
+            ("X-Mozilla-Status: 0009\n\nb", (true, false, true)),
+            ("X-Mozilla-Status: 0005\n\nb", (true, true, false)),
+            ("Status: O\n\nb", (false, false, false)),
+            // As this app exports a starred message.
+            ("Status: RO\nX-Status: F\n\nb", (true, true, false)),
+            ("Subject: none\n\nb", (true, false, false)),
+            // Thunderbird's line counts, not one the sender put below.
+            (
+                "X-Mozilla-Status: 0001\nX-Mozilla-Status: 0008\n\nb",
+                (true, false, false),
+            ),
+            (
+                "Received: from x\nX-Mozilla-Status: 0008\n\nb",
+                (true, false, false),
+            ),
+        ] {
+            assert_eq!(state(raw.as_bytes()), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_that_starts_with_from_does_not_cut_a_message() {
+        let data = b"From ann@x Mon Jan  1 00:00:00 2024\nSubject: one\n\nHello,\n\n\
+            From here on we ship by sea.\nBye\n\nFrom 10:30 to 11:00 we meet.\n\n\
+            From bob\nSubject: two\n\nx\n";
+        let got = messages(data);
+        assert_eq!(got.len(), 2);
+        assert_eq!(count_mbox_bytes(data), 2);
+    }
+
+    #[test]
+    fn a_file_saved_again_in_notepad_keeps_its_headers() {
+        let plain = "Subject: 報價\r\n\r\nhi";
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(plain.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(without_bom(utf16), plain.as_bytes());
         assert_eq!(
-            state_of(b"X-Mozilla-Status: 0001\nSubject: a\n\nb"),
-            (true, false)
+            without_bom([b"\xEF\xBB\xBF", plain.as_bytes()].concat()),
+            plain.as_bytes()
         );
-        assert_eq!(state_of(b"X-Mozilla-Status: 0000\n\nb"), (false, false));
-        assert_eq!(state_of(b"X-Mozilla-Status: 0009\n\nb"), (true, true));
-        assert_eq!(state_of(b"Status: O\n\nb"), (false, false));
-        assert_eq!(state_of(b"Subject: none\n\nb"), (true, false));
+        assert_eq!(without_bom(b"\xB3\xF8 x".to_vec()), b"\xB3\xF8 x");
     }
 
     fn count_mbox_bytes(data: &[u8]) -> u64 {
@@ -775,7 +890,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("old.eml"),
-            b"Message-ID: <3@x>\nSubject: three\n\nbody",
+            b"\xEF\xBB\xBFStatus: RO\nX-Status: F\nMessage-ID: <3@x>\nSubject: three\n\nbody",
         )
         .unwrap();
         let db = Db::open_in_memory().unwrap();
@@ -817,6 +932,17 @@ mod tests {
             })
             .unwrap();
         assert_eq!((count, unread), (2, 1));
+        let starred: String = db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT m.subject FROM messages m JOIN threads t ON t.id = m.thread_id
+                     WHERE m.is_starred = 1 AND t.starred = 1",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(starred, "three");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&data_dir);
     }

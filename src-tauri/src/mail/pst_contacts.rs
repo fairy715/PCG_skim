@@ -112,7 +112,7 @@ fn utf16(bytes: &[u8]) -> String {
 
 fn text(value: Option<&PropertyValue>) -> Option<String> {
     let text = match value? {
-        PropertyValue::String8(v) => tnef::decode_string8(v.buffer(), 1252),
+        PropertyValue::String8(v) => tnef::decode_string8(v.buffer(), tnef::system_code_page()),
         PropertyValue::Unicode(v) => v.to_string(),
         _ => return None,
     };
@@ -124,7 +124,7 @@ fn texts(value: Option<&PropertyValue>) -> Vec<String> {
         Some(PropertyValue::MultipleUnicode(v)) => v.iter().map(|s| s.to_string()).collect(),
         Some(PropertyValue::MultipleString8(v)) => v
             .iter()
-            .map(|s| tnef::decode_string8(s.buffer(), 1252))
+            .map(|s| tnef::decode_string8(s.buffer(), tnef::system_code_page()))
             .collect(),
         other => text(other).into_iter().collect(),
     };
@@ -181,7 +181,7 @@ fn one_off(entry_id: &[u8]) -> Option<(String, String)> {
     } else {
         rest.split(|b| *b == 0)
             .take(3)
-            .map(|b| tnef::decode_string8(b, 1252))
+            .map(|b| tnef::decode_string8(b, tnef::system_code_page()))
             .collect()
     };
     let [name, _kind, address] = fields.as_slice() else {

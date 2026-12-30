@@ -439,6 +439,30 @@ pub(crate) fn decode_string8(bytes: &[u8], codepage: u32) -> String {
     text.into_owned()
 }
 
+/// Decode an 8-bit string that is in one of `pages`: the first it is valid
+/// in, or the first of all.
+pub(crate) fn decode_in_one_of(bytes: &[u8], pages: &[u32]) -> String {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    let valid = pages.iter().find(|page| {
+        let encoding = encoding_for(**page);
+        encoding
+            .decode_without_bom_handling_and_without_replacement(&bytes[..end])
+            .is_some()
+    });
+    decode_string8(bytes, *valid.or(pages.first()).unwrap_or(&1252))
+}
+
+/// The code page programs without Unicode use on this computer. Text from an
+/// old Outlook that does not name its own is in this one: the file is usually
+/// opened where, or in the country where, it was written.
+pub(crate) fn system_code_page() -> u32 {
+    #[cfg(windows)]
+    // SAFETY: takes nothing and cannot fail.
+    return unsafe { windows::Win32::Globalization::GetACP() };
+    #[cfg(not(windows))]
+    1252
+}
+
 fn encoding_for(codepage: u32) -> &'static encoding_rs::Encoding {
     use encoding_rs::*;
     match codepage {
@@ -618,6 +642,19 @@ mod tests {
         assert_eq!(a.filename.as_deref(), Some("Quarterly report.xlsx"));
         assert_eq!(a.mime_type.as_deref(), Some("application/vnd.ms-excel"));
         assert_eq!(a.content_id.as_deref(), Some("img1@host"));
+    }
+
+    #[test]
+    fn text_is_read_in_the_code_page_it_is_valid_in() {
+        let (big5, _, _) = encoding_rs::BIG5.encode("寄件備份");
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("受信トレイ");
+        assert_eq!(decode_in_one_of(&big5, &[950, 65001]), "寄件備份");
+        // The first one named is wrong for it.
+        assert_eq!(decode_in_one_of(&big5, &[65001, 950]), "寄件備份");
+        assert_eq!(decode_in_one_of(&sjis, &[65001, 932]), "受信トレイ");
+        assert_eq!(decode_in_one_of(b"Inbox\0junk", &[950, 950]), "Inbox");
+        // Valid in none: the first, with marks where it does not fit.
+        assert!(decode_in_one_of(b"\xFF\xFFa", &[950, 65001]).ends_with('a'));
     }
 
     #[test]

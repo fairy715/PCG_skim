@@ -221,9 +221,12 @@ struct PstFolder {
     folder: Rc<dyn Folder>,
 }
 
-fn text_of(value: Option<&PropertyValue>, codepage: u32) -> Option<String> {
+/// The code pages an 8-bit text may be in, likeliest first.
+type Pages = [u32; 2];
+
+fn text_of(value: Option<&PropertyValue>, pages: Pages) -> Option<String> {
     let text = match value? {
-        PropertyValue::String8(v) => tnef::decode_string8(v.buffer(), codepage),
+        PropertyValue::String8(v) => tnef::decode_in_one_of(v.buffer(), &pages),
         PropertyValue::Unicode(v) => v.to_string(),
         _ => return None,
     };
@@ -331,6 +334,9 @@ impl Walk<'_> {
         let Some(table) = parent.hierarchy_table() else {
             return Ok(true);
         };
+        // Not `display_name()` below: it reads an old file's names as Latin-1,
+        // and 收件匣 is then neither legible nor known as the inbox.
+        let ansi = [tnef::system_code_page(); 2];
         let mut children: Vec<(String, Rc<dyn Folder>)> = Vec::new();
         for row in table.rows_matrix() {
             let id = u32::from(row.id());
@@ -344,7 +350,7 @@ impl Walk<'_> {
             let Ok(folder) = self.source.folder(NodeId::from(id)) else {
                 continue;
             };
-            let name = folder.properties().display_name().unwrap_or_default();
+            let name = text_of(folder.properties().get(PR_DISPLAY_NAME), ansi).unwrap_or_default();
             // "/" is the path separator in the sidebar.
             let name = name.trim().replace('/', "-");
             if !name.is_empty() {
@@ -353,7 +359,7 @@ impl Walk<'_> {
         }
         children.sort_by_key(|(name, _)| name.to_lowercase());
         for (name, folder) in children {
-            let class = text_of(folder.properties().get(PR_CONTAINER_CLASS), 1252);
+            let class = text_of(folder.properties().get(PR_CONTAINER_CLASS), ansi);
             let mut child_path = path.to_vec();
             child_path.push(name);
             if is_mail_folder(class.as_deref()) {
@@ -405,7 +411,7 @@ fn addr_candidate<'a>(candidates: impl IntoIterator<Item = Option<&'a String>>) 
         .map(|a| a.trim().to_string())
 }
 
-fn recipients(message: &dyn Message, codepage: u32) -> (Vec<Address>, Vec<Address>) {
+fn recipients(message: &dyn Message, pages: Pages) -> (Vec<Address>, Vec<Address>) {
     let (mut to, mut cc) = (Vec::new(), Vec::new());
     let Some(table) = message.recipient_table() else {
         return (to, cc);
@@ -427,9 +433,9 @@ fn recipients(message: &dyn Message, codepage: u32) -> (Vec<Address>, Vec<Addres
                 }
             }
         }
-        let name = text_of(props.get(&PR_DISPLAY_NAME), codepage);
-        let smtp = text_of(props.get(&PR_SMTP_ADDRESS), codepage);
-        let email = text_of(props.get(&PR_EMAIL_ADDRESS), codepage);
+        let name = text_of(props.get(&PR_DISPLAY_NAME), pages);
+        let smtp = text_of(props.get(&PR_SMTP_ADDRESS), pages);
+        let email = text_of(props.get(&PR_EMAIL_ADDRESS), pages);
         let Some(addr) = addr_candidate([smtp.as_ref(), email.as_ref(), name.as_ref()]) else {
             continue;
         };
@@ -462,16 +468,16 @@ fn clean_subject(subject: String) -> String {
     }
 }
 
-fn html_body(value: Option<&PropertyValue>, codepage: u32) -> Option<String> {
+fn html_body(value: Option<&PropertyValue>, pages: Pages) -> Option<String> {
     let html = match value? {
         PropertyValue::Binary(v) => {
             let bytes = v.buffer();
             match std::str::from_utf8(bytes) {
                 Ok(s) => s.to_string(),
-                Err(_) => tnef::decode_string8(bytes, codepage),
+                Err(_) => tnef::decode_in_one_of(bytes, &pages),
             }
         }
-        other => return text_of(Some(other), codepage),
+        other => return text_of(Some(other), pages),
     };
     let html = html.trim_end_matches('\0').to_string();
     Some(html).filter(|h| !h.trim().is_empty())
@@ -485,11 +491,14 @@ fn convert(
     folder_id: i64,
 ) -> (NewMessage, ParsedBody) {
     let props = message.properties();
-    let codepage = int_of(props.get(PR_INTERNET_CPID))
-        .or_else(|| int_of(props.get(PR_MESSAGE_CODEPAGE)))
-        .and_then(|cp| u32::try_from(cp).ok())
-        .unwrap_or(1252);
-    let text = |id: u16| text_of(props.get(id), codepage);
+    let page = |id: u16| int_of(props.get(id)).and_then(|cp| u32::try_from(cp).ok());
+    let (own, internet) = (page(PR_MESSAGE_CODEPAGE), page(PR_INTERNET_CPID));
+    // Outlook's own texts are in the code page of the computer; the HTML is
+    // as it came, in the one the sender's program chose.
+    let in_mapi = own.or(internet).unwrap_or_else(tnef::system_code_page);
+    let on_the_net = internet.unwrap_or(in_mapi);
+    let pages = [in_mapi, on_the_net];
+    let text = |id: u16| text_of(props.get(id), pages);
 
     let flags = int_of(props.get(PR_MESSAGE_FLAGS)).unwrap_or(0);
     let is_read = flags & MSGFLAG_READ != 0;
@@ -543,7 +552,7 @@ fn convert(
         }
     }
     if msg.to_addrs.is_empty() && msg.cc_addrs.is_empty() {
-        (msg.to_addrs, msg.cc_addrs) = recipients(message, codepage);
+        (msg.to_addrs, msg.cc_addrs) = recipients(message, pages);
     }
     if msg.message_id.is_none() {
         msg.message_id = text(PR_INTERNET_MESSAGE_ID).map(|id| bracketed(&id));
@@ -557,7 +566,7 @@ fn convert(
             .unwrap_or_default();
     }
 
-    let html = html_body(props.get(PR_HTML), codepage);
+    let html = html_body(props.get(PR_HTML), [on_the_net, in_mapi]);
     let body_text = text(PR_BODY).or_else(|| html.as_deref().map(parse::html_to_text));
     let snippet = body_text
         .as_deref()
@@ -573,12 +582,12 @@ fn convert(
                 return None;
             };
             let p = a.properties();
-            let name = text_of(p.get(PR_ATTACH_LONG_FILENAME), codepage)
-                .or_else(|| text_of(p.get(PR_ATTACH_FILENAME), codepage));
-            let content_id = text_of(p.get(PR_ATTACH_CONTENT_ID), codepage)
+            let name = text_of(p.get(PR_ATTACH_LONG_FILENAME), pages)
+                .or_else(|| text_of(p.get(PR_ATTACH_FILENAME), pages));
+            let content_id = text_of(p.get(PR_ATTACH_CONTENT_ID), pages)
                 .map(|c| c.trim_matches(['<', '>', ' ']).to_string())
                 .filter(|c| !c.is_empty());
-            let mime_type = text_of(p.get(PR_ATTACH_MIME_TAG), codepage);
+            let mime_type = text_of(p.get(PR_ATTACH_MIME_TAG), pages);
             Some(ParsedAttachment {
                 filename: name,
                 size: data.buffer().len() as i64,

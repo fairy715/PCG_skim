@@ -148,6 +148,51 @@ pub fn store_raw(
     Ok(stored)
 }
 
+/// The message `raw` is, if this account has it already: the same Message-ID
+/// and the same length. Not one the user wrote — a letter to oneself is both
+/// sent and received.
+pub fn same_message(
+    conn: &Connection,
+    account_id: &str,
+    raw: &[u8],
+) -> rusqlite::Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    let Some(id) = crate::db::follow_ups::message_id_of(raw) else {
+        return Ok(None);
+    };
+    conn.query_row(
+        "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+         WHERE m.account_id = ?1 AND m.message_id = ?2 AND m.size = ?3
+           AND COALESCE(f.role, '') NOT IN ('sent', 'drafts') AND m.body_state <> 0
+         LIMIT 1",
+        params![account_id, id, raw.len() as i64],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Remove what is left of messages the app was closed on while it stored them:
+/// a row without its text, which nothing would ever fill. The message itself
+/// was not marked as downloaded, and comes again whole.
+pub fn remove_ghosts(
+    conn: &mut Connection,
+    data_dir: &Path,
+    account_id: &str,
+) -> rusqlite::Result<()> {
+    let ghosts: Vec<i64> = conn
+        .prepare("SELECT id FROM messages WHERE account_id = ?1 AND body_state = 0")?
+        .query_map([account_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if ghosts.is_empty() {
+        return Ok(());
+    }
+    bodies::remove_messages_local(conn, &ghosts)?;
+    for id in ghosts {
+        let _ = std::fs::remove_dir_all(data_dir.join("attachments").join(id.to_string()));
+    }
+    Ok(())
+}
+
 /// Write one already-parsed message into a local folder. `msg.account_id` and
 /// `msg.folder_id` say where; its `uid` is assigned here. This is the entry
 /// point for sources that are not RFC 822 to begin with (a PST import builds
@@ -497,6 +542,46 @@ Date: Tue, 03 Mar 2026 10:00:00 +0000\r\n\r\nFirst line of the body.\r\n";
         })
         .unwrap();
         db
+    }
+
+    #[test]
+    fn a_message_is_known_again_and_a_half_stored_one_is_cleared_away() {
+        let db = db_with_account("pop3");
+        let dir = std::env::temp_dir().join(format!("skim-ghost-{}", std::process::id()));
+        let whole = store(&db, &dir, folder(&db, "inbox"));
+        db.with(|conn| {
+            assert_eq!(same_message(conn, "acc", RAW)?, Some(whole));
+            assert_eq!(same_message(conn, "other", RAW)?, None);
+            let longer = [RAW, b"With a footer the list put on.\r\n"].concat();
+            assert_eq!(same_message(conn, "acc", &longer)?, None);
+            assert_eq!(same_message(conn, "acc", b"Subject: no id\r\n\r\nx")?, None);
+            // The app was closed before the text was written.
+            conn.execute("UPDATE messages SET body_state = 0", [])?;
+            assert_eq!(
+                same_message(conn, "acc", RAW)?,
+                None,
+                "it has to come again"
+            );
+            remove_ghosts(conn, &dir, "other")?;
+            assert_eq!(count(conn), 1);
+            remove_ghosts(conn, &dir, "acc")?;
+            assert_eq!(count(conn), 0);
+            Ok(())
+        })
+        .unwrap();
+        // A letter to oneself is sent and received.
+        store(&db, &dir, folder(&db, "sent"));
+        db.with(|conn| {
+            assert_eq!(same_message(conn, "acc", RAW)?, None);
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap()
     }
 
     #[test]

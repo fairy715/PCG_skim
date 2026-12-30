@@ -352,25 +352,44 @@ pub fn parse_body(raw: &[u8]) -> ParsedBody {
     }
 }
 
+/// The pieces with `between` in between; `None` when there are none.
+fn joined<'a>(
+    pieces: impl Iterator<Item = std::borrow::Cow<'a, str>>,
+    between: &str,
+) -> Option<String> {
+    pieces.map(|p| p.into_owned()).reduce(|mut all, piece| {
+        all.push_str(between);
+        all.push_str(&piece);
+        all
+    })
+}
+
 fn extract_body(parsed: &mail_parser::Message<'_>) -> ParsedBody {
-    let html = parsed.body_html(0).map(|s| s.to_string());
+    // All of the parts the message is to be read as, one after the other: text
+    // below an attachment (Apple Mail), or a footer a gateway put on.
+    let html = joined(
+        (0..parsed.html_body.len()).filter_map(|i| parsed.body_html(i)),
+        "\n<br>\n",
+    );
     // `body_text` falls back to converting the HTML part, and that conversion
     // already skips `<style>` — CSS arriving through it is CSS the message
     // deliberately shows, so only the sender's own text part is cleaned.
-    let own_text_part = matches!(
-        parsed.text_part(0).map(|p| &p.body),
-        Some(PartType::Text(_))
-    );
-    let text = parsed
-        .body_text(0)
-        .map(|s| {
-            if own_text_part {
-                strip_css(&s)
+    let text = joined(
+        (0..parsed.text_body.len()).filter_map(|i| {
+            let own_text_part = matches!(
+                parsed.text_part(i as u32).map(|p| &p.body),
+                Some(PartType::Text(_))
+            );
+            let text = parsed.body_text(i)?;
+            Some(if own_text_part {
+                strip_css(&text).into()
             } else {
-                s.into_owned()
-            }
-        })
-        .or_else(|| html.as_deref().map(html_to_text));
+                text
+            })
+        }),
+        "\n\n",
+    )
+    .or_else(|| html.as_deref().map(html_to_text));
 
     let snippet = text.as_deref().map(make_snippet).unwrap_or_default();
 
@@ -927,6 +946,43 @@ mod tests {
              Original-Message-ID: <po-1@pci.co.id>\r\n\
              Disposition: {disposition}\r\n\r\n--b1--\r\n"
         )
+    }
+
+    #[test]
+    fn text_below_an_attachment_is_part_of_the_message() {
+        let mixed = |parts: &str| {
+            let raw = format!(
+                "From: a@x.com\r\nMIME-Version: 1.0\r\n\
+                 Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n{parts}--b--\r\n"
+            );
+            parse_body(raw.as_bytes())
+        };
+        let file = "--b\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\n\
+                    Content-Disposition: attachment; filename=\"a.pdf\"\r\n\r\n%PDF\r\n";
+        let plain = |t: &str| format!("--b\r\nContent-Type: text/plain\r\n\r\n{t}\r\n");
+        let body = mixed(&format!("{}{file}{}", plain("Part one"), plain("Part two")));
+        let text = body.text.unwrap();
+        assert!(
+            text.contains("Part one") && text.contains("Part two"),
+            "{text}"
+        );
+        assert!(body.html.unwrap_or_default().contains("Part two"));
+        assert_eq!(body.attachments.len(), 1);
+
+        // HTML with a plain footer put on by a gateway.
+        let html = "--b\r\nContent-Type: text/html\r\n\r\n<p>Dear all</p>\r\n";
+        let body = mixed(&format!("{html}{}", plain("Disclaimer")));
+        let shown = body.html.unwrap();
+        assert!(
+            shown.contains("<p>Dear all</p>") && shown.contains("Disclaimer"),
+            "{shown}"
+        );
+        // A file that happens to be text is still a file.
+        let notes = "--b\r\nContent-Type: text/plain; name=\"notes.txt\"\r\n\
+                     Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\nsecret\r\n";
+        let body = mixed(&format!("{}{notes}", plain("See file")));
+        assert!(!body.text.unwrap().contains("secret"));
+        assert_eq!(body.attachments.len(), 1);
     }
 
     #[test]

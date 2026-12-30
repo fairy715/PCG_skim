@@ -22,6 +22,8 @@ use crate::mail::{imap_client, local_store, pop3_client, sent, smtp};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
@@ -329,6 +331,8 @@ struct Engine {
     /// Access token and its expiry, for a Microsoft 365 mailbox signed in
     /// with OAuth; the password accounts never fill it.
     oauth_token: Option<(String, i64)>,
+    /// The account is being taken over by another engine, or is gone.
+    stopping: Arc<AtomicBool>,
 }
 
 /// Outcome of one download pass.
@@ -378,6 +382,60 @@ async fn give_up_later(db: &Db, account_id: &str, uidl: &str, weight: i64) {
         Ok(false) => {}
         Err(e) => tracing::warn!(error = %e, "cannot record a POP3 failure"),
     }
+}
+
+/// A failure to store that says nothing about the message.
+fn is_about_the_computer(e: &SkimError) -> bool {
+    use rusqlite::ErrorCode::{
+        CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, ReadOnly, SystemIoFailure,
+    };
+    match e {
+        SkimError::Io(_) => true,
+        SkimError::Db(e) => matches!(
+            e.sqlite_error_code(),
+            Some(
+                DiskFull | DatabaseBusy | DatabaseLocked | ReadOnly | CannotOpen | SystemIoFailure
+            )
+        ),
+        _ => false,
+    }
+}
+
+/// Of messages just stored, `(number on the server, row)`, the numbers of
+/// those that would survive a power cut now. Only these may be removed from
+/// the server at once: Windows and the database both write to the disk later.
+/// The others go with the next pass.
+async fn on_disk(db: &Db, fetched: Vec<(u32, i64)>) -> Vec<u32> {
+    if fetched.is_empty() {
+        return Vec::new();
+    }
+    db.call(move |conn| {
+        let mut files = conn.prepare(
+            "SELECT cache_path FROM attachments
+             WHERE message_id = ?1 AND cache_path IS NOT NULL",
+        )?;
+        let mut safe = Vec::new();
+        for (number, pk) in fetched {
+            let paths: Vec<String> = files
+                .query_map([pk], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let flushed = paths.iter().all(|path| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .and_then(|f| f.sync_all())
+                    .is_ok()
+            });
+            if flushed {
+                safe.push(number);
+            }
+        }
+        // Flushes the log; the first column says whether something was in the way.
+        let busy: bool = conn.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| r.get(0))?;
+        Ok(if busy { Vec::new() } else { safe })
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// What a pass needs to know before it starts.
@@ -459,14 +517,14 @@ async fn local_state(db: &Db, account_id: &str) -> Result<LocalState> {
 /// One download pass: log in, list the maildrop, fetch up to `batch` messages
 /// not seen before into the local inbox, log out. Independent of the app
 /// window, so it can run against a real server in a test. `progress` gets
-/// `(inbox, done, total)` after each message.
+/// `(inbox, done, total)` after each message, and says whether to go on.
 pub async fn download_pass(
     db: &Db,
     data_dir: &std::path::Path,
     account: &Account,
     credentials: &imap_client::Credentials,
     batch: usize,
-    progress: impl FnMut(i64, usize, usize),
+    progress: impl FnMut(i64, usize, usize) -> bool,
 ) -> std::result::Result<Pass, PartialPass> {
     let state = local_state(db, &account.id).await?;
     let session = pop3_client::login_with(
@@ -487,7 +545,7 @@ async fn signed_in_pass<S: pop3_client::Stream>(
     mut session: pop3_client::Pop3<S>,
     state: LocalState,
     batch: usize,
-    mut progress: impl FnMut(i64, usize, usize),
+    mut progress: impl FnMut(i64, usize, usize) -> bool,
 ) -> std::result::Result<Pass, PartialPass> {
     let LocalState {
         inbox,
@@ -536,24 +594,23 @@ async fn signed_in_pass<S: pop3_client::Stream>(
         let uidl = entry.uidl.clone();
         let outcome = db
             .call(move |conn| {
-                let pk = match local_store::store_raw(
-                    conn,
-                    &data_dir,
-                    &account_id,
-                    inbox,
-                    &raw,
-                    false,
-                ) {
-                    Ok(pk) => pk,
+                // The server may have numbered its mail anew (a move to another
+                // machine): what is here already is not new for that.
+                let pk = match local_store::same_message(conn, &account_id, &raw)? {
+                    Some(pk) => Ok((pk, false)),
+                    None => {
+                        local_store::store_raw(conn, &data_dir, &account_id, inbox, &raw, false)
+                            .map(|pk| (pk.unwrap_or(0), true))
+                    }
+                };
+                let (pk, new) = match pk {
+                    Ok(stored) => stored,
                     Err(e) => return Ok(Err(e)),
                 };
                 // Recorded only once the message is safely stored: a crash
                 // in between costs one duplicate, never a lost message.
                 // The server's copy stays for good when a file is missing here.
-                let incomplete = match pk {
-                    Some(pk) => crate::db::bodies::has_unwritten_files(conn, pk)?,
-                    None => false,
-                };
+                let incomplete = crate::db::bodies::has_unwritten_files(conn, pk)?;
                 conn.execute(
                     "INSERT OR IGNORE INTO pop3_seen (account_id, uidl, seen_at, given_up)
                      VALUES (?1, ?2, ?3, ?4)",
@@ -563,15 +620,23 @@ async fn signed_in_pass<S: pop3_client::Stream>(
                     "DELETE FROM pop3_failed WHERE account_id = ?1 AND uidl = ?2",
                     rusqlite::params![account_id, uidl],
                 )?;
-                Ok(Ok((pk, incomplete)))
+                Ok(Ok((pk, new, incomplete)))
             })
             .await;
         match outcome {
-            Ok(Ok((pk, incomplete))) => {
-                stored.extend(pk);
-                if !incomplete {
-                    fetched.push(entry.number);
+            Ok(Ok((pk, new, incomplete))) => {
+                if new && pk != 0 {
+                    stored.push(pk);
                 }
+                if !incomplete {
+                    fetched.push((entry.number, pk));
+                }
+            }
+            // The disk is full, or the database cannot be written: nothing the
+            // message can help, and no other would fare better.
+            Ok(Err(e)) if is_about_the_computer(&e) => {
+                failure = Some(e);
+                break;
             }
             // This message would not store; the next one may. Keep going.
             Ok(Err(e)) => {
@@ -584,7 +649,17 @@ async fn signed_in_pass<S: pop3_client::Stream>(
                 break;
             }
         }
-        progress(inbox, done + 1, total);
+        if !progress(inbox, done + 1, total) {
+            // Leave the rest, and the server's mail, to whoever comes next.
+            session.quit().await;
+            return Ok(Pass {
+                inbox,
+                stored,
+                more: true,
+                initial_done,
+                removed: 0,
+            });
+        }
     }
     // Say in the inbox what was given up on. Whatever the server answers,
     // each is mentioned once; an error only ends the use of this connection.
@@ -635,7 +710,7 @@ async fn signed_in_pass<S: pop3_client::Stream>(
     if in_step {
         let mut due = expired_numbers(&listing, &expired);
         if keep_none {
-            due.extend(fetched);
+            due.extend(on_disk(db, fetched).await);
         }
         for number in due {
             if let Err(e) = session.dele(number).await {
@@ -705,6 +780,7 @@ impl Engine {
     async fn download(&mut self) -> Result<Pass> {
         let credentials = self.credentials().await?;
         let app = self.app.clone();
+        let stopping = self.stopping.clone();
         let pass = download_pass(
             &self.db,
             &self.data_dir,
@@ -716,6 +792,7 @@ impl Engine {
                     "sync:progress",
                     json!({ "folderId": inbox, "done": done, "total": total }),
                 );
+                !stopping.load(Ordering::Relaxed)
             },
         )
         .await;
@@ -743,6 +820,10 @@ impl Engine {
 
     /// One pass. Returns whether another should follow straight away.
     async fn run_sync(&mut self) -> bool {
+        let _turn = crate::mail::turn(&self.account.id).await;
+        if self.stopping.load(Ordering::Relaxed) {
+            return false;
+        }
         self.emit_status("syncing", None);
         let again = match self.download().await {
             Ok(pass) => {
@@ -764,10 +845,11 @@ impl Engine {
     // ---- offline op queue ----------------------------------------------
 
     async fn drain_ops(&mut self) {
+        let _turn = crate::mail::turn(&self.account.id).await;
         // The server mail goes out through could not be reached: whatever
         // needs it waits for the next drain, and only that.
         let mut held_up = false;
-        loop {
+        while !self.stopping.load(Ordering::Relaxed) {
             let account_id = self.account.id.clone();
             let next = match self
                 .db
@@ -1105,7 +1187,9 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
     let handle = SyncHandle {
         tx: tx.clone(),
         fetch_tx,
+        stopping: Default::default(),
     };
+    let stopping = handle.stopping.clone();
 
     // Bodies are stored with the message at download time, so there is never
     // anything to fetch on a click — just answer, so the caller doesn't wait.
@@ -1128,15 +1212,18 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
             account,
             data_dir,
             oauth_token: None,
+            stopping,
         };
         // Folders first, so a brand-new account has a sidebar before (and even
         // without) its first successful login.
         let account_id = engine.account.id.clone();
+        let data_dir = engine.data_dir.clone();
         let _ = engine
             .db
             .call(move |conn| {
                 ensure_schema(conn)?;
-                local_store::ensure_folders(conn, &account_id)
+                local_store::ensure_folders(conn, &account_id)?;
+                local_store::remove_ghosts(conn, &data_dir, &account_id)
             })
             .await;
         let _ = engine.app.emit("folders:updated", json!({}));
@@ -1353,6 +1440,101 @@ mod tests {
         pop3_client::Pop3::new(client)
     }
 
+    fn mailbox() -> (Db, Account) {
+        let db = Db::open_in_memory().unwrap();
+        let account = db
+            .with(|conn| {
+                ensure_schema(conn)?;
+                conn.execute(
+                    "INSERT INTO accounts (id, email, provider, imap_host, imap_port, smtp_host, created_at)
+                     VALUES ('acc', 'me@example.com', 'pop3', 'pop.example.com', 995, 'smtp.example.com', 0)",
+                    [],
+                )?;
+                db_accounts::get(conn, "acc")
+            })
+            .unwrap()
+            .unwrap();
+        (db, account)
+    }
+
+    #[tokio::test]
+    async fn mail_numbered_anew_is_not_downloaded_twice() {
+        let (db, account) = mailbox();
+        let dir = std::env::temp_dir().join(format!("skim-renumber-{}", std::process::id()));
+        let deleted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let maildrop = [
+            ("one", Drop::Fine),
+            ("two", Drop::Fine),
+            ("three", Drop::Fine),
+        ];
+        let run = |stop_after: usize| {
+            let (db, dir, account) = (db.clone(), dir.clone(), account.clone());
+            let session = session(&maildrop, &deleted);
+            async move {
+                let state = local_state(&db, "acc").await.unwrap();
+                signed_in_pass(&db, &dir, &account, session, state, 50, |_, done, _| {
+                    done < stop_after
+                })
+                .await
+                .unwrap()
+            }
+        };
+        // Told to stop after the first: it stops there, and says there is more.
+        let pass = run(1).await;
+        assert_eq!((pass.stored.len(), pass.more), (1, true));
+        let pass = run(99).await;
+        assert_eq!((pass.stored.len(), pass.more), (2, false));
+
+        // The same mailbox behind another name: its ids are forgotten.
+        let renamed = Account {
+            imap_host: "mail.example.com".into(),
+            ..account.clone()
+        };
+        db.with(|conn| db_accounts::update_servers(conn, &renamed))
+            .unwrap();
+        assert!(local_state(&db, "acc").await.unwrap().seen.is_empty());
+        let pass = run(99).await;
+        assert!(pass.stored.is_empty(), "all of it is here");
+        let state = local_state(&db, "acc").await.unwrap();
+        assert_eq!(state.seen.len(), 3);
+        // Saving the same settings forgets nothing.
+        db.with(|conn| db_accounts::update_servers(conn, &renamed))
+            .unwrap();
+        assert_eq!(local_state(&db, "acc").await.unwrap().seen.len(), 3);
+        assert!(deleted.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_disk_is_not_the_messages_fault() {
+        let sqlite = |code| {
+            SkimError::Db(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+        assert!(is_about_the_computer(&sqlite(rusqlite::ffi::SQLITE_FULL)));
+        assert!(is_about_the_computer(&sqlite(rusqlite::ffi::SQLITE_BUSY)));
+        assert!(is_about_the_computer(
+            &std::io::Error::other("no space").into()
+        ));
+        assert!(!is_about_the_computer(&sqlite(
+            rusqlite::ffi::SQLITE_TOOBIG
+        )));
+        assert!(!is_about_the_computer(&SkimError::other("mail", "odd")));
+    }
+
+    #[tokio::test]
+    async fn one_engine_has_an_account_at_a_time() {
+        let first = crate::mail::turn("turn-test").await;
+        let _other = crate::mail::turn("turn-test-2").await;
+        let wait = std::time::Duration::from_millis(50);
+        let second = tokio::time::timeout(wait, crate::mail::turn("turn-test"));
+        assert!(second.await.is_err(), "it waits");
+        drop(first);
+        let _second = crate::mail::turn("turn-test").await;
+    }
+
     #[tokio::test]
     async fn a_message_that_breaks_every_pass_blocks_nothing_and_is_mentioned() {
         let db = Db::open_in_memory().unwrap();
@@ -1393,7 +1575,8 @@ mod tests {
             assert!(passes < 40, "never settles");
             let state = local_state(&db, "acc").await.unwrap();
             let session = session(&maildrop, &deleted);
-            let pass = signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| {}).await;
+            let pass =
+                signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| true).await;
             if passes == 3 {
                 assert_eq!(subjects(&db), ["new", "old"], "the rest is here at once");
             }
@@ -1433,7 +1616,7 @@ mod tests {
         deleted.lock().unwrap().clear();
         let state = local_state(&db, "acc").await.unwrap();
         let session = session(&maildrop, &deleted);
-        let pass = signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| {})
+        let pass = signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| true)
             .await
             .unwrap();
         assert!(pass.stored.is_empty());

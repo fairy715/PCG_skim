@@ -131,7 +131,11 @@ async fn drain_ops(app: &AppHandle, db: &Db, account_id: &str) {
 pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> SyncHandle {
     let (tx, mut rx) = mpsc::unbounded_channel::<SyncCommand>();
     let (fetch_tx, mut fetch_rx) = mpsc::unbounded_channel::<SyncCommand>();
-    let handle = SyncHandle { tx, fetch_tx };
+    let handle = SyncHandle {
+        tx,
+        fetch_tx,
+        stopping: Default::default(),
+    };
 
     tauri::async_runtime::spawn(async move {
         while let Some(cmd) = fetch_rx.recv().await {
@@ -147,6 +151,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
 
     // An import that was cut short — the app closed, the machine slept — picks
     // up where it stopped. Messages already in are skipped.
+    let _ = db.with(|conn| local_store::remove_ghosts(conn, &data_dir, &account.id));
     crate::mail::pst_import::resume(&app, &db, &data_dir, &account.id);
 
     tauri::async_runtime::spawn(async move {

@@ -105,6 +105,8 @@ pub struct SyncHandle {
     // A separate connection dedicated to interactive body fetches, so opening a
     // message never queues behind a long background sync on the main one.
     pub fetch_tx: mpsc::UnboundedSender<SyncCommand>,
+    /// Raised by [`Self::stop`], for work too long to wait for the command.
+    pub stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SyncHandle {
@@ -115,6 +117,8 @@ impl SyncHandle {
         let _ = self.tx.send(SyncCommand::RunOps);
     }
     pub fn stop(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.tx.send(SyncCommand::Stop);
         let _ = self.fetch_tx.send(SyncCommand::Stop);
     }
@@ -321,6 +325,8 @@ struct Engine {
     /// [`Engine::session`], which is the only place that can see the wait on
     /// the shared token mutex and the HTTPS refresh behind it.
     last_cred_ms: u128,
+    /// The account is being taken over by another engine, or is gone.
+    stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Where one body fetch's time actually went.
@@ -394,7 +400,9 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
     let handle = SyncHandle {
         tx: tx.clone(),
         fetch_tx: fetch_tx.clone(),
+        stopping: Default::default(),
     };
+    let stopping = handle.stopping.clone();
 
     // One OAuth token cache, shared by every connection this account owns.
     let oauth: Arc<Mutex<Option<(String, i64)>>> = Arc::new(Mutex::new(None));
@@ -416,6 +424,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
             last_ok: std::time::Instant::now(),
             prefetch_tx: None,
             last_cred_ms: 0,
+            stopping: stopping.clone(),
         };
         tauri::async_runtime::spawn(async move {
             let mut queue = FetchQueue::new(fetch_rx);
@@ -530,6 +539,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
             last_ok: std::time::Instant::now(),
             prefetch_tx: Some(fetch_tx.clone()),
             last_cred_ms: 0,
+            stopping,
         };
 
         let mut poll = tokio::time::interval(POLL_INTERVAL);
@@ -2083,11 +2093,12 @@ impl Engine {
     // ---- offline op queue ----------------------------------------------
 
     async fn drain_ops(&mut self) {
+        let _turn = crate::mail::turn(&self.account.id).await;
         let mut affected: std::collections::HashSet<i64> = std::collections::HashSet::new();
         // The server mail goes out through could not be reached: whatever
         // needs it waits for the next drain, and only that.
         let mut held_up = false;
-        loop {
+        while !self.stopping.load(std::sync::atomic::Ordering::Relaxed) {
             let account_id = self.account.id.clone();
             let next = match self
                 .db

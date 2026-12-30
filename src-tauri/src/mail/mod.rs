@@ -72,3 +72,21 @@ pub async fn spawn_all(app: &tauri::AppHandle) -> crate::error::Result<()> {
     }
     Ok(())
 }
+
+/// The right to run an account's queue or fetch its POP3 mail, one engine at a
+/// time. When the server settings change, a new engine starts while the old
+/// one may still be in the middle of something: both would send the same
+/// queued message, or store the same mail twice.
+pub async fn turn(account_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    type Turns = std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>;
+    static TURNS: OnceLock<Mutex<Turns>> = OnceLock::new();
+    let turn = {
+        let mut turns = TURNS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        turns.entry(account_id.to_string()).or_default().clone()
+    };
+    turn.lock_owned().await
+}

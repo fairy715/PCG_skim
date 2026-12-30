@@ -107,6 +107,21 @@ pub fn adopt_display_name(conn: &Connection, id: &str, name: &str) -> rusqlite::
 /// whether the value is there, never whether it is there but empty.
 /// The server half of an account: where it reads and sends mail, and as whom.
 pub fn update_servers(conn: &Connection, a: &Account) -> rusqlite::Result<()> {
+    if a.provider == crate::mail::local_store::POP3 {
+        // Another mailbox numbers its messages its own way: one that happens to
+        // have a known id would pass for downloaded, and in time be removed.
+        crate::mail::pop3::ensure_schema(conn)?;
+        for table in ["pop3_seen", "pop3_failed"] {
+            conn.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE account_id = ?1 AND NOT EXISTS
+                       (SELECT 1 FROM accounts WHERE id = ?1 AND imap_host = ?2
+                          AND imap_port = ?3 AND imap_user IS ?4)"
+                ),
+                params![a.id, a.imap_host, a.imap_port, a.imap_user],
+            )?;
+        }
+    }
     conn.execute(
         "UPDATE accounts SET imap_user = ?2, imap_host = ?3, imap_port = ?4,
                              smtp_host = ?5, smtp_port = ?6, smtp_security = ?7

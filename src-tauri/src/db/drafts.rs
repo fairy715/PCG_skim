@@ -113,6 +113,16 @@ pub fn create(
         params![account_id, reply_to, mode, to, subject, body],
     )?;
     let id = conn.last_insert_rowid();
+    if let Some(parent) = reply_to {
+        conn.execute(
+            "UPDATE drafts SET thread_refs =
+               (SELECT json_object('inReplyTo', message_id,
+                                   'references', json(COALESCE(references_ids, '[]')))
+                  FROM messages WHERE id = ?2 AND message_id IS NOT NULL)
+             WHERE id = ?1",
+            params![id, parent],
+        )?;
+    }
     get(conn, id).map(|d| d.expect("just inserted"))
 }
 
@@ -152,7 +162,67 @@ pub fn create_server_draft(
         ],
     )?;
     let id = conn.last_insert_rowid();
+    // It says itself what it answers, whether that message is here or not.
+    conn.execute(
+        "UPDATE drafts SET thread_refs =
+           (SELECT json_object('inReplyTo', in_reply_to,
+                               'references', json(COALESCE(references_ids, '[]')))
+              FROM messages WHERE id = ?2 AND in_reply_to IS NOT NULL)
+         WHERE id = ?1",
+        params![id, origin_message_id],
+    )?;
     get(conn, id).map(|d| d.expect("just inserted"))
+}
+
+/// `In-Reply-To` and `References` for a draft when it goes out, as they go in
+/// the header. Written down when it was started: the message it answers may
+/// have been archived since.
+pub fn thread_headers(
+    conn: &Connection,
+    draft_id: i64,
+) -> rusqlite::Result<(Option<String>, Vec<String>)> {
+    let saved: Option<String> = conn
+        .query_row(
+            "SELECT thread_refs FROM drafts WHERE id = ?1",
+            params![draft_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let saved: serde_json::Value = saved
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let bracketed = |v: &serde_json::Value| {
+        let id = v.as_str()?.trim_matches(['<', '>', ' ']);
+        (!id.is_empty()).then(|| format!("<{id}>"))
+    };
+    let Some(answers) = bracketed(&saved["inReplyTo"]) else {
+        return Ok((None, Vec::new()));
+    };
+    let mut references: Vec<String> = saved["references"]
+        .as_array()
+        .map(|ids| ids.iter().filter_map(bracketed).collect())
+        .unwrap_or_default();
+    // Last of all, and once.
+    references.retain(|id| *id != answers);
+    references.push(answers.clone());
+    Ok((Some(answers), references))
+}
+
+/// The local message that is the saved copy of a draft, as the database knows
+/// it now — not as the composer was told when it opened: a save may have
+/// replaced it, and its row id may be another message's by now.
+pub fn live_copy(conn: &Connection, draft_id: i64) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT m.id FROM drafts d
+         JOIN messages m ON m.account_id = d.account_id
+                        AND ((m.id = d.origin_message_id AND m.message_id IS NULL)
+                             OR m.message_id = d.imap_message_id COLLATE NOCASE)
+         WHERE d.id = ?1 ORDER BY m.id = d.origin_message_id DESC, m.id DESC LIMIT 1",
+        params![draft_id],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 /// The draft (if any) currently linked to a given local `messages.id`.
@@ -427,6 +497,91 @@ pub fn list(conn: &Connection, account_id: &str) -> rusqlite::Result<Vec<Draft>>
 #[cfg(test)]
 mod tests {
     use crate::db::{bodies, Db};
+
+    #[test]
+    fn a_reply_keeps_its_place_when_the_original_goes() {
+        use crate::db::models::NewMessage;
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a', 'me@pci.co.id', 'custom', 'h', 'h', 0);
+                 INSERT INTO folders (id, account_id, imap_name, display_name)
+                 VALUES (1, 'a', 'INBOX', 'Inbox'), (2, 'a', 'Drafts', 'Drafts');",
+            )?;
+            let add = |conn: &mut rusqlite::Connection,
+                       uid: u32,
+                       folder: i64,
+                       id: &str,
+                       answers: Option<&str>| {
+                let msg = NewMessage {
+                    account_id: "a".into(),
+                    folder_id: folder,
+                    uid,
+                    message_id: Some(format!("<{id}>")),
+                    in_reply_to: answers.map(|a| format!("<{a}>")),
+                    subject: Some(id.into()),
+                    ..Default::default()
+                };
+                crate::db::queries::insert_message(conn, &msg)
+                    .unwrap()
+                    .unwrap()
+                    .0
+            };
+            let original = add(conn, 1, 1, "two@x.com", Some("one@x.com"));
+            let draft = super::create(conn, "a", "reply", Some(original), "x@x.com", "Re", "")?;
+            let headers = (
+                Some("<two@x.com>".to_string()),
+                vec!["<one@x.com>".to_string(), "<two@x.com>".to_string()],
+            );
+            assert_eq!(super::thread_headers(conn, draft.id)?, headers);
+
+            // Archived while the reply is held; the next message gets its row.
+            crate::db::bodies::remove_messages_local(conn, &[original])?;
+            let next = add(conn, 2, 1, "newsletter@shop.com", None);
+            assert_eq!(next, original);
+            assert_eq!(super::thread_headers(conn, draft.id)?, headers);
+            let draft = super::get(conn, draft.id)?.unwrap();
+            assert_eq!(draft.reply_to_message_id, None, "not the newsletter");
+
+            // One opened from the Drafts folder says itself what it answers.
+            let saved = add(conn, 3, 2, "d@skim.local", Some("elsewhere@x.com"));
+            let draft = super::create_server_draft(
+                conn,
+                "a",
+                "new",
+                None,
+                "",
+                "",
+                "",
+                "",
+                "",
+                saved,
+                "d@skim.local",
+            )?;
+            assert_eq!(
+                super::thread_headers(conn, draft.id)?,
+                (
+                    Some("<elsewhere@x.com>".into()),
+                    vec!["<elsewhere@x.com>".into()]
+                )
+            );
+            let plain = super::create(conn, "a", "new", None, "", "", "")?;
+            assert_eq!(super::thread_headers(conn, plain.id)?, (None, vec![]));
+
+            // A save replaced the copy, and its row is another message's now.
+            assert_eq!(super::live_copy(conn, draft.id)?, Some(saved));
+            crate::db::bodies::remove_messages_local(conn, &[saved])?;
+            let other = add(conn, 4, 1, "other@x.com", None);
+            assert_eq!(other, saved);
+            assert_eq!(super::live_copy(conn, draft.id)?, None);
+            let again = add(conn, 5, 2, "d@skim.local", None);
+            assert_eq!(super::live_copy(conn, draft.id)?, Some(again));
+            assert_eq!(super::live_copy(conn, plain.id)?, None);
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn a_letter_that_could_not_be_sent_can_be_found_until_it_is_dealt_with() {

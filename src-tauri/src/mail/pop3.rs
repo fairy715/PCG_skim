@@ -969,7 +969,7 @@ impl Engine {
         Vec<(String, String, Vec<u8>)>,
         Vec<crate::db::draft_attachments::InlineImage>,
     )> {
-        let mut refs = self.outgoing_refs(draft.reply_to_message_id).await?;
+        let mut refs = self.outgoing_refs(draft.id).await?;
         let draft_id = draft.id;
         // Fork: the original this reply or forward quotes with its formatting.
         refs.quote = self
@@ -1027,38 +1027,16 @@ impl Engine {
     }
 
     /// In-Reply-To/References for an outgoing reply, from its local parent.
-    async fn outgoing_refs(&self, reply_to_message_id: Option<i64>) -> Result<smtp::OutgoingRefs> {
-        let Some(parent_id) = reply_to_message_id else {
-            return Ok(smtp::OutgoingRefs::default());
-        };
-        self.db
-            .call(move |conn| {
-                use rusqlite::OptionalExtension;
-                let row: Option<(Option<String>, Option<String>)> = conn
-                    .query_row(
-                        "SELECT message_id, references_ids FROM messages WHERE id = ?1",
-                        rusqlite::params![parent_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let (msgid, refs_json) = row.unwrap_or((None, None));
-                let mut references: Vec<String> = refs_json
-                    .and_then(|j| serde_json::from_str::<Vec<String>>(&j).ok())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|r| format!("<{r}>"))
-                    .collect();
-                let in_reply_to = msgid.map(|m| format!("<{m}>"));
-                if let Some(irt) = &in_reply_to {
-                    references.push(irt.clone());
-                }
-                Ok(smtp::OutgoingRefs {
-                    in_reply_to,
-                    references,
-                    ..Default::default()
-                })
-            })
-            .await
+    async fn outgoing_refs(&self, draft_id: i64) -> Result<smtp::OutgoingRefs> {
+        let (in_reply_to, references) = self
+            .db
+            .call(move |conn| crate::db::drafts::thread_headers(conn, draft_id))
+            .await?;
+        Ok(smtp::OutgoingRefs {
+            in_reply_to,
+            references,
+            ..Default::default()
+        })
     }
 
     async fn execute_rsvp(&mut self, payload: &serde_json::Value) -> Result<()> {

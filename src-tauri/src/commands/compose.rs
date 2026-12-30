@@ -1058,11 +1058,19 @@ pub async fn send_draft(app: AppHandle, state: State<'_, AppState>, draft_id: i6
         .db
         .call(move |conn| {
             drafts::forget_failed_sends(conn, draft.id)?;
+            let sender: String = conn.query_row(
+                "SELECT email FROM accounts WHERE id = ?1",
+                rusqlite::params![draft.account_id],
+                |r| r.get(0),
+            )?;
+            // Given now and kept through every try: should the line break and
+            // the message arrive twice, it is recognizably one message.
+            let message_id = crate::mail::smtp::new_message_id(&sender);
             bodies::enqueue_held_op(
                 conn,
                 &draft.account_id,
                 "send",
-                &json!({ "draftId": draft.id }),
+                &json!({ "draftId": draft.id, "messageId": message_id }),
                 UNDO_SEND_SECS,
             )
         })

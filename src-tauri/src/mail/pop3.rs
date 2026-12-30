@@ -18,7 +18,7 @@ use crate::db::models::Account;
 use crate::db::{accounts as db_accounts, bodies, Db};
 use crate::error::{Result, SkimError};
 use crate::mail::sync::{SyncCommand, SyncHandle};
-use crate::mail::{imap_client, local_store, pop3_client, smtp};
+use crate::mail::{imap_client, local_store, pop3_client, sent, smtp};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -844,6 +844,7 @@ impl Engine {
         match kind {
             "send" => self.execute_send(payload).await,
             "save_draft" => self.execute_save_draft(payload).await,
+            sent::FILE_SENT => self.execute_file_sent(payload).await,
             "rsvp" => self.execute_rsvp(payload).await,
             "unsubscribe" => self.execute_unsubscribe(payload).await,
             // Fork: a read receipt the user agreed to. Not filed under Sent:
@@ -864,34 +865,63 @@ impl Engine {
         smtp::send(&self.account, &creds, raw).await
     }
 
-    /// File a sent message in the local Sent folder, already read.
-    async fn file_sent(&self, raw: Vec<u8>) {
+    /// The server took a message: see [`sent`].
+    async fn went_out(&self, raw: Vec<u8>, draft: Option<crate::db::drafts::Draft>) -> Result<()> {
+        let copy = sent::keep(&self.data_dir, &raw)
+            .inspect_err(|e| tracing::warn!(error = %e, "cannot keep a copy of sent mail"))
+            .ok();
         let account_id = self.account.id.clone();
         let data_dir = self.data_dir.clone();
-        let filed = self
+        let left = self
+            .db
+            .call(move |conn| {
+                let left = match &draft {
+                    Some(draft) => local_store::remove_draft_copy(conn, &data_dir, draft.id)?,
+                    None => None,
+                };
+                sent::went_out(
+                    conn,
+                    &account_id,
+                    &raw,
+                    copy.as_deref(),
+                    draft.as_ref(),
+                    None,
+                )?;
+                Ok(left)
+            })
+            .await?;
+        if let Some(folder) = left {
+            let _ = self.app.emit("mail:updated", json!({ "folderId": folder }));
+        }
+        Ok(())
+    }
+
+    /// Put the copy of a sent message in the local Sent folder.
+    async fn execute_file_sent(&self, payload: &serde_json::Value) -> Result<()> {
+        let Some(copy) = sent::copy_of(payload) else {
+            return Ok(());
+        };
+        let account_id = self.account.id.clone();
+        let data_dir = self.data_dir.clone();
+        let folder = self
             .db
             .call(move |conn| {
                 local_store::ensure_folders(conn, &account_id)?;
-                let Some(sent) = local_store::folder_by_role(conn, &account_id, "sent")? else {
-                    return Ok(None);
+                let Some(folder) = local_store::folder_by_role(conn, &account_id, "sent")? else {
+                    return Ok(Ok(None));
                 };
-                Ok(
-                    local_store::store_raw(conn, &data_dir, &account_id, sent, &raw, true)
-                        .ok()
-                        .flatten()
-                        .map(|_| sent),
-                )
+                let stored =
+                    local_store::store_raw(conn, &data_dir, &account_id, folder, &copy.raw, true);
+                Ok(stored.map(|_| {
+                    copy.filed();
+                    Some(folder)
+                }))
             })
-            .await;
-        match filed {
-            Ok(Some(sent)) => {
-                let _ = self.app.emit("mail:updated", json!({ "folderId": sent }));
-            }
-            // The message did go out; not having a local copy is a loss worth
-            // a log line, not a reason to send it again.
-            Ok(None) => tracing::warn!("sent message was not filed locally"),
-            Err(e) => tracing::warn!(error = %e, "cannot file sent message locally"),
+            .await??;
+        if let Some(folder) = folder {
+            let _ = self.app.emit("mail:updated", json!({ "folderId": folder }));
         }
+        Ok(())
     }
 
     async fn execute_send(&mut self, payload: &serde_json::Value) -> Result<()> {
@@ -918,47 +948,11 @@ impl Engine {
             &refs,
             &attachments,
             &inline,
-            None,
+            payload["messageId"].as_str(),
             false,
         )?;
         self.smtp_send(&raw).await?;
-        // The server took it: start waiting for an answer, if one was asked
-        // for (fork addition). A failure here costs the reminder, not the mail.
-        {
-            let account_id = self.account.id.clone();
-            let raw = raw.clone();
-            let (subject, to) = (draft.subject.clone(), draft.to.clone());
-            if let Err(e) = self
-                .db
-                .call(move |conn| {
-                    crate::db::follow_ups::record_sent(
-                        conn,
-                        &account_id,
-                        draft_id,
-                        &raw,
-                        &subject,
-                        &to,
-                    )
-                })
-                .await
-            {
-                tracing::warn!(error = %e, "cannot record the reply reminder");
-            }
-        }
-        self.file_sent(raw).await;
-
-        let data_dir = self.data_dir.clone();
-        let left = self
-            .db
-            .call(move |conn| {
-                let left = local_store::remove_draft_copy(conn, &data_dir, draft_id)?;
-                crate::db::drafts::delete(conn, draft_id)?;
-                Ok(left)
-            })
-            .await?;
-        if let Some(folder) = left {
-            let _ = self.app.emit("mail:updated", json!({ "folderId": folder }));
-        }
+        self.went_out(raw, Some(draft)).await?;
         let _ = self.app.emit("drafts:updated", json!({}));
         let _ = self.app.emit("mail:sent", json!({ "draftId": draft_id }));
         Ok(())
@@ -1077,8 +1071,7 @@ impl Engine {
         }
         let raw = smtp::build_calendar_reply(&self.account, to, subject, text_body, ics)?;
         self.smtp_send(&raw).await?;
-        self.file_sent(raw).await;
-        Ok(())
+        self.went_out(raw, None).await
     }
 
     async fn execute_unsubscribe(&mut self, payload: &serde_json::Value) -> Result<()> {

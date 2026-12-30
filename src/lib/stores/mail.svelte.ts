@@ -247,7 +247,9 @@ async function attachListeners() {
           ? "ops.move_failed"
           : kind === "delete"
             ? "ops.delete_failed"
-            : "ops.failed";
+            : kind === "file_sent"
+              ? "ops.sent_copy_failed"
+              : "ops.failed";
     showOpError(t(key));
     void refreshThreads();
     void refreshFolders();

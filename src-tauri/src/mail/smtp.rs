@@ -397,7 +397,7 @@ pub fn build_message(
 
 /// A fresh Message-ID, bare: random, at the sender's own mail domain — not at
 /// this computer's name, which is nobody's business outside the building.
-fn new_message_id(sender: &str) -> String {
+pub(crate) fn new_message_id(sender: &str) -> String {
     let domain: String = sender
         .rsplit_once('@')
         .map(|(_, domain)| domain.trim().to_ascii_lowercase())
@@ -440,6 +440,7 @@ pub fn build_calendar_reply(
     let calendar_type = ContentType::parse("text/calendar; charset=utf-8; method=REPLY")
         .map_err(|e| SkimError::other("send", format!("cannot build message: {e}")))?;
     let message = Message::builder()
+        .message_id(Some(format!("<{}>", new_message_id(&account.email))))
         .from(from)
         .to(to
             .parse()
@@ -505,6 +506,7 @@ pub fn build_read_receipt(
     let report_type = ContentType::parse("message/disposition-notification")
         .map_err(|e| SkimError::other("send", format!("cannot build receipt: {e}")))?;
     let message = Message::builder()
+        .message_id(Some(format!("<{}>", new_message_id(&account.email))))
         .from(from_mailbox(account)?)
         .to(to
             .parse()
@@ -524,14 +526,19 @@ pub fn build_read_receipt(
     // lettre has no multipart/report; the two differ only in this one label,
     // which is what tells the other side this is a receipt and not a letter.
     let raw = message.formatted();
-    let text = String::from_utf8_lossy(&raw);
-    let Some(at) = text.find("multipart/mixed") else {
+    // The header, not the first place the words stand: the subject is written
+    // before it, and quotes somebody else's.
+    const HEADER: &[u8] = b"\r\nContent-Type: ";
+    const LABEL: &[u8] = b"multipart/mixed";
+    let label = [HEADER, LABEL].concat();
+    let Some(at) = raw.windows(label.len()).position(|w| w == label) else {
         return Err(SkimError::other("send", "cannot build receipt"));
     };
+    let at = at + HEADER.len();
     let mut out = Vec::with_capacity(raw.len() + 48);
     out.extend_from_slice(&raw[..at]);
     out.extend_from_slice(b"multipart/report; report-type=disposition-notification");
-    out.extend_from_slice(&raw[at + "multipart/mixed".len()..]);
+    out.extend_from_slice(&raw[at + LABEL.len()..]);
     Ok(out)
 }
 
@@ -559,6 +566,7 @@ pub fn build_unsubscribe_mail(account: &Account, to: &str, subject: &str) -> Res
     let from = from_mailbox(account)?;
 
     let message = Message::builder()
+        .message_id(Some(format!("<{}>", new_message_id(&account.email))))
         .from(from)
         .to(to
             .parse()
@@ -631,7 +639,7 @@ const CONNECT_TIME: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long handing over a message of `bytes` may take: a minute, and more for
 /// a large one, down to 32 KB a second — a 25 MB drawing goes out over a slow
 /// line, where a flat minute used to cut it off every time.
-fn upload_time(bytes: usize) -> std::time::Duration {
+pub(crate) fn upload_time(bytes: usize) -> std::time::Duration {
     std::time::Duration::from_secs(60 + (bytes / (32 * 1024)) as u64)
 }
 
@@ -941,6 +949,24 @@ mod tests {
             &without_bcc(odd)[..],
             b"From: a@x.com\nSubject: s\n\nBcc: text\n"
         );
+    }
+
+    #[test]
+    fn a_receipt_is_one_whatever_the_subject_says_and_everything_has_an_id() {
+        let subject = "How to fix multipart/mixed errors";
+        let receipt = build_read_receipt(&account(), "a@x.com", subject, "1@x.com", "en").unwrap();
+        let text = String::from_utf8(receipt).unwrap();
+        assert!(text.contains(subject), "{text}");
+        assert!(
+            text.contains("Content-Type: multipart/report; report-type=disposition-notification"),
+            "{text}"
+        );
+        let answer = build_calendar_reply(&account(), "a@x.com", "Accepted", "Yes", "ICS").unwrap();
+        let goodbye = build_unsubscribe_mail(&account(), "a@x.com", "unsubscribe").unwrap();
+        for raw in [text.into_bytes(), answer, goodbye] {
+            let id = crate::db::follow_ups::message_id_of(&raw).expect("an id");
+            assert!(id.ends_with("@example.com"), "{id}");
+        }
     }
 
     /// What the pretend server does once a message is on its way.

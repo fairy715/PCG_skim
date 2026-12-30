@@ -9,7 +9,7 @@
 use crate::db::models::{Account, NewMessage};
 use crate::db::{accounts as db_accounts, bodies, queries, Db};
 use crate::error::{Result, SkimError};
-use crate::mail::{imap_client, oauth, parse, smtp};
+use crate::mail::{imap_client, oauth, parse, sent, smtp};
 use crate::secrets;
 use futures::StreamExt;
 use serde_json::json;
@@ -2298,6 +2298,9 @@ impl Engine {
         if kind == "unsubscribe" {
             return self.execute_unsubscribe(payload).await.map(one);
         }
+        if kind == sent::FILE_SENT {
+            return self.execute_file_sent(payload).await.map(one);
+        }
         if kind == "receipt" {
             return self.execute_receipt(payload).await.map(|()| Vec::new());
         }
@@ -2532,7 +2535,8 @@ impl Engine {
             &refs,
             &attachments,
             &inline,
-            imap_message_id.as_deref(),
+            // Or the one given when it was queued, the same for every try.
+            imap_message_id.as_deref().or(payload["messageId"].as_str()),
             false,
         )?;
 
@@ -2543,44 +2547,85 @@ impl Engine {
         };
         smtp::send(&self.account, &creds, &raw).await?;
 
-        let sent_folder_id = self.mirror_to_sent(&raw).await;
+        self.went_out(raw, Some(draft), imap_message_id).await?;
+        let _ = self.app.emit("drafts:updated", json!({}));
+        let _ = self.app.emit("mail:sent", json!({ "draftId": draft_id }));
+        Ok(self.gmail_sent().await)
+    }
 
-        // Remove the now-sent copy from the Drafts folder (server + local).
-        if let Some(mid) = &imap_message_id {
+    /// Gmail's Sent folder, a moment after a message went out: resynced then,
+    /// it shows the copy Gmail filed right away rather than on the next poll.
+    async fn gmail_sent(&self) -> Option<i64> {
+        if self.account.provider != "gmail" {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let account_id = self.account.id.clone();
+        self.db
+            .call(move |conn| crate::mail::local_store::folder_by_role(conn, &account_id, "sent"))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The server took a message: see [`sent`].
+    async fn went_out(
+        &self,
+        raw: Vec<u8>,
+        draft: Option<crate::db::drafts::Draft>,
+        server_draft: Option<String>,
+    ) -> Result<()> {
+        // Gmail files sent mail by itself; a copy of ours would be a second.
+        let copy = if self.account.provider == "gmail" {
+            None
+        } else {
+            sent::keep(&self.data_dir, &raw)
+                .inspect_err(|e| tracing::warn!(error = %e, "cannot keep a copy of sent mail"))
+                .ok()
+        };
+        let account_id = self.account.id.clone();
+        self.db
+            .call(move |conn| {
+                let (copy, server_draft) = (copy.as_deref(), server_draft.as_deref());
+                sent::went_out(conn, &account_id, &raw, copy, draft.as_ref(), server_draft)
+            })
+            .await
+    }
+
+    /// Put the copy of a sent message in the Sent folder, and take its draft
+    /// out of Drafts. Tried again like any other op when it does not work, so
+    /// it looks first whether an earlier try got through after all.
+    async fn execute_file_sent(&mut self, payload: &serde_json::Value) -> Result<Option<i64>> {
+        // The connection may have died while the message went out elsewhere.
+        if self.session.is_some() && !self.session_is_alive().await {
+            self.reset_session();
+        }
+        let mut folder = None;
+        if let Some(copy) = sent::copy_of(payload) {
+            let dest = self.role_folder("sent", "Sent").await?;
+            self.ensure_selected(&dest).await?;
+            let there = match &copy.message_id {
+                Some(id) => !self.uid_search_message_id(id).await?.is_empty(),
+                None => false,
+            };
+            if !there {
+                let leash = smtp::upload_time(copy.raw.len());
+                let session = self.session().await?;
+                let append = session.append(&dest, Some("(\\Seen)"), None, &copy.raw);
+                tokio::time::timeout(leash, append)
+                    .await
+                    .map_err(|_| SkimError::other("network", "the mail server did not answer"))?
+                    .map_err(imap_err)?;
+            }
+            copy.filed();
+            folder = self.folder_id_by_name(&dest).await;
+        }
+        if let Some(mid) = payload["serverDraft"].as_str() {
             if let Err(e) = self.remove_server_draft(mid).await {
                 tracing::warn!(error = %e, "cannot remove sent draft from Drafts folder");
             }
         }
-
-        // The server took it: start waiting for an answer, if one was asked
-        // for (fork addition). A failure here costs the reminder, not the mail.
-        {
-            let account_id = self.account.id.clone();
-            let raw = raw.clone();
-            let (subject, to) = (draft.subject.clone(), draft.to.clone());
-            if let Err(e) = self
-                .db
-                .call(move |conn| {
-                    crate::db::follow_ups::record_sent(
-                        conn,
-                        &account_id,
-                        draft_id,
-                        &raw,
-                        &subject,
-                        &to,
-                    )
-                })
-                .await
-            {
-                tracing::warn!(error = %e, "cannot record the reply reminder");
-            }
-        }
-        self.db
-            .call(move |conn| crate::db::drafts::delete(conn, draft_id))
-            .await?;
-        let _ = self.app.emit("drafts:updated", json!({}));
-        let _ = self.app.emit("mail:sent", json!({ "draftId": draft_id }));
-        Ok(sent_folder_id)
+        Ok(folder)
     }
 
     /// Build threading headers (In-Reply-To/References) for an outgoing message
@@ -2748,7 +2793,8 @@ impl Engine {
         };
         smtp::send(&self.account, &creds, &raw).await?;
 
-        Ok(self.mirror_to_sent(&raw).await)
+        self.went_out(raw, None, None).await?;
+        Ok(self.gmail_sent().await)
     }
 
     /// Send a read receipt the user agreed to (fork addition). The payload is
@@ -2824,68 +2870,6 @@ impl Engine {
             }
             _ => Ok(None),
         }
-    }
-
-    /// Mirror an outgoing message to the Sent folder and return that
-    /// folder's id (so the caller resyncs it). Gmail files sent mail on its
-    /// own — appending would duplicate it, so there we only resync.
-    async fn mirror_to_sent(&mut self, raw: &[u8]) -> Option<i64> {
-        // Gmail files sent mail automatically; appending would duplicate it.
-        let mut sent_folder_id = None;
-        if self.account.provider != "gmail" {
-            match self.role_folder("sent", "Sent").await {
-                Ok(dest) => {
-                    match self.session().await {
-                        Ok(session) => {
-                            if let Err(e) = session.append(&dest, Some("(\\Seen)"), None, raw).await
-                            {
-                                tracing::warn!(error = %e, "cannot append to Sent");
-                            }
-                        }
-                        Err(e) => tracing::warn!(error = %e, "cannot append to Sent"),
-                    }
-                    let dest_owned = dest.clone();
-                    let account_id = self.account.id.clone();
-                    sent_folder_id = self
-                        .db
-                        .call(move |conn| {
-                            use rusqlite::OptionalExtension;
-                            conn.query_row(
-                                "SELECT id FROM folders WHERE account_id = ?1 AND imap_name = ?2",
-                                rusqlite::params![account_id, dest_owned],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                }
-                Err(e) => tracing::warn!(error = %e, "no Sent folder"),
-            }
-        } else {
-            // Give Gmail a moment to file the copy, then resync the Sent
-            // folder so the message shows up right away — otherwise it only
-            // appears on the next polling cycle.
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            let account_id = self.account.id.clone();
-            sent_folder_id = self
-                .db
-                .call(move |conn| {
-                    use rusqlite::OptionalExtension;
-                    conn.query_row(
-                        "SELECT id FROM folders WHERE account_id = ?1 AND role = 'sent'",
-                        rusqlite::params![account_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                })
-                .await
-                .ok()
-                .flatten();
-        }
-
-        sent_folder_id
     }
 
     async fn delete_and_expunge(&mut self, uids: &[u32]) -> Result<()> {

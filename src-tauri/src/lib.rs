@@ -356,6 +356,11 @@ pub fn run() {
                     Ok(outcome) => append_log("skim-maintenance.log", &format!("{outcome:?}")),
                     Err(e) => append_log("skim-maintenance.log", &format!("failed: {e}")),
                 }
+                let data_dir = state.data_dir.clone();
+                let _ = state
+                    .db
+                    .call(move |conn| mail::sent::sweep(conn, &data_dir))
+                    .await;
                 if let Err(e) = mail::spawn_all(&handle).await {
                     tracing::error!(error = %e, "cannot list accounts on startup");
                 }

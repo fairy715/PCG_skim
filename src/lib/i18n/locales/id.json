@@ -570,6 +570,7 @@
   "ops.send_failed": "Tidak dapat mengirim pesan Anda",
   "ops.move_failed": "Tidak dapat memindahkan pesan Anda",
   "ops.delete_failed": "Email tidak terhapus — masih ada di folder semula",
+  "ops.sent_copy_failed": "Email sudah terkirim, tetapi salinannya tidak dapat disimpan di Terkirim",
   "folder.edit": "Ganti nama atau hapus",
   "folder.rename": "Ganti nama",
   "folder.delete": "Hapus",

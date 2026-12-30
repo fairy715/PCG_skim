@@ -343,22 +343,12 @@ pub async fn save_server_draft(
     state
         .db
         .call(move |conn| {
-            use rusqlite::OptionalExtension;
             drafts::update(conn, &draft)?;
             // Give a local-only draft a stable server identity (no-op if it
             // already has one) so the save_draft op can APPEND it to Drafts.
             drafts::ensure_imap_message_id(conn, draft.id, &candidate)?;
-            // The copy as the database knows it now, not as the composer was
-            // told when it opened: a save may have replaced it since.
-            let copy: Option<i64> = conn
-                .query_row(
-                    "SELECT m.id FROM drafts d JOIN messages m ON m.id = d.origin_message_id
-                     WHERE d.id = ?1",
-                    rusqlite::params![draft.id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(msg_id) = copy {
+            if let Some(msg_id) = drafts::live_copy(conn, draft.id)? {
+                drafts::relink_origin(conn, draft.id, msg_id)?;
                 bodies::patch_local_draft(conn, msg_id, &draft.subject, &draft.body)?;
             }
             bodies::enqueue_op(
@@ -879,10 +869,23 @@ pub async fn edit_draft(state: State<'_, AppState>, message_id: i64) -> Result<D
             engines.get(&account_id).cloned()
         };
         if let Some(handle) = handle {
-            // Best effort — offline still opens the draft, just without any
-            // body that wasn't synced yet.
             let _ = handle.fetch_body(message_id).await;
         }
+    }
+    // Not all of it is here: saving what is would put it in the place of the
+    // whole one on the server. It can still be read, and tried again.
+    let whole = state
+        .db
+        .call(move |conn| {
+            Ok(bodies::body_state(conn, message_id)? != Some(0)
+                && !bodies::has_unwritten_files(conn, message_id)?)
+        })
+        .await?;
+    if !whole {
+        return Err(SkimError::other(
+            "draft_incomplete",
+            "this draft has not been downloaded yet",
+        ));
     }
 
     type SourceRow = (
@@ -988,19 +991,27 @@ pub async fn edit_draft(state: State<'_, AppState>, message_id: i64) -> Result<D
         .ok_or_else(|| SkimError::other("mail", "message not found"))?;
 
     // Stage the attachment bytes onto the draft so they show in the editor and
-    // survive a re-save. File reads happen off the DB lock; a missing/unreadable
-    // cache file is skipped (offline open of a never-downloaded attachment).
+    // survive a re-save. File reads happen off the DB lock. All or none: one
+    // that cannot be read would be missing from what is saved.
+    let draft_id = draft.id;
     for (filename, mime_type, cache_path) in att_coords {
-        let Ok(bytes) = tokio::fs::read(&cache_path).await else {
-            continue;
-        };
         let name = filename.unwrap_or_else(|| "attachment".into());
         let mime = mime_type.unwrap_or_else(|| "application/octet-stream".into());
-        let draft_id = draft.id;
-        let _ = state
-            .db
-            .call(move |conn| draft_attachments::add(conn, draft_id, &name, &mime, &bytes))
-            .await;
+        let staged = match tokio::fs::read(&cache_path).await {
+            Ok(bytes) => state
+                .db
+                .call(move |conn| draft_attachments::add(conn, draft_id, &name, &mime, &bytes))
+                .await
+                .map(|_| ()),
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = staged {
+            state
+                .db
+                .call(move |conn| drafts::delete(conn, draft_id))
+                .await?;
+            return Err(SkimError::other("draft_incomplete", e.to_string()));
+        }
     }
     Ok(draft)
 }

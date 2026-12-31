@@ -2,6 +2,7 @@
 
 use super::models::{Address, AttachmentMeta, MessageMeta, ThreadDetail};
 use super::queries::{self, addresses_from_json};
+use crate::error::SkimError;
 use crate::mail::threading;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -390,6 +391,7 @@ fn row_to_meta(r: &rusqlite::Row) -> rusqlite::Result<MessageMeta> {
         reply_to,
         to: addresses_from_json(to_json.as_deref()),
         cc: addresses_from_json(cc_json.as_deref()),
+        bcc: addresses_from_json(r.get::<_, Option<String>>(19)?.as_deref()),
         date: r.get(8)?,
         snippet: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
         is_read: r.get(10)?,
@@ -408,7 +410,7 @@ pub fn get_thread(conn: &Connection, thread_id: i64) -> rusqlite::Result<Option<
         "SELECT id, folder_id, thread_id, subject, from_name, from_addr, to_addrs, cc_addrs,
                 date, snippet, is_read, is_starred, has_attachments, body_state,
                 list_unsubscribe, list_unsubscribe_one_click, message_id, reply_to_addr,
-                (SELECT email FROM accounts WHERE accounts.id = messages.account_id)
+                (SELECT email FROM accounts WHERE accounts.id = messages.account_id), bcc_addrs
          FROM messages WHERE thread_id = ?1 ORDER BY date, id",
     )?;
     let mut seen: HashSet<String> = HashSet::new();
@@ -705,13 +707,43 @@ pub fn is_about_the_server(code: &str) -> bool {
 
 /// Letters that have been trying to go out for longer than anyone would
 /// expect, and still are.
-pub fn waiting_sends(conn: &Connection) -> rusqlite::Result<i64> {
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub struct Waiting {
+    pub count: i64,
+    /// What holds them up, when it is something other than the connection:
+    /// `certificate` or `sign_in`. Neither goes away by waiting.
+    pub reason: Option<String>,
+}
+
+pub fn waiting_sends(conn: &Connection) -> rusqlite::Result<Waiting> {
     conn.query_row(
-        "SELECT count(*) FROM pending_ops
-         WHERE kind = 'send' AND state = 'pending' AND created_at <= unixepoch() - 600",
+        "SELECT count(*), max(json_extract(payload, '$.heldBy')) FROM pending_ops
+         WHERE kind = 'send' AND state = 'pending' AND created_at <= unixepoch() - 600
+           AND json_valid(payload)",
         [],
-        |r| r.get(0),
+        |r| {
+            Ok(Waiting {
+                count: r.get(0)?,
+                reason: r.get(1)?,
+            })
+        },
     )
+}
+
+/// Note why an op that will be tried again did not get through this time.
+pub fn note_held_up(conn: &Connection, op_id: i64, e: &SkimError) -> rusqlite::Result<()> {
+    let by = match e.code() {
+        "auth" | "oauth_expired" | "basic_auth_disabled" | "send_sign_in" => Some("sign_in"),
+        _ if e.to_string().to_ascii_lowercase().contains("certificate") => Some("certificate"),
+        _ => None,
+    };
+    conn.execute(
+        "UPDATE pending_ops SET payload = json_set(payload, '$.heldBy', ?2)
+         WHERE id = ?1 AND json_valid(payload)
+           AND json_extract(payload, '$.heldBy') IS NOT ?2",
+        params![op_id, by],
+    )?;
+    Ok(())
 }
 
 /// Count a failure of an op. An outgoing one is then left alone for a minute,
@@ -1003,12 +1035,29 @@ mod held_op_tests {
             for kind in ["send", "receipt", "send"] {
                 enqueue_op(conn, "a1", kind, &serde_json::json!({}))?;
             }
-            assert_eq!(waiting_sends(conn)?, 0);
+            assert_eq!(waiting_sends(conn)?.count, 0);
             conn.execute("UPDATE pending_ops SET created_at = created_at - 601", [])?;
-            assert_eq!(waiting_sends(conn)?, 2);
+            assert_eq!(waiting_sends(conn)?.count, 2);
             let op = next_op(conn, "a1", false)?.unwrap().0;
+            // What does not go away by waiting is named.
+            for (code, text, reason) in [
+                (
+                    "network",
+                    "invalid peer certificate: UnknownIssuer",
+                    Some("certificate"),
+                ),
+                ("auth", "no", Some("sign_in")),
+                ("network", "timed out", None),
+            ] {
+                note_held_up(conn, op, &SkimError::other(code, text))?;
+                assert_eq!(waiting_sends(conn)?.reason.as_deref(), reason);
+            }
             fail_op(conn, op, "550")?;
-            assert_eq!(waiting_sends(conn)?, 1, "that one is reported as not sent");
+            assert_eq!(
+                waiting_sends(conn)?.count,
+                1,
+                "that one is reported as not sent"
+            );
             Ok(())
         })
         .unwrap();

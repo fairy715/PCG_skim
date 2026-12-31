@@ -161,6 +161,9 @@
       creating = false;
     }
   }
+
+  const notSent = $derived(mail.unsent.filter((u) => !u.interrupted));
+  const cutShort = $derived(mail.unsent.filter((u) => u.interrupted));
 </script>
 
 {#snippet newFolderInput(depth: number)}
@@ -320,20 +323,35 @@
         </button>
       </div>
     {/if}
-    {#if mail.unsent.length > 0}
-      {@const n = mail.unsent.length}
+    {#if notSent.length > 0}
+      {@const n = notSent.length}
       <button
         class="sync error microlabel update-go"
         onclick={() => void mail.openUnsent()}
-        title={t("compose.unsent", { n }) + (mail.unsent[0].subject ? ` · ${mail.unsent[0].subject}` : "")}
+        title={t("compose.unsent", { n }) + (notSent[0].subject ? ` · ${notSent[0].subject}` : "")}
       >
         <span class="warn-icon">⚠</span>
         <span class="name">{t("compose.unsent", { n })}</span>
       </button>
     {/if}
-    {#if mail.waitingSends > 0}
-      <div class="sync microlabel" role="status" title={t("compose.waiting_why")}>
-        <span class="name">{t("compose.waiting", { n: mail.waitingSends })}</span>
+    {#if cutShort.length > 0}
+      {@const n = cutShort.length}
+      <button
+        class="sync microlabel update-go"
+        onclick={() => void mail.openUnsent(true)}
+        title={t("compose.interrupted_why") + (cutShort[0].subject ? ` · ${cutShort[0].subject}` : "")}
+      >
+        <span class="name">{t("compose.interrupted", { n })}</span>
+      </button>
+    {/if}
+    {#if mail.waitingSends.count > 0}
+      {@const { count: n, reason } = mail.waitingSends}
+      {@const why = t(reason ? `compose.waiting_${reason}` : "compose.waiting_why")}
+      <div class="sync microlabel" class:error={reason} role="status" title={why}>
+        {#if reason}<span class="warn-icon">⚠</span>{/if}
+        <span class="name why">
+          {t("compose.waiting", { n })}{#if reason}<br />{why}{/if}
+        </span>
       </div>
     {/if}
     {#if mail.opError}
@@ -936,6 +954,13 @@
   }
   .update-go:hover {
     color: var(--text);
+  }
+  /* A row of its own, in line with the others. */
+  .sync.update-go {
+    padding: 6px 12px;
+  }
+  .sync .why {
+    white-space: normal;
   }
   .update-go.installed,
   .update-go.installed:hover {

@@ -2136,6 +2136,13 @@ impl Engine {
                     let outgoing = bodies::is_outgoing(&kind);
                     self.reset_session();
                     held_up |= outgoing && bodies::is_about_the_server(e.code());
+                    if outgoing {
+                        let e = SkimError::other(e.code(), e.to_string());
+                        let _ = self
+                            .db
+                            .call(move |conn| bodies::note_held_up(conn, op_id, &e))
+                            .await;
+                    }
                     match bodies::allowed_failures(e.code()) {
                         // Transient — retry on the next drain.
                         None if outgoing => {}

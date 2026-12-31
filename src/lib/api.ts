@@ -270,7 +270,7 @@ export const api = {
   undoSend: (opId: number) => invoke<number>("undo_send", { opId }),
   /** Letters that could not be sent and are waiting for the user. */
   unsentDrafts: () => invoke<UnsentDraft[]>("unsent_drafts"),
-  waitingSends: () => invoke<number>("waiting_sends"),
+  waitingSends: () => invoke<WaitingSends>("waiting_sends"),
   // Fork addition: "remind me if there's no reply".
   setDraftReminder: (draftId: number, days: number | null) =>
     invoke<void>("set_draft_reminder", { draftId, days }),
@@ -384,6 +384,15 @@ export interface UnsentDraft {
   subject: string;
   /** What the last try failed with, as the server or the app put it. */
   error: string;
+  /** Not a failure: the app ended while it was being written. */
+  interrupted: boolean;
+}
+
+/** Letters still trying to go out, and what holds them up when it is not
+ *  just the connection. */
+export interface WaitingSends {
+  count: number;
+  reason: "certificate" | "sign_in" | null;
 }
 
 export interface DirectorySettings {

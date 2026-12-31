@@ -278,14 +278,15 @@ pub fn save_draft(
     );
     conn.execute(
         "UPDATE messages SET subject = ?2, to_addrs = ?3, cc_addrs = ?4, date = ?5, size = ?6,
-                             snippet = '' WHERE id = ?1",
+                             bcc_addrs = ?7, snippet = '' WHERE id = ?1",
         params![
             copy.0,
             msg.subject,
             queries::addresses_to_json(&msg.to_addrs),
             queries::addresses_to_json(&msg.cc_addrs),
             msg.date,
-            msg.size
+            msg.size,
+            queries::addresses_to_json(&msg.bcc_addrs)
         ],
     )?;
     let dir = data_dir.join("attachments").join(copy.0.to_string());
@@ -1001,6 +1002,19 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
             .expect("the message leads back to the draft");
         assert_eq!(opened.id, id);
         assert_eq!(opened.bcc, "boss@example.com");
+        // So does the message itself, for whoever reads it.
+        let shown = db
+            .with(|conn| {
+                let thread: i64 = conn.query_row(
+                    "SELECT thread_id FROM messages WHERE id = ?1",
+                    [first[0].0],
+                    |r| r.get(0),
+                )?;
+                crate::db::bodies::get_thread(conn, thread)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.messages[0].bcc[0].addr, "boss@example.com");
         assert_eq!(opened.to, "ann@example.com, bo");
 
         // Saved again: the same message, with what it says now.

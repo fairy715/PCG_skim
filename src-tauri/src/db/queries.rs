@@ -51,9 +51,9 @@ pub fn insert_message(
                                references_ids, subject, from_name, from_addr, to_addrs, cc_addrs,
                                date, snippet, size, is_read, is_starred, has_attachments, body_state,
                                list_unsubscribe, list_unsubscribe_one_click,
-                               reply_to_addr, auth_spf, auth_dkim, auth_dmarc)
+                               reply_to_addr, auth_spf, auth_dkim, auth_dmarc, bcc_addrs)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0,
-                 ?19, ?20, ?21, ?22, ?23, ?24)",
+                 ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
     )?
     .execute(params![
         msg.account_id,
@@ -80,6 +80,7 @@ pub fn insert_message(
         msg.auth_spf,
         msg.auth_dkim,
         msg.auth_dmarc,
+        (!msg.bcc_addrs.is_empty()).then(|| addresses_to_json(&msg.bcc_addrs)),
     ])?;
     let message_pk = tx.last_insert_rowid();
 

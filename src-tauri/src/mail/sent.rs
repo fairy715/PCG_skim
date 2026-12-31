@@ -46,7 +46,11 @@ pub fn went_out(
     let tx = conn.transaction()?;
     if let Some(draft) = draft {
         // The reply reminder, if one was asked for.
-        follow_ups::record_sent(&tx, account_id, draft.id, raw, &draft.subject, &draft.to)?;
+        let to = [&draft.to, &draft.cc, &draft.bcc]
+            .into_iter()
+            .find(|field| !field.trim().is_empty())
+            .unwrap_or(&draft.to);
+        follow_ups::record_sent(&tx, account_id, draft.id, raw, &draft.subject, to)?;
         // Takes the op that sent it along.
         drafts::delete(&tx, draft.id)?;
     }

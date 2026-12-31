@@ -37,6 +37,7 @@ pub struct ExportMessage {
     pub from: Address,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
     pub is_read: bool,
     pub is_starred: bool,
     pub html: Option<String>,
@@ -177,7 +178,7 @@ pub fn load_messages(
     let mut stmt = conn.prepare_cached(
         "SELECT m.date, m.message_id, m.in_reply_to, m.references_ids, m.subject,
                 m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.is_read, m.is_starred,
-                b.body_html, b.body_text
+                b.body_html, b.body_text, m.bcc_addrs
            FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id
           WHERE m.id = ?1",
     )?;
@@ -203,6 +204,7 @@ pub fn load_messages(
                 },
                 to: queries::addresses_from_json(r.get::<_, Option<String>>(7)?.as_deref()),
                 cc: queries::addresses_from_json(r.get::<_, Option<String>>(8)?.as_deref()),
+                bcc: queries::addresses_from_json(r.get::<_, Option<String>>(13)?.as_deref()),
                 is_read: r.get::<_, i64>(9)? != 0,
                 is_starred: r.get::<_, i64>(10)? != 0,
                 html: r.get(11)?,
@@ -248,6 +250,9 @@ pub fn to_rfc822(msg: &ExportMessage) -> Vec<u8> {
     }
     if !msg.cc.is_empty() {
         header(&mut h, "Cc", &mailbox_list(&msg.cc));
+    }
+    if !msg.bcc.is_empty() {
+        header(&mut h, "Bcc", &mailbox_list(&msg.bcc));
     }
     header(
         &mut h,
@@ -532,6 +537,10 @@ mod tests {
                 addr: "ann@example.com".into(),
             }],
             cc: Vec::new(),
+            bcc: vec![Address {
+                name: None,
+                addr: "boss@example.com".into(),
+            }],
             is_read: true,
             is_starred: true,
             html: Some("<p>您好</p>".into()),
@@ -558,6 +567,8 @@ mod tests {
         assert_eq!(from.name(), Some("王小明"));
         assert_eq!(from.address(), Some("wang@example.com"));
         assert_eq!(parsed.message_id(), Some("abc@x"));
+        let bcc = parsed.bcc().and_then(|a| a.first()).expect("bcc");
+        assert_eq!(bcc.address(), Some("boss@example.com"));
         assert_eq!(parsed.in_reply_to().as_text(), Some("prev@x"));
         assert_eq!(parsed.date().map(|d| d.to_timestamp()), Some(1_765_000_000));
         assert!(parsed.body_text(0).unwrap().contains("From here on"));

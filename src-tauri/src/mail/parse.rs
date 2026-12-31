@@ -92,6 +92,9 @@ pub fn parse_headers(
     if let Some(cc) = parsed.cc() {
         msg.cc_addrs = convert_addrs(cc);
     }
+    if let Some(bcc) = parsed.bcc() {
+        msg.bcc_addrs = convert_addrs(bcc);
+    }
 
     if let Some(reply_to) = parsed.reply_to().and_then(|a| match a {
         mail_parser::Address::List(l) => l.first(),

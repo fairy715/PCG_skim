@@ -469,6 +469,7 @@
   "settings.signature_hint": "Ditambahkan di bawah semua yang Anda tulis",
   "settings.server_edit": "Ubah server",
   "settings.server_save": "Uji dan simpan",
+  "settings.password_needed": "Ini server yang berbeda. Masukkan kata sandi lagi.",
   "settings.server_password_keep": "Kosongkan untuk tetap memakai kata sandi saat ini",
   "settings.signature_ph": "Jane Doe\nAcme Inc",
   "settings.signature_image_add": "Tambah gambar",

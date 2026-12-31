@@ -412,6 +412,19 @@ pub async fn update_account_server(
         ));
     }
     let new_password = password.filter(|p| !p.is_empty());
+    // The stored password goes only where it already went. Anywhere else has
+    // to be told it anew: a script that got into the window could otherwise
+    // name a server of its own and be sent it. (As with the AI key.)
+    let moved = |old: &str, new: &str| !old.eq_ignore_ascii_case(new.trim());
+    if new_password.is_none()
+        && (moved(&current.imap_host, &input.imap_host)
+            || moved(&current.smtp_host, &input.smtp_host))
+    {
+        return Err(SkimError::other(
+            "password_needed",
+            "another server: the password has to be entered again",
+        ));
+    }
     let secret = match &new_password {
         Some(p) => p.clone(),
         None => secrets::get(&secrets::mail_key(&account_id))?

@@ -327,7 +327,14 @@ struct Engine {
     last_cred_ms: u128,
     /// The account is being taken over by another engine, or is gone.
     stopping: Arc<std::sync::atomic::AtomicBool>,
+    /// By folder, the UID its older messages have been compared down to (see
+    /// [`Engine::reconcile_flags`]).
+    reconciled: std::collections::HashMap<i64, u32>,
 }
+
+/// How many older messages are compared with the server each time a folder is
+/// synced, after the newest: some 40 KB.
+const RECONCILE_OLDER: usize = 1000;
 
 /// Where one body fetch's time actually went.
 ///
@@ -420,6 +427,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
             data_dir: data_dir.clone(),
             session: None,
             selected: None,
+            reconciled: Default::default(),
             oauth_token: oauth.clone(),
             last_ok: std::time::Instant::now(),
             prefetch_tx: None,
@@ -535,6 +543,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
             data_dir,
             session: None,
             selected: None,
+            reconciled: Default::default(),
             oauth_token: oauth,
             last_ok: std::time::Instant::now(),
             prefetch_tx: Some(fetch_tx.clone()),
@@ -1342,18 +1351,7 @@ impl Engine {
                 // \Noselect placeholder holds no mail and gets no row of its
                 // own, so it plays no role — it only has to be in the list, or
                 // it would read as a folder that vanished.
-                let listed: Vec<(String, Option<String>)> = names
-                    .iter()
-                    .map(|(imap_name, attrs)| {
-                        let attrs_joined = attrs.join(" ").to_lowercase();
-                        let role = if attrs_joined.contains("noselect") {
-                            None
-                        } else {
-                            detect_role(imap_name, &attrs_joined)
-                        };
-                        (imap_name.clone(), role)
-                    })
-                    .collect();
+                let listed = roles_of(&names);
                 let stored: Vec<(i64, String, Option<String>)> = {
                     let mut stmt = tx
                         .prepare("SELECT id, imap_name, role FROM folders WHERE account_id = ?1")?;
@@ -1375,12 +1373,10 @@ impl Engine {
                     )?;
                 }
 
-                for (imap_name, attrs) in &names {
-                    let attrs_joined = attrs.join(" ").to_lowercase();
-                    if attrs_joined.contains("noselect") {
+                for ((imap_name, role), (_, attrs)) in listed.iter().zip(&names) {
+                    if is_noselect(attrs) {
                         continue;
                     }
-                    let role = detect_role(imap_name, &attrs_joined);
                     let display_name = display_name(imap_name, &provider);
                     let sort_order = match role.as_deref() {
                         Some("inbox") => 0,
@@ -1604,7 +1600,21 @@ impl Engine {
                     });
                 }
             }
-            changed |= self.reconcile_flags(folder_id).await?;
+            let (newest, oldest) = self.reconcile_flags(folder_id, None, 500).await?;
+            changed |= newest;
+            // What was read or deleted elsewhere further back: a stretch of
+            // it each time, round and round.
+            if let Some(oldest) = oldest {
+                let below = self.reconciled.get(&folder_id).copied().unwrap_or(oldest);
+                let (older, reached) = self
+                    .reconcile_flags(folder_id, Some(below), RECONCILE_OLDER)
+                    .await?;
+                changed |= older;
+                match reached {
+                    Some(uid) => self.reconciled.insert(folder_id, uid),
+                    None => self.reconciled.remove(&folder_id),
+                };
+            }
         }
 
         let max_uid: Option<i64> = db
@@ -1822,16 +1832,25 @@ impl Engine {
     }
 
     /// Diff server flags against the newest cached window; detect expunges.
-    async fn reconcile_flags(&mut self, folder_id: i64) -> Result<bool> {
+    /// Only the newest `limit` messages below the UID `below`. Returns whether
+    /// anything changed, and the lowest UID looked at: `None` when there was
+    /// nothing, or no more is left below.
+    async fn reconcile_flags(
+        &mut self,
+        folder_id: i64,
+        below: Option<u32>,
+        limit: usize,
+    ) -> Result<(bool, Option<u32>)> {
+        let below = below.map_or(i64::MAX, i64::from);
         let cached: Vec<(i64, u32, bool, bool)> = self
             .db
             .call(move |conn| {
                 let mut stmt = conn.prepare_cached(
                     "SELECT id, uid, is_read, is_starred FROM messages
-                     WHERE folder_id = ?1 ORDER BY uid DESC LIMIT 500",
+                     WHERE folder_id = ?1 AND uid < ?2 ORDER BY uid DESC LIMIT ?3",
                 )?;
                 let rows = stmt
-                    .query_map(rusqlite::params![folder_id], |r| {
+                    .query_map(rusqlite::params![folder_id, below, limit as i64], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1839,7 +1858,7 @@ impl Engine {
             })
             .await?;
         if cached.is_empty() {
-            return Ok(false);
+            return Ok((false, None));
         }
 
         let min_uid = cached.iter().map(|(_, uid, _, _)| *uid).min().unwrap_or(1);
@@ -1925,7 +1944,7 @@ impl Engine {
                 })
                 .await?;
         }
-        Ok(changed)
+        Ok((changed, (cached.len() == limit).then_some(min_uid)))
     }
 
     // ---- bodies --------------------------------------------------------
@@ -3311,6 +3330,54 @@ fn reconcile_folders(
     (renames, goners)
 }
 
+fn is_noselect(attrs: &[String]) -> bool {
+    attrs.join(" ").to_lowercase().contains("noselect")
+}
+
+/// Every mailbox of a listing with the role it plays. A name in Chinese or
+/// Indonesian counts only where nothing else has the role: a server that
+/// marks its trash means that one, not a folder the user happens to call 垃圾桶.
+fn roles_of(names: &[(String, Vec<String>)]) -> Vec<(String, Option<String>)> {
+    let mut listed: Vec<(String, Option<String>)> = names
+        .iter()
+        .map(|(imap_name, attrs)| {
+            let role = (!is_noselect(attrs))
+                .then(|| detect_role(imap_name, &attrs.join(" ").to_lowercase()))
+                .flatten();
+            (imap_name.clone(), role)
+        })
+        .collect();
+    for i in 0..listed.len() {
+        if listed[i].1.is_some() || is_noselect(&names[i].1) {
+            continue;
+        }
+        let role = localized_role(&listed[i].0);
+        if role.is_some() && !listed.iter().any(|(_, taken)| *taken == role) {
+            listed[i].1 = role;
+        }
+    }
+    listed
+}
+
+/// The role a mailbox has by its name in Chinese or Indonesian, as servers
+/// and mail programs set up in those languages call it.
+pub(crate) fn localized_role(imap_name: &str) -> Option<String> {
+    let name = decode_imap_utf7(imap_name.rsplit(['/', '.']).next().unwrap_or(imap_name));
+    let role = match name.trim().to_lowercase().as_str() {
+        "寄件備份" | "寄件匣" | "已傳送" | "已傳送的郵件" | "已寄出" | "已发送" | "已发送邮件"
+        | "terkirim" | "item terkirim" | "pesan terkirim" => "sent",
+        "草稿" | "草稿匣" | "草稿夾" | "草稿箱" | "draf" | "konsep" => "drafts",
+        "垃圾桶" | "刪除的郵件" | "已刪除" | "已刪除的郵件" | "已删除" | "已删除邮件"
+        | "废纸篓" | "回收站" | "sampah" | "tempat sampah" | "item terhapus" => "trash",
+        "垃圾郵件" | "垃圾邮件" | "垃圾信件" | "email sampah" | "surel sampah" => {
+            "junk"
+        }
+        "封存" | "封存郵件" | "归档" | "存档" | "arsip" => "archive",
+        _ => return None,
+    };
+    Some(role.into())
+}
+
 pub(crate) fn detect_role(imap_name: &str, attrs_lower: &str) -> Option<String> {
     if imap_name.eq_ignore_ascii_case("INBOX") {
         return Some("inbox".into());
@@ -4031,6 +4098,7 @@ mod create_mailbox_tests {
 
 #[cfg(test)]
 mod fetch_queue_tests {
+    use super::{encode_imap_utf7, roles_of};
     use super::{FetchQueue, SyncCommand};
     use tokio::sync::{mpsc, oneshot};
 
@@ -4121,6 +4189,42 @@ mod fetch_queue_tests {
             b_rx.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
+    }
+
+    #[test]
+    fn a_folder_named_in_chinese_or_indonesian_has_its_role() {
+        let list = |names: &[(&str, &str)]| -> Vec<Option<String>> {
+            let names: Vec<(String, Vec<String>)> = names
+                .iter()
+                .map(|(name, attr)| (encode_imap_utf7(name), vec![attr.to_string()]))
+                .collect();
+            roles_of(&names).into_iter().map(|(_, role)| role).collect()
+        };
+        let roles = |names: &[(&str, &str)]| -> Vec<String> {
+            list(names)
+                .into_iter()
+                .map(|r| r.unwrap_or_default())
+                .collect()
+        };
+        assert_eq!(
+            roles(&[
+                ("INBOX", ""),
+                ("垃圾桶", ""),
+                ("INBOX.寄件備份", ""),
+                ("Sampah", ""),
+                ("Draf", ""),
+                ("訂單", ""),
+            ]),
+            ["inbox", "trash", "sent", "", "drafts", ""],
+            "the first of two trashes"
+        );
+        // The server says which is the trash, wherever it stands in the list.
+        assert_eq!(
+            roles(&[("垃圾桶", ""), ("Papelera", "\\Trash")]),
+            ["", "trash"]
+        );
+        assert_eq!(roles(&[("垃圾桶", ""), ("Trash", "")]), ["", "trash"]);
+        assert_eq!(roles(&[("垃圾桶", "\\Noselect")]), [""]);
     }
 
     #[test]

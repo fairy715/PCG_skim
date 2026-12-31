@@ -906,7 +906,8 @@ fn off_limits(
             .optional()?;
         let role = known
             .flatten()
-            .or_else(|| crate::mail::sync::detect_role(folder, ""));
+            .or_else(|| crate::mail::sync::detect_role(folder, ""))
+            .or_else(|| crate::mail::sync::localized_role(folder));
         if let Some(role) = role {
             if matches!(role.as_str(), "trash" | "junk" | "drafts" | "sent") {
                 return Ok(Some(role));
@@ -1445,7 +1446,14 @@ mod tests {
         assert_eq!(state(&db).2, "Orders");
 
         // Trash is out of reach, however it is spelled; archiving is not.
-        for folder in ["trash", "Trash/Old", "Deleted Items", "INBOX/Spam"] {
+        for folder in [
+            "trash",
+            "Trash/Old",
+            "Deleted Items",
+            "INBOX/Spam",
+            "垃圾桶",
+            "Sampah/2025",
+        ] {
             let (refused, err) = tool(
                 &mut server,
                 "organize_emails",

@@ -103,6 +103,20 @@ pub async fn save_directory(
     let account = account(&state, account_id).await?;
     let settings = settings.checked()?;
     let typed = (!password.is_empty()).then_some(password);
+    if typed.is_none() {
+        // The stored password goes only where it already went.
+        let owner = account.clone();
+        let current = state
+            .db
+            .call(move |conn| directory::effective(conn, &owner))
+            .await?;
+        if !current.is_some_and(|c| c.host.eq_ignore_ascii_case(&settings.host)) {
+            return Err(SkimError::other(
+                "password_needed",
+                "another server: the password has to be entered again",
+            ));
+        }
+    }
     let password = match &typed {
         Some(p) => p.clone(),
         None => self::password(&account)?

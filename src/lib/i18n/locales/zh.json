@@ -413,7 +413,7 @@
   "settings.import_done": "已导入 {count} 封邮件",
   "settings.import_done_contacts": "已导入 {count} 封邮件、{contacts} 位联系人",
   "settings.import_stopped": "导入已停止，已导入 {count} 封。再次导入同一个文件即可继续。",
-  "settings.import_some_failed": "· 有 {count} 封无法读取",
+  "settings.import_some_failed": "· 有 {count} 封无法读取，或缺少无法读取的附件",
   "settings.import_failed": "导入失败：{message}",
   "settings.export_mbox": "导出",
   "settings.export_mbox_hint": "把这个邮箱存成 mbox 文件，每个文件夹一个",

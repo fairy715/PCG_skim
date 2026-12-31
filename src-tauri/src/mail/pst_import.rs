@@ -20,9 +20,11 @@
 //! stored, so an import that is interrupted — cancelled, app closed, machine
 //! asleep — continues from where it stopped instead of starting over.
 //!
+//! A message attached to a message becomes an `.eml` file on it.
+//!
 //! Not imported: calendar items, contacts, tasks and notes (Skim is a mail
-//! client); messages attached to messages; bodies that exist only as
-//! compressed RTF (their plain-text version is used when Outlook stored one).
+//! client); bodies that exist only as compressed RTF (their plain-text version
+//! is used when Outlook stored one).
 
 use crate::db::models::{Address, NewMessage};
 use crate::db::Db;
@@ -117,7 +119,8 @@ pub struct Progress {
     pub done: u64,
     /// Messages written to the database by this run.
     pub imported: u64,
-    /// Items that could not be read or stored.
+    /// Items that could not be read or stored, or came without an attachment
+    /// that could not be read.
     pub failed: u64,
     /// Contacts added to or updated in the address book, from the file's
     /// contacts folders and distribution lists.
@@ -176,35 +179,78 @@ impl Source {
         self.store().open_folder(&entry_id)
     }
 
-    /// A message with all its properties, and the attachments that could be
-    /// read. An unreadable attachment is dropped; the message still imports.
-    fn message(&self, node: NodeId) -> std::io::Result<OpenedMessage> {
+    /// A message with all its properties and attachments.
+    fn message(&self, node: NodeId) -> std::io::Result<Opened> {
         let entry_id = self.store().properties().make_entry_id(node)?;
-        macro_rules! read {
-            ($store:expr, $message:ty, $attachment:ty) => {{
-                let message = <$message>::read($store.clone(), &entry_id, None)?;
-                let mut attachments: Vec<Rc<dyn Attachment>> = Vec::new();
-                if let Some(table) = message.attachment_table() {
-                    for row in table.rows_matrix() {
-                        let node = NodeId::from(u32::from(row.id()));
-                        if let Ok(a) = <$attachment>::read(message.clone(), node, None) {
-                            attachments.push(a);
-                        }
-                    }
-                }
-                let message: Rc<dyn Message> = message;
-                Ok((message, attachments))
-            }};
-        }
-        match self {
-            Source::Unicode(store) => read!(store, UnicodeMessage, UnicodeAttachment),
-            Source::Ansi(store) => read!(store, AnsiMessage, AnsiAttachment),
-        }
+        Ok(match self {
+            Source::Unicode(store) => {
+                unicode_opened(UnicodeMessage::read(store.clone(), &entry_id, None)?, 0)
+            }
+            Source::Ansi(store) => {
+                ansi_opened(AnsiMessage::read(store.clone(), &entry_id, None)?, 0)
+            }
+        })
     }
 }
 
-/// A message and the attachments of it that could be read.
-type OpenedMessage = (Rc<dyn Message>, Vec<Rc<dyn Attachment>>);
+/// A message as read from the file.
+struct Opened {
+    message: Rc<dyn Message>,
+    /// Each with the message it is, when it is one.
+    attachments: Vec<(Rc<dyn Attachment>, Option<Opened>)>,
+    /// Attachments, here and in attached messages, that could not be read.
+    /// The message still imports without them.
+    lost: u64,
+}
+
+/// How far messages attached to attached messages are followed.
+const MAX_ATTACHED_DEPTH: usize = 3;
+
+/// The two formats have a type each and nothing in common to read attachments
+/// through, so the same function is written out for both.
+macro_rules! opened {
+    ($name:ident, $message:ty, $attachment:ty) => {
+        fn $name(message: Rc<$message>, depth: usize) -> Opened {
+            let mut attachments: Vec<(Rc<dyn Attachment>, Option<Opened>)> = Vec::new();
+            let mut lost = 0;
+            for row in message
+                .attachment_table()
+                .into_iter()
+                .flat_map(|table| table.rows_matrix())
+            {
+                let node = NodeId::from(u32::from(row.id()));
+                let Ok(attachment) = <$attachment>::read(message.clone(), node, None) else {
+                    lost += 1;
+                    continue;
+                };
+                let letter = match attachment.data() {
+                    Some(AttachmentData::Message(letter)) if depth < MAX_ATTACHED_DEPTH => {
+                        // SAFETY: what is attached to a message of one format
+                        // is read by the same format's reader, which makes it
+                        // a `$message` and only hands it out as `dyn Message`
+                        // (outlook-pst-fixed 1.2.0, `AttachmentInner::read`;
+                        // the version is pinned). Its type is needed to read
+                        // the files in it.
+                        let letter: Rc<$message> = unsafe {
+                            Rc::from_raw(Rc::into_raw(letter.clone()).cast::<$message>())
+                        };
+                        Some($name(letter, depth + 1))
+                    }
+                    _ => None,
+                };
+                lost += letter.as_ref().map_or(0, |l| l.lost);
+                attachments.push((attachment, letter));
+            }
+            Opened {
+                message,
+                attachments,
+                lost,
+            }
+        }
+    };
+}
+opened!(unicode_opened, UnicodeMessage, UnicodeAttachment);
+opened!(ansi_opened, AnsiMessage, AnsiAttachment);
 
 /// The folders of a file worth importing.
 #[derive(Default)]
@@ -487,12 +533,8 @@ fn html_body(value: Option<&PropertyValue>, pages: Pages) -> Option<String> {
 }
 
 /// Turn a PST message into the header row and body the local store takes.
-fn convert(
-    message: &dyn Message,
-    attachments: &[Rc<dyn Attachment>],
-    account_id: &str,
-    folder_id: i64,
-) -> (NewMessage, ParsedBody) {
+fn convert(opened: &Opened, account_id: &str, folder_id: i64) -> (NewMessage, ParsedBody) {
+    let message = opened.message.as_ref();
     let props = message.properties();
     let page = |id: u16| int_of(props.get(id)).and_then(|cp| u32::try_from(cp).ok());
     let (own, internet) = (page(PR_MESSAGE_CODEPAGE), page(PR_INTERNET_CPID));
@@ -581,14 +623,20 @@ fn convert(
         .unwrap_or_default();
 
     let pictures = parse::Pictures::of(html.as_deref());
-    let files = attachments
+    let files = opened
+        .attachments
         .iter()
-        .filter_map(|a| {
-            // Only real files; a message attached to a message is not imported.
+        .filter_map(|(a, letter)| {
+            let p = a.properties();
+            if let Some(letter) = letter {
+                return Some(attached_letter(
+                    letter,
+                    text_of(p.get(PR_DISPLAY_NAME), pages),
+                ));
+            }
             let Some(AttachmentData::Binary(data)) = a.data() else {
                 return None;
             };
-            let p = a.properties();
             let name = text_of(p.get(PR_ATTACH_LONG_FILENAME), pages)
                 .or_else(|| text_of(p.get(PR_ATTACH_FILENAME), pages));
             let content_id = text_of(p.get(PR_ATTACH_CONTENT_ID), pages)
@@ -615,6 +663,55 @@ fn convert(
             attachments: files,
         },
     )
+}
+
+/// A message that was attached to another, as the `.eml` file it would have
+/// been in any other mail program.
+fn attached_letter(letter: &Opened, title: Option<String>) -> ParsedAttachment {
+    use crate::mail::export::{to_rfc822, ExportAttachment, ExportMessage};
+    let (msg, body) = convert(letter, "", 0);
+    let title = title
+        .or_else(|| msg.subject.clone())
+        .unwrap_or_else(|| "message".into());
+    let data = to_rfc822(&ExportMessage {
+        id: 0,
+        date: msg.date,
+        message_id: msg.message_id,
+        in_reply_to: msg.in_reply_to,
+        references: msg.references,
+        subject: msg.subject,
+        from: Address {
+            name: msg.from_name,
+            addr: msg.from_addr.unwrap_or_default(),
+        },
+        to: msg.to_addrs,
+        cc: msg.cc_addrs,
+        bcc: msg.bcc_addrs,
+        is_read: true,
+        is_starred: false,
+        html: body.html,
+        text: body.text,
+        attachments: body
+            .attachments
+            .into_iter()
+            .map(|a| ExportAttachment {
+                filename: a.filename,
+                mime_type: a.mime_type,
+                content_id: a.content_id,
+                inline: a.is_inline,
+                path: None,
+                data: Some(a.data),
+            })
+            .collect(),
+    });
+    ParsedAttachment {
+        filename: Some(format!("{}.eml", title.trim_end_matches(".eml"))),
+        size: data.len() as i64,
+        mime_type: Some("message/rfc822".into()),
+        content_id: None,
+        is_inline: false,
+        data,
+    }
 }
 
 // ---- the import --------------------------------------------------------------
@@ -858,7 +955,7 @@ fn run_with(
                 progress.failed += 1;
                 continue;
             }
-            let (message, attachments) = match source.message(NodeId::from(node)) {
+            let opened = match source.message(NodeId::from(node)) {
                 Ok(m) => m,
                 Err(e) => {
                     tracing::warn!(node, error = %e, "cannot read PST message");
@@ -866,7 +963,11 @@ fn run_with(
                     continue;
                 }
             };
-            let class = message.properties().message_class().unwrap_or_default();
+            let class = opened
+                .message
+                .properties()
+                .message_class()
+                .unwrap_or_default();
             if !is_mail_item(&class) {
                 continue;
             }
@@ -876,7 +977,7 @@ fn run_with(
                     None => ensure_folder(conn, account_id, &pst_folder.path)?,
                 };
                 folder_id = Some(folder);
-                let (msg, body) = convert(message.as_ref(), &attachments, account_id, folder);
+                let (msg, body) = convert(&opened, account_id, folder);
                 if let Err(e) = local_store::store_message(conn, data_dir, msg, body) {
                     return Ok(Err(e));
                 }
@@ -891,6 +992,7 @@ fn run_with(
             match stored {
                 Ok(()) => {
                     progress.imported += 1;
+                    progress.failed += u64::from(opened.lost > 0);
                     io_failures = 0;
                 }
                 Err(e) => {
@@ -1838,5 +1940,40 @@ mod tests {
         let e = identify(&path).expect_err("must be refused");
         assert_eq!(e.code(), "pst");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_attached_message_becomes_a_file_with_all_that_is_in_it() {
+        let source = Source::open(&fixture()).unwrap();
+        let db = archive_db();
+        let footing = Footing::new(&db, "arc");
+        let folders = collect_folders(&source, &AtomicBool::new(false), &footing)
+            .unwrap()
+            .unwrap();
+        // Every message of the sample, as if it were attached to another.
+        let mut files = 0;
+        for folder in &folders.mail {
+            let table = folder.folder.contents_table();
+            for row in table.into_iter().flat_map(|t| t.rows_matrix()) {
+                let opened = source.message(NodeId::from(u32::from(row.id()))).unwrap();
+                let (msg, body) = convert(&opened, "arc", 1);
+                let file = attached_letter(&opened, None);
+                assert_eq!(file.mime_type.as_deref(), Some("message/rfc822"));
+                assert!(file.filename.as_deref().unwrap().ends_with(".eml"));
+                let again =
+                    parse::parse_headers("arc", 1, 1, &file.data, None, None, true, false, false);
+                assert_eq!(again.subject, msg.subject);
+                assert_eq!(again.from_addr, msg.from_addr);
+                assert_eq!(again.message_id, msg.message_id);
+                let read = parse::parse_body(&file.data);
+                let sizes = |b: &ParsedBody| -> Vec<(Option<String>, i64)> {
+                    let of = |a: &ParsedAttachment| (a.filename.clone(), a.size);
+                    b.attachments.iter().map(of).collect()
+                };
+                assert_eq!(sizes(&read), sizes(&body));
+                files += read.attachments.len();
+            }
+        }
+        assert!(files > 0, "the sample has files");
     }
 }

@@ -103,6 +103,10 @@ async function install(show: boolean) {
   // banner has to stop being a button. Firing install() twice would extract
   // and launch two installers that then race to overwrite each other.
   state.status = "installing";
+  // An export would be cut short for good, whoever asked for the restart.
+  while ((await api.updateMoment().catch(() => null))?.exporting) {
+    await new Promise((done) => setTimeout(done, 1000));
+  }
   // Park the engines, persist the relaunch flag, fold the WAL back in — the
   // installer kills this process, so it is now or never. On a budget: a
   // stuck database must not be able to swallow the update.

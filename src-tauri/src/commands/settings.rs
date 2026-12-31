@@ -255,6 +255,9 @@ pub struct UpdateMoment {
     /// A compose window is open, a send has not gone out yet, or an import or
     /// export is running.
     busy: bool,
+    /// Mail is being exported. That cannot be taken up again after a restart,
+    /// so even one the user asks for waits for it.
+    exporting: bool,
 }
 
 #[tauri::command]
@@ -266,7 +269,8 @@ pub async fn update_moment(app: AppHandle, state: State<'_, AppState>) -> Result
         .webview_windows()
         .keys()
         .any(|label| label.starts_with("compose-"));
-    let moving_mail = crate::mail::pst_import::is_running() || crate::mail::export::is_running();
+    let exporting = crate::mail::export::is_running();
+    let moving_mail = crate::mail::pst_import::is_running() || exporting;
     let sending = state
         .db
         .read("update_moment", |conn| {
@@ -282,6 +286,7 @@ pub async fn update_moment(app: AppHandle, state: State<'_, AppState>) -> Result
         idle_secs: idle_secs(),
         hidden,
         busy: composing || moving_mail || sending,
+        exporting,
     })
 }
 

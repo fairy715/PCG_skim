@@ -108,8 +108,8 @@ pub fn create(
     forget_stale_ops(conn)?;
     conn.execute(
         "INSERT INTO drafts (account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                             subject, body_text, updated_at)
-         VALUES (?1, ?2, ?3, ?4, '', '', ?5, ?6, unixepoch())",
+                             subject, body_text, updated_at, edited)
+         VALUES (?1, ?2, ?3, ?4, '', '', ?5, ?6, unixepoch(), 0)",
         params![account_id, reply_to, mode, to, subject, body],
     )?;
     let id = conn.last_insert_rowid();
@@ -481,16 +481,61 @@ pub struct Unsent {
     pub subject: String,
     /// What the last try failed with; empty for one from an earlier version.
     pub error: String,
+    /// Not a failure: the app ended while it was being written.
+    pub interrupted: bool,
 }
 
-/// Every letter that could not be sent and still can be, oldest first.
+/// A draft nobody has seen since its window went: it is in no Drafts folder
+/// and not on its way out. (Closing the window drops such a draft; saving it
+/// gives it a Message-ID.)
+const LEFT_OPEN: &str = "origin_message_id IS NULL AND imap_message_id IS NULL
+     AND NOT EXISTS (SELECT 1 FROM pending_ops o WHERE o.kind = 'send' AND";
+
+/// The user has changed this draft.
+pub fn set_edited(conn: &Connection, draft_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE drafts SET edited = 1 WHERE id = ?1 AND edited IS NOT 2",
+        [draft_id],
+    )?;
+    Ok(())
+}
+
+/// At startup, before any window can hold a draft: those still here were open
+/// when the app ended. What was written is kept for the user to go on with;
+/// a draft nothing was written in only takes up room. (A week's grace: one
+/// the Claude connector has just made is untouched as well.)
+pub fn note_interrupted(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "UPDATE drafts SET edited = 2
+             WHERE edited = 1 AND {LEFT_OPEN} {OP_DRAFT} = drafts.id)"
+        ),
+        [],
+    )?;
+    conn.execute(
+        &format!(
+            "DELETE FROM drafts WHERE edited = 0 AND updated_at < unixepoch() - 7 * 86400
+               AND {LEFT_OPEN} {OP_DRAFT} = drafts.id)"
+        ),
+        [],
+    )?;
+    Ok(())
+}
+
+/// Every letter that could not be sent and still can be, oldest first, and
+/// after them those that were cut short.
 pub fn unsent(conn: &Connection) -> rusqlite::Result<Vec<Unsent>> {
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT d.id, COALESCE(d.subject, ''),
-                COALESCE(json_extract(o.payload, '$.error'), ''), MAX(o.id)
-         FROM pending_ops o JOIN drafts d ON d.id = {OP_DRAFT}
-         WHERE o.kind = 'send' AND o.state = 'failed'
-         GROUP BY d.id ORDER BY MAX(o.id)"
+        "SELECT * FROM (
+           SELECT d.id, COALESCE(d.subject, ''),
+                  COALESCE(json_extract(o.payload, '$.error'), ''), 0 AS cut, MAX(o.id) AS nth
+           FROM pending_ops o JOIN drafts d ON d.id = {OP_DRAFT}
+           WHERE o.kind = 'send' AND o.state = 'failed'
+           GROUP BY d.id)
+         UNION ALL
+         SELECT id, COALESCE(subject, ''), '', 1, id FROM drafts
+           WHERE edited = 2 AND {LEFT_OPEN} {OP_DRAFT} = drafts.id)
+         ORDER BY 4, 5"
     ))?;
     let rows = stmt
         .query_map([], |r| {
@@ -498,6 +543,7 @@ pub fn unsent(conn: &Connection) -> rusqlite::Result<Vec<Unsent>> {
                 draft_id: r.get(0)?,
                 subject: r.get(1)?,
                 error: r.get(2)?,
+                interrupted: r.get(3)?,
             })
         })?
         .collect();
@@ -529,6 +575,66 @@ pub fn list(conn: &Connection, account_id: &str) -> rusqlite::Result<Vec<Draft>>
 #[cfg(test)]
 mod tests {
     use crate::db::{bodies, Db};
+
+    #[test]
+    fn a_letter_the_app_ended_on_is_offered_again() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a', 'me@pci.co.id', 'custom', 'h', 'h', 0);",
+            )?;
+            let new = |conn: &rusqlite::Connection, subject: &str| {
+                super::create(conn, "a", "new", None, "", subject, "").map(|d| d.id)
+            };
+            let written = new(conn, "written")?;
+            let (saved, queued) = (new(conn, "saved")?, new(conn, "queued")?);
+            for id in [written, saved, queued] {
+                super::set_edited(conn, id)?;
+            }
+            conn.execute(
+                "UPDATE drafts SET imap_message_id = 's@x' WHERE id = ?1",
+                [saved],
+            )?;
+            bodies::enqueue_op(conn, "a", "send", &serde_json::json!({ "draftId": queued }))?;
+            let (blank, old_blank) = (new(conn, "blank")?, new(conn, "old blank")?);
+            conn.execute(
+                "UPDATE drafts SET updated_at = updated_at - 8 * 86400 WHERE id = ?1",
+                [old_blank],
+            )?;
+            // Its window is open: nothing to offer.
+            assert!(super::unsent(conn)?.is_empty());
+
+            super::note_interrupted(conn)?;
+            let offered = super::unsent(conn)?;
+            assert_eq!(offered.len(), 1, "{offered:?}");
+            assert_eq!(offered[0].subject, "written");
+            assert!(offered[0].interrupted);
+            assert!(super::get(conn, blank)?.is_some());
+            assert!(super::get(conn, old_blank)?.is_none(), "only took up room");
+
+            // Gone on with, it stays on offer until it is sent, and one that
+            // could not be sent comes before it.
+            super::set_edited(conn, written)?;
+            assert_eq!(super::unsent(conn)?.len(), 1);
+            let op = bodies::next_op(conn, "a", false)?.unwrap().0;
+            bodies::fail_op(conn, op, "550 no")?;
+            let subjects: Vec<_> = super::unsent(conn)?
+                .into_iter()
+                .map(|u| u.subject)
+                .collect();
+            assert_eq!(subjects, ["queued", "written"]);
+            bodies::enqueue_op(
+                conn,
+                "a",
+                "send",
+                &serde_json::json!({ "draftId": written }),
+            )?;
+            assert_eq!(super::unsent(conn)?.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn a_reply_keeps_its_place_when_the_original_goes() {

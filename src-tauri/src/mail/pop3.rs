@@ -879,6 +879,13 @@ impl Engine {
                     tracing::warn!(op = %kind, error = %e, "op failed");
                     let outgoing = bodies::is_outgoing(&kind);
                     held_up |= outgoing && bodies::is_about_the_server(e.code());
+                    if outgoing {
+                        let e = SkimError::other(e.code(), e.to_string());
+                        let _ = self
+                            .db
+                            .call(move |conn| bodies::note_held_up(conn, op_id, &e))
+                            .await;
+                    }
                     let Some(allowed) = bodies::allowed_failures(e.code()) else {
                         // Transient — leave it queued and retry on the next drain.
                         if outgoing {

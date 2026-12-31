@@ -524,6 +524,9 @@ fn open_database(data_dir: &std::path::Path) -> error::Result<db::Db> {
     let db = db::Db::open(&data_dir.join("skim.db"))?;
     // Fork addition: the address book's tables, before anything asks.
     db.with(|conn| contacts::ensure_schema(conn))?;
+    if let Err(e) = db.with(|conn| db::drafts::note_interrupted(conn)) {
+        tracing::warn!(error = %e, "cannot look for drafts that were left open");
+    }
     Ok(db)
 }
 

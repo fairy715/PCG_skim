@@ -90,6 +90,8 @@ pub struct MessageMeta {
     pub reply_to: Option<String>,
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
+    /// Known for the user's own messages only.
+    pub bcc: Vec<Address>,
     pub date: i64,
     pub snippet: String,
     pub is_read: bool,
@@ -231,6 +233,7 @@ pub struct NewMessage {
     pub from_addr: Option<String>,
     pub to_addrs: Vec<Address>,
     pub cc_addrs: Vec<Address>,
+    pub bcc_addrs: Vec<Address>,
     pub date: i64,
     pub snippet: Option<String>,
     pub size: Option<i64>,

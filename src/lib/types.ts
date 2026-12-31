@@ -86,6 +86,8 @@ export interface MessageMeta {
   replyTo: string | null;
   to: Address[];
   cc: Address[];
+  /** Known for the user's own messages only. */
+  bcc: Address[];
   date: number;
   snippet: string;
   isRead: boolean;

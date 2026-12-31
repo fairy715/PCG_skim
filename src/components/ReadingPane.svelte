@@ -509,6 +509,7 @@
           from: t("compose.from"),
           to: t("compose.to"),
           cc: t("compose.cc"),
+          bcc: t("compose.bcc"),
           date: t("reading.print_date"),
           attachments: t("reading.attachments"),
         },
@@ -951,7 +952,8 @@
 {/snippet}
 
 {#snippet recipientsLine(m: MessageMeta)}
-  {@const all = [...m.to, ...m.cc]}
+  {@const open = [...m.to, ...m.cc]}
+  {@const all = [...open, ...m.bcc]}
   {@const expanded = recipientsExpanded[m.id] === true}
   {@const overflow = recipientsOverflow[m.id] === true}
   <div
@@ -964,7 +966,7 @@
       {t("reading.to_me")}
     {:else}
       {#each all as a, i (i)}
-        {#if i > 0}<span class="rcpt-sep">, </span>{/if}<span class="rcpt copy-host"
+        {#if i === open.length}<span class="rcpt-sep">{i > 0 ? " · " : ""}{t("compose.bcc")}: </span>{:else if i > 0}<span class="rcpt-sep">, </span>{/if}<span class="rcpt copy-host"
           ><bdi class="rcpt-name">{a.name || a.addr}</bdi><CopyAffordance
             value={a.addr}
             label={t("reading.copy_address")}

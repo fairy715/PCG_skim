@@ -81,6 +81,7 @@ const MSGFLAG_READ: i32 = 0x1;
 const FOLLOWUP_FLAGGED: i32 = 2;
 const MAPI_TO: i32 = 1;
 const MAPI_CC: i32 = 2;
+const MAPI_BCC: i32 = 3;
 
 /// Seconds between the FILETIME epoch (1601) and the Unix epoch (1970).
 const FILETIME_UNIX_OFFSET: i64 = 11_644_473_600;
@@ -411,10 +412,11 @@ fn addr_candidate<'a>(candidates: impl IntoIterator<Item = Option<&'a String>>) 
         .map(|a| a.trim().to_string())
 }
 
-fn recipients(message: &dyn Message, pages: Pages) -> (Vec<Address>, Vec<Address>) {
-    let (mut to, mut cc) = (Vec::new(), Vec::new());
+/// To, Cc and Bcc.
+fn recipients(message: &dyn Message, pages: Pages) -> [Vec<Address>; 3] {
+    let [mut to, mut cc, mut bcc] = [const { Vec::new() }; 3];
     let Some(table) = message.recipient_table() else {
-        return (to, cc);
+        return [to, cc, bcc];
     };
     let context = table.context();
     for row in table.rows_matrix() {
@@ -446,10 +448,11 @@ fn recipients(message: &dyn Message, pages: Pages) -> (Vec<Address>, Vec<Address
         match int_of(props.get(&PR_RECIPIENT_TYPE)) {
             Some(MAPI_TO) => to.push(address),
             Some(MAPI_CC) => cc.push(address),
-            _ => {} // Bcc and originator rows are not shown
+            Some(MAPI_BCC) => bcc.push(address),
+            _ => {} // originator rows are not shown
         }
     }
-    (to, cc)
+    [to, cc, bcc]
 }
 
 fn bracketed(id: &str) -> String {
@@ -551,8 +554,12 @@ fn convert(
             msg.from_name = name.filter(|n| Some(n) != msg.from_addr.as_ref());
         }
     }
+    let [to, cc, bcc] = recipients(message, pages);
     if msg.to_addrs.is_empty() && msg.cc_addrs.is_empty() {
-        (msg.to_addrs, msg.cc_addrs) = recipients(message, pages);
+        (msg.to_addrs, msg.cc_addrs) = (to, cc);
+    }
+    if msg.bcc_addrs.is_empty() {
+        msg.bcc_addrs = bcc;
     }
     if msg.message_id.is_none() {
         msg.message_id = text(PR_INTERNET_MESSAGE_ID).map(|id| bracketed(&id));

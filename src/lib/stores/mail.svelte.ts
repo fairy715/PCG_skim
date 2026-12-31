@@ -1,7 +1,7 @@
 // Mail data store: the frontend's mirror of the Rust cache. Refreshed on
 // backend events, mutated optimistically by UI actions later.
 import { listen } from "@tauri-apps/api/event";
-import { api, errorCode, reportError, type ListFilter, type ListSort, type UnsentDraft } from "../api";
+import { api, errorCode, reportError, type ListFilter, type ListSort, type UnsentDraft, type WaitingSends } from "../api";
 import { t } from "../i18n/index.svelte";
 import type { Account, Folder, SyncState, ThreadRow } from "../types";
 
@@ -54,7 +54,7 @@ const state = $state({
    *  they are still here after a restart. */
   unsent: [] as UnsentDraft[],
   /** Letters still trying to go out after ten minutes. */
-  waitingSends: 0,
+  waitingSends: { count: 0, reason: null } as WaitingSends,
   // The last attempt to read folders or mail out of the cache failed. Without
   // this an empty list is ambiguous, and the app answers "nothing to skim" to
   // a mailbox full of mail — the one thing it must never do.
@@ -741,9 +741,9 @@ export const mail = {
   get waitingSends() {
     return state.waitingSends;
   },
-  /** Open the oldest letter that could not be sent. */
-  async openUnsent() {
-    const first = state.unsent[0];
+  /** Open the oldest letter that could not be sent, or was cut short. */
+  async openUnsent(interrupted = false) {
+    const first = state.unsent.find((u) => u.interrupted === interrupted);
     if (first) await api.openComposeWindow(first.draftId).catch(() => {});
   },
   /** Take the held send back and reopen it in a compose window. */

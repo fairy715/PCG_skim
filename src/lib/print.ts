@@ -10,6 +10,7 @@ export interface PrintLabels {
   from: string;
   to: string;
   cc: string;
+  bcc: string;
   date: string;
   attachments: string;
 }
@@ -44,6 +45,7 @@ export function printDocument(
   ];
   if (message.to.length) rows.push([labels.to, message.to.map(who).join("; ")]);
   if (message.cc.length) rows.push([labels.cc, message.cc.map(who).join("; ")]);
+  if (message.bcc?.length) rows.push([labels.bcc, message.bcc.map(who).join("; ")]);
   const files = attachments.filter((a) => !a.isInline && a.filename).map((a) => a.filename as string);
   if (files.length) rows.push([labels.attachments, files.join("; ")]);
   const header = rows

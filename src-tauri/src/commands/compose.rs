@@ -119,7 +119,10 @@ pub async fn get_draft(state: State<'_, AppState>, draft_id: i64) -> Result<Draf
 pub async fn update_draft(state: State<'_, AppState>, draft: Draft) -> Result<()> {
     state
         .db
-        .call(move |conn| drafts::update(conn, &draft))
+        .call(move |conn| {
+            drafts::update(conn, &draft)?;
+            drafts::set_edited(conn, draft.id)
+        })
         .await
 }
 
@@ -396,7 +399,10 @@ pub async fn add_draft_attachment(
     }
     state
         .db
-        .call(move |conn| draft_attachments::add(conn, draft_id, &filename, &mime_type, &data))
+        .call(move |conn| {
+            drafts::set_edited(conn, draft_id)?;
+            draft_attachments::add(conn, draft_id, &filename, &mime_type, &data)
+        })
         .await
 }
 
@@ -914,6 +920,7 @@ pub async fn edit_draft(state: State<'_, AppState>, message_id: i64) -> Result<D
         Option<String>, // cc_addrs json
         Option<String>, // message_id (RFC822 header)
         Option<String>, // in_reply_to
+        Option<String>, // bcc_addrs json
     );
     let (draft, att_coords) = state
         .db
@@ -921,7 +928,8 @@ pub async fn edit_draft(state: State<'_, AppState>, message_id: i64) -> Result<D
             use rusqlite::OptionalExtension;
             let row: Option<SourceRow> = conn
                 .query_row(
-                    "SELECT account_id, subject, to_addrs, cc_addrs, message_id, in_reply_to
+                    "SELECT account_id, subject, to_addrs, cc_addrs, message_id, in_reply_to,
+                            bcc_addrs
                      FROM messages WHERE id = ?1",
                     rusqlite::params![message_id],
                     |r| {
@@ -932,16 +940,19 @@ pub async fn edit_draft(state: State<'_, AppState>, message_id: i64) -> Result<D
                             r.get(3)?,
                             r.get(4)?,
                             r.get(5)?,
+                            r.get(6)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((account_id, subject, to_json, cc_json, header, in_reply_to)) = row else {
+            let Some((account_id, subject, to_json, cc_json, header, in_reply_to, bcc_json)) = row
+            else {
                 return Ok(None);
             };
 
             let to_field = addrs_to_field(to_json.as_deref());
             let cc_field = addrs_to_field(cc_json.as_deref());
+            let bcc_field = addrs_to_field(bcc_json.as_deref());
 
             // Prefer the plain-text body; an HTML-only draft opens empty.
             let body = bodies::get_body(conn, message_id)?
@@ -984,7 +995,7 @@ pub async fn edit_draft(state: State<'_, AppState>, message_id: i64) -> Result<D
                 reply_to_id,
                 &to_field,
                 &cc_field,
-                "",
+                &bcc_field,
                 &subject.unwrap_or_default(),
                 &body,
                 message_id,
@@ -1070,14 +1081,16 @@ pub async fn send_draft(app: AppHandle, state: State<'_, AppState>, draft_id: i6
         .ok_or_else(|| SkimError::other("mail", "draft not found"))?;
     // Said now, while the window is still open: once queued, a letter that
     // cannot be addressed would only fail after the writer has moved on.
-    for (field, required) in [(&draft.to, true), (&draft.cc, false), (&draft.bcc, false)] {
+    let mut anyone = false;
+    for field in [&draft.to, &draft.cc, &draft.bcc] {
         let (found, bad) = crate::mail::smtp::parse_recipients(field);
         if let Some(piece) = bad.first() {
             return Err(crate::mail::smtp::bad_recipient(piece));
         }
-        if required && found.is_empty() {
-            return Err(SkimError::other("no_recipient", "no valid recipients"));
-        }
+        anyone |= !found.is_empty();
+    }
+    if !anyone {
+        return Err(SkimError::other("no_recipient", "no valid recipients"));
     }
 
     let account_id = draft.account_id.clone();
@@ -1213,10 +1226,10 @@ pub async fn unsent_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::Uns
         .await
 }
 
-/// How many letters have been trying to go out for a while, so that the
-/// sidebar can say they have not (fork addition).
+/// How many letters have been trying to go out for a while, and why they have
+/// not, for the sidebar to say (fork addition).
 #[tauri::command]
-pub async fn waiting_sends(state: State<'_, AppState>) -> Result<i64> {
+pub async fn waiting_sends(state: State<'_, AppState>) -> Result<bodies::Waiting> {
     state
         .db
         .read("waiting_sends", |conn| bodies::waiting_sends(conn))

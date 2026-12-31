@@ -73,6 +73,11 @@
   // (fork addition): why, and it is not dropped by closing the window — only
   // by sending it or throwing it away.
   let unsent = $state<string | null>(null);
+  /** The app ended while this one was being written. */
+  let interrupted = $state(false);
+  // Nothing else holds on to either of the two: closing keeps them, and only
+  // sending or discarding lets them go.
+  const kept = $derived(unsent !== null || interrupted);
 
   // For the From picker (several mailboxes, fresh compose only). Replies keep
   // the account of the message they answer; once a draft is committed to a
@@ -630,8 +635,9 @@
         showCc = d.cc.length > 0 || d.bcc.length > 0;
         quoteHtml = null;
         void loadQuote();
-        const failed = (await api.unsentDrafts().catch(() => [])).find((u) => u.draftId === draftId);
-        unsent = failed?.error ?? null;
+        const listed = (await api.unsentDrafts().catch(() => [])).find((u) => u.draftId === draftId);
+        interrupted = listed?.interrupted ?? false;
+        unsent = listed && !interrupted ? listed.error : null;
         attachments = await api.listDraftAttachments(draftId);
         leftOut = await api.draftLeftOut(draftId).catch(() => null);
         remindDays = await api.draftReminder(draftId).catch(() => null);
@@ -779,7 +785,7 @@
     if (chrome) {
       // The window's ✕ saves nothing. Drop a never-saved local draft so it
       // doesn't linger as an orphaned row; a saved one stays in Drafts.
-      if (unsent !== null) await flushLocal();
+      if (kept) await flushLocal();
       else if (!committed && draft) await api.deleteDraft(draft.id).catch(() => {});
     } else {
       // Inline: closing keeps the draft — flush edits back to the server.
@@ -795,7 +801,7 @@
     if (settled) return;
     settled = true;
     if (chrome) {
-      if (unsent !== null) void flushLocal();
+      if (kept) void flushLocal();
       else if (!committed && draft) void api.deleteDraft(draft.id).catch(() => {});
     } else {
       void flushServer();
@@ -1040,10 +1046,14 @@
       <div class="error">
         {t("compose.unsent_why")}{#if unsent}<br />{sendError(unsent)}{/if}
       </div>
+    {:else if interrupted}
+      <div class="nudge" role="status">
+        <span class="nudge-text">{t("compose.interrupted_why")}</span>
+      </div>
     {/if}
 
     <footer class="bar">
-      <button class="send" onclick={() => void send()} disabled={sending || !draft.to.trim()}>
+      <button class="send" onclick={() => void send()} disabled={sending || !(draft.to + draft.cc + draft.bcc).trim()}>
         {#if sending}<ShibaThinking size={16} />{t("compose.sending")}{:else}{t("compose.send")}{/if}
       </button>
       <button class="attach" onclick={() => fileInput?.click()} title={t("compose.attach")} aria-label={t("compose.attach")}>
@@ -1102,7 +1112,7 @@
           <span class="saved-label">{t("compose.saved")}</span>
         {/if}
       {/if}
-      {#if !chrome || unsent !== null}
+      {#if !chrome || kept}
         <button class="discard" onclick={discard} title={t("compose.discard")}>
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3 4h10M6.5 4V2.5h3V4M4.5 4l.5 9.5h6l.5-9.5M6.7 6.5v5M9.3 6.5v5" /></svg>
         </button>

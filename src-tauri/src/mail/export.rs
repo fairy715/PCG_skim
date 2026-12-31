@@ -240,10 +240,9 @@ pub fn load_messages(
 /// "From ".
 pub fn to_rfc822(msg: &ExportMessage) -> Vec<u8> {
     let mut h = String::new();
-    let date = chrono::DateTime::from_timestamp(msg.date, 0)
-        .unwrap_or_default()
-        .to_rfc2822();
-    header(&mut h, "Date", &date);
+    if let Some(date) = chrono::DateTime::from_timestamp(msg.date, 0).filter(|_| msg.date > 0) {
+        header(&mut h, "Date", &date.to_rfc2822());
+    }
     header(&mut h, "From", &mailbox(&msg.from));
     if !msg.to.is_empty() {
         header(&mut h, "To", &mailbox_list(&msg.to));

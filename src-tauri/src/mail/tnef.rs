@@ -8,9 +8,8 @@
 //! attachments they are.
 //!
 //! Scope: attachment names, content and content ids, plus the plain-text or
-//! HTML body when the wrapper carries one. Compressed RTF bodies are not
-//! decoded — Outlook sends a plain-text alternative next to the wrapper, and
-//! that is what the reader already sees.
+//! HTML body when the wrapper carries one, or the words of a rich-text one. An
+//! attached message comes out as an `.eml` file beside the files in it.
 //!
 //! The input is attacker-controlled, so every read is bounds-checked and the
 //! parser returns what it has instead of panicking: a truncated or malformed
@@ -32,6 +31,14 @@ const LVL_MESSAGE: u8 = 1;
 const LVL_ATTACHMENT: u8 = 2;
 
 // MAPI property ids.
+const PR_SUBJECT: u16 = 0x0037;
+const PR_CLIENT_SUBMIT_TIME: u16 = 0x0039;
+const PR_SENT_REPRESENTING_NAME: u16 = 0x0042;
+const PR_SENT_REPRESENTING_EMAIL: u16 = 0x0065;
+const PR_SENDER_NAME: u16 = 0x0C1A;
+const PR_SENDER_EMAIL: u16 = 0x0C1F;
+const PR_SENDER_SMTP: u16 = 0x5D01;
+const PR_MESSAGE_DELIVERY_TIME: u16 = 0x0E06;
 const PR_BODY: u16 = 0x1000;
 const PR_RTF_COMPRESSED: u16 = 0x1009;
 const PR_BODY_HTML: u16 = 0x1013;
@@ -46,6 +53,7 @@ const PT_OBJECT: u16 = 0x000D;
 const PT_STRING8: u16 = 0x001E;
 const PT_UNICODE: u16 = 0x001F;
 const PT_BINARY: u16 = 0x0102;
+const PT_SYSTIME: u16 = 0x0040;
 const MV_FLAG: u16 = 0x1000;
 
 /// Embedded messages are themselves TNEF; this bounds how deep we follow them.
@@ -66,12 +74,17 @@ pub struct Tnef {
     pub attachments: Vec<TnefAttachment>,
     pub text: Option<String>,
     pub html: Option<String>,
+    /// What an attached message says of itself; the outer one has headers.
+    subject: Option<String>,
+    from_name: Option<String>,
+    from_addr: Option<String>,
+    date: Option<i64>,
     /// Something in the wrapper could not be brought out: the stream was cut
-    /// short or damaged, a named file came without its content, or an attached
-    /// message was reduced to the files in it. The wrapper is the only place
+    /// short or damaged, a named file came without its content, or the text of
+    /// an attached message could not be read. The wrapper is the only place
     /// that still has it.
     pub incomplete: bool,
-    /// The text is there only as rich text, which is not decoded.
+    /// The text is there only as rich text that could not be read.
     pub rtf_only: bool,
 }
 
@@ -138,6 +151,7 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
     // A name whose content never came (a cut-short stream) is not a file.
     let mut has_data = false;
     let mut has_rtf = false;
+    let mut rtf = None;
 
     // Every `?`-like exit below is a `break`: whatever was complete is kept.
     loop {
@@ -176,7 +190,15 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
             (LVL_MESSAGE, ATT_MAPI_PROPS) => {
                 for prop in parse_props(value).0 {
                     match (prop.id, &prop.value) {
+                        (PR_RTF_COMPRESSED, PropValue::Bytes(b)) => {
+                            has_rtf = true;
+                            rtf = crate::mail::rtf::text_of_compressed(b);
+                        }
                         (PR_RTF_COMPRESSED, _) => has_rtf = true,
+                        (PR_CLIENT_SUBMIT_TIME, PropValue::Time(t)) => out.date = Some(*t),
+                        (PR_MESSAGE_DELIVERY_TIME, PropValue::Time(t)) => {
+                            out.date.get_or_insert(*t);
+                        }
                         (PR_BODY, PropValue::Text(t)) if !t.trim().is_empty() => {
                             out.text.get_or_insert_with(|| t.clone());
                         }
@@ -194,6 +216,16 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
                             if !t.trim().is_empty() {
                                 out.html.get_or_insert(t);
                             }
+                        }
+                        (PR_SUBJECT, v) => out.subject = v.text(codepage),
+                        (PR_SENDER_NAME | PR_SENT_REPRESENTING_NAME, v) => {
+                            out.from_name = out.from_name.or_else(|| v.text(codepage));
+                        }
+                        (PR_SENDER_SMTP, v) => out.from_addr = v.text(codepage),
+                        (PR_SENDER_EMAIL | PR_SENT_REPRESENTING_EMAIL, v) => {
+                            // Inside a company this is a directory name.
+                            let addr = v.text(codepage).filter(|a| a.contains('@'));
+                            out.from_addr = out.from_addr.or(addr);
                         }
                         _ => {}
                     }
@@ -244,10 +276,16 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
                                 .flatten();
                             match inner {
                                 Some(inner) => {
-                                    out.incomplete |= inner.incomplete
-                                        || inner.rtf_only
-                                        || inner.text.is_some()
-                                        || inner.html.is_some();
+                                    out.incomplete |= inner.incomplete || inner.rtf_only;
+                                    // Its files are listed and are in the
+                                    // `.eml`: done at every level, a few
+                                    // nested messages would grow tenfold.
+                                    let letter = as_letter(&inner);
+                                    if depth == 0 {
+                                        out.attachments.extend(letter);
+                                    } else {
+                                        out.incomplete |= letter.is_some();
+                                    }
                                     out.attachments.extend(inner.attachments);
                                     expanded = true;
                                 }
@@ -274,8 +312,65 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
     finish(&mut out, current, legacy_title, expanded, has_data);
     out.incomplete |= out.attachments.len() > MAX_ATTACHMENTS;
     out.attachments.truncate(MAX_ATTACHMENTS);
-    out.rtf_only = has_rtf && out.text.is_none() && out.html.is_none();
+    if out.text.is_none() && out.html.is_none() {
+        out.rtf_only = has_rtf && rtf.is_none();
+        out.text = rtf;
+    }
     Some(out)
+}
+
+/// An attached message with a text of its own, as the `.eml` file it would
+/// have been in any other mail program. One that only carries files is those.
+fn as_letter(inner: &Tnef) -> Option<TnefAttachment> {
+    use crate::mail::export::{to_rfc822, ExportAttachment, ExportMessage};
+    if inner.text.is_none() && inner.html.is_none() {
+        return None;
+    }
+    let pictures = crate::mail::parse::Pictures::of(inner.html.as_deref());
+    let title = inner
+        .subject
+        .as_deref()
+        .map_or_else(String::new, |s| s.replace(['/', '\\'], "-"));
+    let data = to_rfc822(&ExportMessage {
+        id: 0,
+        date: inner.date.unwrap_or(0),
+        message_id: None,
+        in_reply_to: None,
+        references: Vec::new(),
+        subject: inner.subject.clone(),
+        from: crate::db::models::Address {
+            name: inner.from_name.clone(),
+            addr: inner.from_addr.clone().unwrap_or_default(),
+        },
+        to: Vec::new(),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        is_read: true,
+        is_starred: false,
+        html: inner.html.clone(),
+        text: inner.text.clone(),
+        attachments: inner
+            .attachments
+            .iter()
+            .map(|a| ExportAttachment {
+                filename: a.filename.clone(),
+                mime_type: a.mime_type.clone(),
+                content_id: a.content_id.clone(),
+                inline: pictures.show(a.mime_type.as_deref(), a.content_id.as_deref()),
+                path: None,
+                data: Some(a.data.clone()),
+            })
+            .collect(),
+    });
+    Some(TnefAttachment {
+        filename: Some(format!(
+            "{}.eml",
+            if title.is_empty() { "message" } else { &title }
+        )),
+        mime_type: Some("message/rfc822".into()),
+        content_id: None,
+        data,
+    })
 }
 
 /// Close the attachment being assembled and keep it if it carries content.
@@ -326,14 +421,20 @@ enum PropValue {
     Bytes(Vec<u8>),
     /// `PT_OBJECT` content with its 16-byte interface id already removed.
     Object(Vec<u8>),
+    /// Unix seconds.
+    Time(i64),
 }
 
 impl PropValue {
     fn into_text(self, codepage: u32) -> Option<String> {
+        self.text(codepage)
+    }
+
+    fn text(&self, codepage: u32) -> Option<String> {
         let text = match self {
-            PropValue::Text(t) => t,
-            PropValue::Bytes(b) => decode_string8(&b, codepage),
-            PropValue::Object(_) => return None,
+            PropValue::Text(t) => t.clone(),
+            PropValue::Bytes(b) => decode_string8(b, codepage),
+            PropValue::Object(_) | PropValue::Time(_) => return None,
         };
         Some(text).filter(|t| !t.trim().is_empty())
     }
@@ -379,6 +480,15 @@ fn parse_prop(r: &mut Reader<'_>, props: &mut Vec<Prop>) -> Option<()> {
     let multi = raw_type & MV_FLAG != 0;
     let ty = raw_type & !MV_FLAG;
     match ty {
+        PT_SYSTIME if !multi => {
+            let ticks = u64::from(r.u32()?) | u64::from(r.u32()?) << 32;
+            // 100 ns since 1601.
+            let unix = i64::try_from(ticks / 10_000_000).ok()? - 11_644_473_600;
+            if unix > 0 {
+                let value = PropValue::Time(unix);
+                props.push(Prop { id, value });
+            }
+        }
         PT_STRING8 | PT_UNICODE | PT_BINARY | PT_OBJECT => {
             // Variable-length values always carry a count, even when single.
             let values = r.u32()?;
@@ -461,6 +571,12 @@ pub(crate) fn system_code_page() -> u32 {
     return unsafe { windows::Win32::Globalization::GetACP() };
     #[cfg(not(windows))]
     1252
+}
+
+/// Decode bytes that are known to be in `codepage`.
+pub(crate) fn decode_page(bytes: &[u8], codepage: u32) -> String {
+    let (text, _) = encoding_for(codepage).decode_without_bom_handling(bytes);
+    text.into_owned()
 }
 
 fn encoding_for(codepage: u32) -> &'static encoding_rs::Encoding {
@@ -876,8 +992,53 @@ mod tests {
             .unwrap()
         };
         assert!(!holding(one_file("a.txt", b"a")).incomplete);
-        let text = stream(&[attribute(LVL_MESSAGE, ATT_BODY, b"See below\0")]);
-        assert!(holding(text).incomplete);
+        let text = stream(&[
+            attribute(LVL_MESSAGE, ATT_BODY, b"See below\0"),
+            attribute(
+                LVL_MESSAGE,
+                ATT_MAPI_PROPS,
+                &props(&[
+                    prop_binary(PT_STRING8, PR_SUBJECT, b"Re: 1/2 price\0"),
+                    prop_binary(PT_STRING8, PR_SENDER_NAME, b"Ann\0"),
+                    prop_binary(PT_STRING8, PR_SENDER_EMAIL, b"/O=PCG/CN=ANN\0"),
+                    prop_binary(PT_STRING8, PR_SENT_REPRESENTING_EMAIL, b"ann@x.com\0"),
+                ]),
+            ),
+            one_file("a.txt", b"a")[6..].to_vec(),
+        ]);
+        let t = holding(text);
+        assert!(!t.incomplete, "nothing is missing");
+        let names: Vec<_> = t
+            .attachments
+            .iter()
+            .map(|a| a.filename.as_deref())
+            .collect();
+        assert_eq!(names, [Some("Re: 1-2 price.eml"), Some("a.txt")]);
+        let eml = mail_parser::MessageParser::default()
+            .parse(&t.attachments[0].data)
+            .unwrap();
+        assert_eq!(eml.subject(), Some("Re: 1/2 price"));
+        let from = eml.from().and_then(|a| a.first()).unwrap();
+        assert_eq!(
+            (from.name(), from.address()),
+            (Some("Ann"), Some("ann@x.com"))
+        );
+        assert!(eml.date().is_none(), "none is known");
+        assert_eq!(eml.body_text(0).unwrap().trim(), "See below");
+        assert_eq!(eml.attachments().count(), 1);
+        // One inside another: the outer is a letter, the wrapper is kept.
+        let note = stream(&[attribute(LVL_MESSAGE, ATT_BODY, b"Inner\0")]);
+        let object = [&[0u8; 16][..], &note].concat();
+        let t = holding(stream(&[
+            attribute(LVL_MESSAGE, ATT_BODY, b"Outer\0"),
+            attribute(LVL_ATTACHMENT, ATT_ATTACH_RENDDATA, &[0; 14]),
+            attribute(
+                LVL_ATTACHMENT,
+                ATT_ATTACHMENT,
+                &props(&[prop_binary(PT_OBJECT, PR_ATTACH_DATA, &object)]),
+            ),
+        ]));
+        assert_eq!((t.attachments.len(), t.incomplete), (1, true));
         let rtf = props(&[prop_binary(PT_BINARY, PR_RTF_COMPRESSED, b"LZFu")]);
         assert!(holding(stream(&[attribute(LVL_MESSAGE, ATT_MAPI_PROPS, &rtf)])).incomplete);
     }

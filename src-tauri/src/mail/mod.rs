@@ -15,6 +15,7 @@ pub mod pop3;
 pub mod pop3_client;
 pub mod pst_contacts;
 pub mod pst_import;
+pub mod rtf;
 pub mod sanitize;
 pub mod sent;
 pub mod smtp;

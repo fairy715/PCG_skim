@@ -23,8 +23,7 @@
 //! A message attached to a message becomes an `.eml` file on it.
 //!
 //! Not imported: calendar items, contacts, tasks and notes (Skim is a mail
-//! client); bodies that exist only as compressed RTF (their plain-text version
-//! is used when Outlook stored one).
+//! client). Of a body that exists only as rich text, the words are.
 
 use crate::db::models::{Address, NewMessage};
 use crate::db::Db;
@@ -74,6 +73,7 @@ const PR_ATTACH_LONG_FILENAME: u16 = 0x3707;
 const PR_ATTACH_MIME_TAG: u16 = 0x370E;
 const PR_ATTACH_CONTENT_ID: u16 = 0x3712;
 const PR_SMTP_ADDRESS: u16 = 0x39FE;
+const PR_RTF_COMPRESSED: u16 = 0x1009;
 const PR_INTERNET_CPID: u16 = 0x3FDE;
 const PR_MESSAGE_CODEPAGE: u16 = 0x3FFD;
 const PR_SENDER_SMTP: u16 = 0x5D01;
@@ -616,7 +616,12 @@ fn convert(opened: &Opened, account_id: &str, folder_id: i64) -> (NewMessage, Pa
     }
 
     let html = html_body(props.get(PR_HTML), [on_the_net, in_mapi]);
-    let body_text = text(PR_BODY).or_else(|| html.as_deref().map(parse::html_to_text));
+    let body_text = text(PR_BODY)
+        .or_else(|| html.as_deref().map(parse::html_to_text))
+        .or_else(|| match props.get(PR_RTF_COMPRESSED)? {
+            PropertyValue::Binary(rtf) => crate::mail::rtf::text_of_compressed(rtf.buffer()),
+            _ => None,
+        });
     let snippet = body_text
         .as_deref()
         .map(parse::make_snippet)

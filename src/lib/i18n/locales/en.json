@@ -473,6 +473,7 @@
   "settings.signature_hint": "Added below everything you write",
   "settings.server_edit": "Edit servers",
   "settings.server_save": "Test and save",
+  "settings.password_needed": "This is a different server. Enter the password again.",
   "settings.server_password_keep": "Leave blank to keep the current password",
   "settings.signature_ph": "Jane Doe\nAcme Inc",
   "settings.signature_image_add": "Add a picture",

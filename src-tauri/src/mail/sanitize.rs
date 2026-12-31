@@ -577,6 +577,9 @@ fn table_style(value: &str) -> Option<String> {
 }
 
 /// The name of a serialized tag: `td` for `<td style="…">` and for `</td>`.
+/// Elements that have no closing tag.
+const VOID: &[&str] = &["area", "br", "col", "hr", "img", "wbr"];
+
 fn tag_name(tag: &str) -> &str {
     let name = tag.trim_start_matches('<').trim_start_matches('/');
     let end = name
@@ -823,7 +826,38 @@ pub struct QuotedHtml {
     any_table: bool,
 }
 
+/// Whether an element's own style hides it with everything in it.
+fn hides(tag: &str) -> bool {
+    styles_of(tag).any(|(prop, val)| prop == "display" && val.eq_ignore_ascii_case("none"))
+}
+
+/// The size an element gives its text, if it says: whether that is nothing.
+/// Not inherited blindly — a table cell is often set to 0 to close the gaps
+/// between blocks that say their own size.
+fn zero_size(tag: &str) -> Option<bool> {
+    styles_of(tag)
+        .filter(|(prop, _)| *prop == "font-size")
+        .last()
+        .map(|(_, val)| {
+            let number = val.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+            number.trim().parse::<f32>().is_ok_and(|n| n == 0.0)
+        })
+}
+
+/// The declarations [`filter_style`] left on a serialized tag.
+fn styles_of(tag: &str) -> impl Iterator<Item = (&str, &str)> {
+    tag.split_once(" style=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map_or("", |(style, _)| style)
+        .split(';')
+        .filter_map(|decl| decl.split_once(':'))
+        .map(|(prop, val)| (prop.trim(), val.trim()))
+}
+
 /// Clean a received message's HTML to be quoted in a reply or a forward.
+///
+/// Text its sender hid is left out: whoever quotes it has not seen it, and
+/// would pass it on under their own name.
 ///
 /// The rules are the reading pane's own ([`email_cleaner`]): what a message
 /// looks like when it is read is what it looks like quoted. Pictures are
@@ -900,7 +934,33 @@ fn quote_with(
     // Whether anything a reader would see is left: a word or an image.
     let mut anything = false;
     let mut any_table = false;
+    // Of each element that is open: whether it is hidden, and whether its
+    // text has no size. (The serializer closes all it opens.)
+    let mut open: Vec<(bool, bool)> = Vec::new();
     for piece in pieces(&clean) {
+        let (hidden, sizeless) = open.last().copied().unwrap_or_default();
+        match &piece {
+            Piece::Tag(tag) if tag.starts_with("</") => {
+                open.pop();
+            }
+            Piece::Tag(tag) if VOID.contains(&tag_name(tag)) => {
+                if hides(tag) {
+                    continue;
+                }
+            }
+            Piece::Tag(tag) => {
+                let hidden = hidden || hides(tag);
+                open.push((hidden, zero_size(tag).unwrap_or(sizeless)));
+                if hidden {
+                    continue;
+                }
+            }
+            Piece::Text(_) if sizeless => continue,
+            Piece::Text(_) => {}
+        }
+        if hidden {
+            continue;
+        }
         match piece {
             Piece::Tag(tag) if tag.starts_with("<img") => {
                 // Without a source it shows nothing (or a broken-image box):
@@ -2296,5 +2356,31 @@ mod tests {
         assert_eq!(out.html.matches("<blockquote").count(), 201);
         assert_eq!(out.html.matches("</blockquote>").count(), 201);
         assert!(!outside_blockquotes(&out.html).contains("inside"));
+    }
+
+    #[test]
+    fn what_the_sender_hid_is_not_quoted() {
+        let quote = |html: &str| quote_html(html, &HashMap::new());
+        let q = quote(
+            "<div style=\"display:none !important\">secret<b>more</b><br>x</div>\
+             <p>Dear all,</p><p>price is <b>5</b> &lt; 6<br>\
+             <span style=\"font-size:0px\">nothing</span>bye</p>\
+             <img style=\"display:none\" src=\"cid:a\">\
+             <table><tr><td style=\"font-size:0\">gap<div style=\"font-size:14px\">A</div></td>\
+             <td>1</td></tr><tr><td>B</td><td>2</td></tr></table>\
+             <pre>one\n  two</pre>",
+        )
+        .unwrap();
+        for hidden in ["secret", "more", "nothing", "gap"] {
+            assert!(!q.html.contains(hidden), "{hidden}: {}", q.html);
+        }
+        for shown in ["Dear all,", "<b>5</b> &lt; 6", ">A</div>", "one\n  two"] {
+            assert!(q.html.contains(shown), "{shown}: {}", q.html);
+        }
+        // Every element that is open is closed again.
+        let count = |what: &str| q.html.matches(what).count();
+        assert_eq!(count("<div"), count("</div"));
+        assert_eq!(count("<td"), count("</td"));
+        assert!(quote("<div style=\"display:none\">all of it</div>").is_none());
     }
 }

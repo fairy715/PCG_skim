@@ -607,7 +607,7 @@
       mail.accountUpdated(updated);
       serverEdit = null;
     } catch (e) {
-      s.error = errorMessage(e);
+      s.error = errorCode(e) === "password_needed" ? t("settings.password_needed") : errorMessage(e);
       s.busy = false;
     }
   }
@@ -728,6 +728,7 @@
   function directoryError(e: unknown): string {
     const code = errorCode(e);
     if (code === "directory_auth") return t("settings.directory_err_auth");
+    if (code === "password_needed") return t("settings.password_needed");
     if (code === "directory_insecure" || code === "tls") return t("settings.directory_err_insecure");
     if (code === "network") return t("settings.directory_err_network");
     return errorMessage(e);

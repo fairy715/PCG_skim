@@ -437,7 +437,7 @@
   "settings.import_done": "已匯入 {count} 封郵件",
   "settings.import_done_contacts": "已匯入 {count} 封郵件、{contacts} 位聯絡人",
   "settings.import_stopped": "匯入已停止，已匯入 {count} 封。再次匯入同一個檔案即可繼續。",
-  "settings.import_some_failed": "· 有 {count} 封讀不出來",
+  "settings.import_some_failed": "· 有 {count} 封讀不出來，或少了讀不出來的附件",
   "settings.import_failed": "匯入失敗：{message}",
   "settings.export_mbox": "匯出",
   "settings.export_mbox_hint": "把這個信箱存成 mbox 檔，每個資料夾一個",

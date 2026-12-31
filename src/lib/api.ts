@@ -354,7 +354,9 @@ export const api = {
   updateNotInstalled: () => invoke<void>("update_not_installed"),
   /** Fork: whether now is a quiet moment to install a downloaded update. */
   updateMoment: () =>
-    invoke<{ idleSecs: number; hidden: boolean; busy: boolean }>("update_moment"),
+    invoke<{ idleSecs: number; hidden: boolean; busy: boolean; exporting: boolean }>(
+      "update_moment",
+    ),
 };
 
 /** Record a frontend failure in `skim-frontend.log`, next to the panic log.

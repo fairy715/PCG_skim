@@ -501,6 +501,29 @@ struct Importer<'a> {
 }
 
 impl Importer<'_> {
+    /// Whether this file was imported before messages were noted by their id.
+    fn noted_by_place(&self, item: &Item) -> bool {
+        let file = format!("{}#", item.rel);
+        self.already.iter().any(|key| {
+            key.strip_prefix(&file)
+                .is_some_and(|place| place.bytes().all(|b| b.is_ascii_digit()))
+        })
+    }
+
+    /// Whether the message `id` is in the folder this file goes to.
+    fn has(&self, item: &Item, id: &Option<String>) -> Result<bool> {
+        let Some(id) = id else { return Ok(false) };
+        let (account, folder) = (self.account_id, item.folder.join("/"));
+        self.db.with(|conn| {
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
+                                WHERE m.account_id = ?1 AND m.message_id = ?2 AND f.imap_name = ?3)",
+                rusqlite::params![account, id, folder],
+                |r| r.get(0),
+            )
+        })
+    }
+
     /// Store one message. `Err` only when the disk keeps failing.
     fn store(
         &mut self,
@@ -669,6 +692,7 @@ pub fn run_with(
                     }
                 };
                 let mut mbox = Mbox::new(BufReader::with_capacity(256 * 1024, file));
+                let by_place = importer.noted_by_place(item);
                 loop {
                     if cancel.load(Ordering::Relaxed) {
                         progress.phase = Phase::Cancelled;
@@ -684,14 +708,27 @@ pub fn run_with(
                         }
                     };
                     tick(&mut progress, &mut report);
-                    let key = format!("{}#{start}", item.rel);
-                    if importer.already.contains(&key) {
-                        continue;
-                    }
+                    // Where it stands in the file is how messages were known
+                    // up to 1.0.71, and still is for one without an id.
+                    let place = format!("{}#{start}", item.rel);
+                    let known = importer.already.contains(&place);
                     let Some(raw) = raw else {
-                        progress.failed += 1;
+                        progress.failed += u64::from(!known);
                         continue;
                     };
+                    let id = crate::db::follow_ups::message_id_of(&raw);
+                    // Thunderbird closes the gaps deleted mail leaves in the
+                    // file, and then every message stands somewhere else.
+                    let key = match &id {
+                        Some(id) => format!("{}#{id}#{}", item.rel, raw.len()),
+                        None => place,
+                    };
+                    if known
+                        || importer.already.contains(&key)
+                        || (by_place && importer.has(item, &id)?)
+                    {
+                        continue;
+                    }
                     importer.store(item, key, &raw, &mut progress)?;
                 }
             }
@@ -943,6 +980,57 @@ mod tests {
             })
             .unwrap();
         assert_eq!(starred, "three");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn a_folder_thunderbird_compacted_is_not_imported_twice() {
+        let root = tempdir();
+        let data_dir = tempdir();
+        let letter = |id: &str| {
+            format!(
+                "From - Mon Jan  1 00:00:00 2024\nMessage-ID: <{id}@x>\nSubject: {id}\n\nbody\n\n"
+            )
+        };
+        let path = root.join("Inbox");
+        let write = |ids: &[&str]| {
+            std::fs::write(&path, ids.iter().map(|id| letter(id)).collect::<String>()).unwrap();
+        };
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('arch', 'x', 'local', 'x', '', 0)",
+                [],
+            )
+        })
+        .unwrap();
+        let never = AtomicBool::new(false);
+        let run = || {
+            run_with(&db, &data_dir, "arch", &root, &never, 1, |_| {})
+                .unwrap()
+                .imported
+        };
+        write(&["one", "two", "six"]);
+        assert_eq!(run(), 3);
+        // The first is gone, and "two" now stands where it stood.
+        write(&["two", "six", "ten"]);
+        assert_eq!(run(), 1);
+        // One the user has deleted here stays deleted.
+        db.with(|conn| conn.execute("DELETE FROM messages WHERE subject = 'six'", []))
+            .unwrap();
+        assert_eq!(run(), 0);
+        // An import from before messages were noted by their id.
+        db.with(|conn| {
+            conn.execute_batch(
+                "DELETE FROM mail_file_imported;
+                 INSERT INTO mail_file_imported VALUES ('arch', 'Inbox#0');",
+            )
+        })
+        .unwrap();
+        write(&["one", "two", "ten", "new"]);
+        assert_eq!(run(), 1, "only the new one");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&data_dir);
     }

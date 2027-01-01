@@ -30,6 +30,8 @@ const state = $state({
   progress: 0,
   /** The download started on its own (fork): nothing to show unless it fails. */
   background: false,
+  /** Asked to restart while mail is being exported (fork). */
+  held: false,
   /** Set on the first boot after an update (fork): "updated to vX". */
   installed: null as string | null,
 });
@@ -83,6 +85,7 @@ function watchForMoment() {
     if (state.status !== "ready") return;
     try {
       const m = await api.updateMoment();
+      state.held &&= m.exporting;
       if (m.busy || (!m.hidden && m.idleSecs < AWAY_SECS)) return;
       // Hidden: come back in the tray, as it was. Away from a visible window:
       // come back visible, so the screen they return to looks the same.
@@ -103,9 +106,14 @@ async function install(show: boolean) {
   // banner has to stop being a button. Firing install() twice would extract
   // and launch two installers that then race to overwrite each other.
   state.status = "installing";
-  // An export would be cut short for good, whoever asked for the restart.
-  while ((await api.updateMoment().catch(() => null))?.exporting) {
-    await new Promise((done) => setTimeout(done, 1000));
+  // An export would be cut short for good, whoever asked for the restart. The
+  // button says so, and watchForMoment takes it from there: by the time the
+  // export is over a letter may be open, or its folder still on the screen.
+  const moment = await api.updateMoment().catch(() => null);
+  state.held = moment?.exporting ?? false;
+  if (state.held) {
+    state.status = "ready";
+    return;
   }
   // Park the engines, persist the relaunch flag, fold the WAL back in — the
   // installer kills this process, so it is now or never. On a budget: a
@@ -166,6 +174,9 @@ export const updater = {
   },
   get progress() {
     return state.progress;
+  },
+  get held() {
+    return state.held;
   },
 
   /** Boot path. `settings` is the get_settings map (may be empty when the

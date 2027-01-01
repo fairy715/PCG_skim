@@ -388,8 +388,11 @@ export interface UnsentDraft {
   subject: string;
   /** What the last try failed with, as the server or the app put it. */
   error: string;
-  /** Not a failure: the app ended while it was being written. */
+  /** Not a failure to send: the app ended while it was being written, or (then
+   *  there is an `error`) it could not be put in Drafts. */
   interrupted: boolean;
+  /** It is open in a window right now. */
+  open: boolean;
 }
 
 /** Letters still trying to go out, and what holds them up when it is not

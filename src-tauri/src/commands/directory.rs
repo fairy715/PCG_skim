@@ -113,45 +113,69 @@ pub async fn save_directory(
     let account = account(&state, account_id).await?;
     let settings = settings.checked()?;
     let typed = (!password.is_empty()).then_some(password);
-    if typed.is_none() {
-        // The stored password goes only where it already went.
-        let owner = account.clone();
-        let current = state
-            .db
-            .call(move |conn| directory::effective(conn, &owner))
-            .await?;
-        if !current.is_some_and(|c| c.host.eq_ignore_ascii_case(&settings.host)) {
-            return Err(SkimError::other(
-                "password_needed",
-                "another server: the password has to be entered again",
-            ));
-        }
-    }
     let password = match &typed {
         Some(p) => p.clone(),
-        None => self::password(&account)?
-            .ok_or_else(|| SkimError::other("directory_auth", "no password for the directory"))?,
+        None => {
+            // The server and the password it goes to are read as one: turned
+            // off in between, the directory would be sent the mail password.
+            let _changing = CHANGING.lock().await;
+            known_server(&state, &account, &settings).await?;
+            self::password(&account)?.ok_or_else(|| {
+                SkimError::other("directory_auth", "no password for the directory")
+            })?
+        }
     };
     let found = directory::search(&settings, &password, &account.email, LIMIT).await?;
     let _changing = CHANGING.lock().await;
-    if let Some(p) = &typed {
-        secrets::set(&directory::password_key(&account.id), p)?;
+    let key = directory::password_key(&account.id);
+    let before = secrets::get(&key)?;
+    match &typed {
+        Some(p) => secrets::set(&key, p)?,
+        None => known_server(&state, &account, &settings).await?,
     }
     let id = account.id.clone();
-    state
+    let saved = state
         .db
         .call(move |conn| directory::save(conn, &id, &settings))
-        .await?;
+        .await;
+    if let (Err(e), Some(_)) = (&saved, &typed) {
+        tracing::warn!(error = %e, "cannot save the directory");
+        // The new password is not for the old server.
+        match before {
+            Some(old) => secrets::set(&key, &old)?,
+            None => secrets::delete(&key)?,
+        }
+    }
+    saved?;
     Ok(found)
+}
+
+/// The stored password goes only where it already went.
+async fn known_server(state: &AppState, account: &Account, settings: &Settings) -> Result<()> {
+    let owner = account.clone();
+    let current = state
+        .db
+        .call(move |conn| directory::effective(conn, &owner))
+        .await?;
+    if current.is_some_and(|c| c.host.eq_ignore_ascii_case(&settings.host)) {
+        return Ok(());
+    }
+    Err(SkimError::other(
+        "password_needed",
+        "another server: the password has to be entered again",
+    ))
 }
 
 /// No directory for this account.
 #[tauri::command]
 pub async fn turn_off_directory(state: State<'_, AppState>, account_id: String) -> Result<()> {
     let _changing = CHANGING.lock().await;
-    secrets::delete(&directory::password_key(&account_id))?;
+    let key = directory::password_key(&account_id);
+    // The server first: left behind without its own password, it would be
+    // sent the mail password.
     state
         .db
         .call(move |conn| directory::turn_off(conn, &account_id))
-        .await
+        .await?;
+    secrets::delete(&key)
 }

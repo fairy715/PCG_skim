@@ -569,6 +569,17 @@
     error: string;
   } | null>(null);
 
+  /** The stored password is not handed to another server: it has to be typed. */
+  const another = (was: string | undefined, now: string) =>
+    was?.toLowerCase() !== now.trim().toLowerCase();
+  const serverMoved = $derived.by(() => {
+    const was = mail.accounts.find((a) => a.id === serverEdit?.id);
+    return (
+      !!serverEdit &&
+      (another(was?.imapHost, serverEdit.imapHost) || another(was?.smtpHost, serverEdit.smtpHost))
+    );
+  });
+
   function editServers(a: Account) {
     serverEdit = {
       id: a.id,
@@ -710,6 +721,10 @@
         .catch(() => {});
     }
   });
+
+  const dirMoved = $derived(
+    !!dirEdit && another(directories[dirEdit.id]?.settings?.host, dirEdit.host),
+  );
 
   function editDirectory(a: Account) {
     const s = directories[a.id]?.settings;
@@ -1166,7 +1181,8 @@
                         <input
                           type="password"
                           bind:value={serverEdit.password}
-                          placeholder={t("settings.server_password_keep")}
+                          placeholder={t(serverMoved ? "settings.password_needed" : "settings.server_password_keep")}
+                          required={serverMoved}
                           autocomplete="off"
                         />
                       </label>
@@ -1258,12 +1274,14 @@
                           <input
                             type="password"
                             bind:value={dirEdit.password}
-                            placeholder={dir.ownPassword
+                            placeholder={dirMoved
+                              ? t("settings.password_needed")
+                              : dir.ownPassword
                               ? t("settings.server_password_keep")
                               : account.authKind === "password"
                                 ? t("settings.directory_password_mail")
                                 : ""}
-                            required={!dir.ownPassword && account.authKind !== "password"}
+                            required={dirMoved || (!dir.ownPassword && account.authKind !== "password")}
                             autocomplete="off"
                           />
                         </label>
@@ -1897,7 +1915,9 @@
                     {/if}
                   </div>
                   {#if updater.status === "ready"}
-                    <button class="ghost" onclick={() => updater.restart()}>{t("update.restart")}</button>
+                    <button class="ghost" onclick={() => updater.restart()}>
+                      {updater.held ? t("update.after_export") : t("update.restart")}
+                    </button>
                   {:else if updater.status === "available"}
                     <button class="ghost" onclick={() => updater.download()}>
                       {t("settings.update_get", { version: updater.version ?? "" })}

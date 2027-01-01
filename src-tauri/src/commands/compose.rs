@@ -1219,11 +1219,19 @@ pub async fn undo_send(app: AppHandle, state: State<'_, AppState>, op_id: i64) -
 /// Letters that could not be sent, for the sidebar to offer again and the
 /// composer to say what went wrong (fork addition).
 #[tauri::command]
-pub async fn unsent_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::Unsent>> {
-    state
+pub async fn unsent_drafts(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<drafts::Unsent>> {
+    let mut found = state
         .db
         .read("unsent_drafts", |conn| drafts::unsent(conn))
-        .await
+        .await?;
+    for letter in &mut found {
+        let label = format!("compose-{}", letter.draft_id);
+        letter.open = tauri::Manager::get_webview_window(&app, &label).is_some();
+    }
+    Ok(found)
 }
 
 /// Have back a letter that is still trying to go out: from now on it is one
@@ -1280,7 +1288,7 @@ pub async fn open_compose_window(app: AppHandle, draft_id: i64) -> Result<()> {
         let _ = existing.set_focus();
         return Ok(());
     }
-    tauri::WebviewWindowBuilder::new(
+    let window = tauri::WebviewWindowBuilder::new(
         &app,
         label,
         tauri::WebviewUrl::App(format!("index.html#/compose/{draft_id}").into()),
@@ -1296,6 +1304,18 @@ pub async fn open_compose_window(app: AppHandle, draft_id: i64) -> Result<()> {
     .center()
     .build()
     .map_err(|e| SkimError::other("window", e.to_string()))?;
+    // The sidebar offers the unfinished letters that are not open.
+    let _ = app.emit("drafts:updated", json!({}));
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                // It is still listed as open at this moment.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let _ = app.emit("drafts:updated", json!({}));
+            });
+        }
+    });
     Ok(())
 }
 

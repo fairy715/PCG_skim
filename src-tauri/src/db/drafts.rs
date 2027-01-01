@@ -483,8 +483,11 @@ pub struct Unsent {
     pub subject: String,
     /// What the last try failed with; empty for one from an earlier version.
     pub error: String,
-    /// Not a failure: the app ended while it was being written.
+    /// Not a failure to send: the app ended while it was being written, or
+    /// (then there is an `error`) it could not be put in Drafts.
     pub interrupted: bool,
+    /// It is open in a window right now.
+    pub open: bool,
 }
 
 /// A draft nobody has seen since its window went: it is in no Drafts folder
@@ -505,8 +508,14 @@ pub fn set_edited(conn: &Connection, draft_id: i64) -> rusqlite::Result<()> {
 /// At startup, before any window can hold a draft: those still here were open
 /// when the app ended. What was written is kept for the user to go on with;
 /// a draft nothing was written in only takes up room. (A week's grace: one
-/// the Claude connector has just made is untouched as well.)
+/// the Claude connector has just made is untouched as well.) One that could
+/// not be put in the Drafts folder is tried again.
 pub fn note_interrupted(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE pending_ops SET state = 'pending', attempts = 0
+         WHERE kind = 'save_draft' AND state = 'failed'",
+        [],
+    )?;
     conn.execute(
         &format!(
             "UPDATE drafts SET edited = 2
@@ -537,6 +546,17 @@ pub fn unsent(conn: &Connection) -> rusqlite::Result<Vec<Unsent>> {
          UNION ALL
          SELECT id, COALESCE(subject, ''), '', 1, id FROM drafts
            WHERE edited = 2 AND {LEFT_OPEN} {OP_DRAFT} = drafts.id)
+         UNION ALL
+         SELECT * FROM (
+           SELECT d.id, COALESCE(d.subject, ''),
+                  COALESCE(json_extract(o.payload, '$.error'), '-'), 1, d.id
+           FROM pending_ops o JOIN drafts d ON d.id = {OP_DRAFT}
+           WHERE o.kind = 'save_draft' AND o.state = 'failed'
+             AND NOT EXISTS (SELECT 1 FROM pending_ops n
+                             WHERE n.kind IN ('send', 'save_draft') AND n.state = 'pending'
+                               AND json_valid(n.payload)
+                               AND json_extract(n.payload, '$.draftId') = d.id)
+           GROUP BY d.id)
          ORDER BY 4, 5"
     ))?;
     let rows = stmt
@@ -546,6 +566,7 @@ pub fn unsent(conn: &Connection) -> rusqlite::Result<Vec<Unsent>> {
                 subject: r.get(1)?,
                 error: r.get(2)?,
                 interrupted: r.get(3)?,
+                open: false,
             })
         })?
         .collect();
@@ -633,6 +654,22 @@ mod tests {
                 &serde_json::json!({ "draftId": written }),
             )?;
             assert_eq!(super::unsent(conn)?.len(), 1);
+
+            // Saved, and the server would not have it: it is in no folder.
+            bodies::enqueue_op(
+                conn,
+                "a",
+                "save_draft",
+                &serde_json::json!({ "draftId": saved }),
+            )?;
+            let op: i64 = conn.query_row("SELECT max(id) FROM pending_ops", [], |r| r.get(0))?;
+            bodies::fail_op(conn, op, "NO quota")?;
+            let offered = super::unsent(conn)?;
+            let one = offered.iter().find(|u| u.draft_id == saved).unwrap();
+            assert_eq!((one.error.as_str(), one.interrupted), ("NO quota", true));
+            // The next start tries again.
+            super::note_interrupted(conn)?;
+            assert!(super::unsent(conn)?.iter().all(|u| u.draft_id != saved));
             Ok(())
         })
         .unwrap();

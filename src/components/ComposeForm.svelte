@@ -75,6 +75,8 @@
   let unsent = $state<string | null>(null);
   /** The app ended while this one was being written. */
   let interrupted = $state(false);
+  /** Why it could not be put in Drafts, when that is what happened to it. */
+  let notSaved = $state("");
   /** Whether it is one of the two has been looked up. */
   let known = $state(false);
   // Nothing else holds on to either of the two: closing keeps them, and only
@@ -639,8 +641,11 @@
         known = listed !== null;
         interrupted = mine?.interrupted ?? false;
         unsent = mine && !interrupted ? mine.error : null;
+        notSaved = interrupted ? (mine?.error ?? "") : "";
         const d = await api.getDraft(draftId);
         draft = d;
+        // Nowhere but here: it can be put in Drafts as it is.
+        if (interrupted) saveState = "dirty";
         showCc = d.cc.length > 0 || d.bcc.length > 0;
         quoteHtml = null;
         void loadQuote();
@@ -770,6 +775,7 @@
       dirty = false;
       committed = true;
       saveState = "saved";
+      interrupted = false;
     } catch (e) {
       error = errorMessage(e);
     }
@@ -1056,7 +1062,7 @@
       </div>
     {:else if interrupted}
       <div class="nudge" role="status">
-        <span class="nudge-text">{t("compose.interrupted_why")}</span>
+        <span class="nudge-text">{t(notSaved ? "compose.not_saved_why" : "compose.interrupted_why")}</span>
       </div>
     {/if}
 

@@ -73,10 +73,10 @@ pub fn is_running() -> bool {
 }
 
 /// Counts one export for as long as it lives, however the export ends.
-struct Exporting;
+pub struct Exporting;
 
 impl Exporting {
-    fn start() -> Self {
+    pub fn start() -> Self {
         RUNNING.fetch_add(1, Ordering::Relaxed);
         Exporting
     }

@@ -100,7 +100,7 @@ pub fn parse_headers(
         mail_parser::Address::List(l) => l.first(),
         mail_parser::Address::Group(g) => g.first().and_then(|g| g.addresses.first()),
     }) {
-        msg.reply_to_addr = reply_to.address.as_ref().map(|a| a.to_string());
+        msg.reply_to_addr = reply_to.address.as_deref().map(shown);
     }
 
     // In-Reply-To / References come back as text or text lists.

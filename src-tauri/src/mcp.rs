@@ -603,12 +603,12 @@ fn email_text(
         i64,
         String,
         String,
-        i64,
+        Option<String>,
     );
     let head: Option<Head> = conn
         .query_row(
             "SELECT m.subject, m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.date,
-                    f.display_name, a.email, m.body_state
+                    f.display_name, a.email, m.reply_to_addr
                FROM messages m
                JOIN folders f ON f.id = m.folder_id
                JOIN accounts a ON a.id = m.account_id
@@ -629,7 +629,8 @@ fn email_text(
             },
         )
         .optional()?;
-    let Some((subject, from_name, from_addr, to, cc, date, folder, account, _)) = head else {
+    let Some((subject, from_name, from_addr, to, cc, date, folder, account, reply_to)) = head
+    else {
         return Ok(None);
     };
     let mut out = format!(
@@ -637,6 +638,14 @@ fn email_text(
         party(&from_name, &from_addr),
         addresses(&addresses_from_json(to.as_deref()))
     );
+    // As the reading pane says it: an answer does not go to the sender.
+    let answer = crate::db::bodies::answer_to(from_addr.as_deref(), reply_to.as_deref(), &account);
+    let sender = from_addr.as_deref().unwrap_or_default();
+    if let Some(answer) = answer.filter(|a| !a.eq_ignore_ascii_case(sender)) {
+        out.push_str(&format!(
+            "Replies go to: {answer} (not the sender's address)\n"
+        ));
+    }
     let cc = addresses(&addresses_from_json(cc.as_deref()));
     if !cc.is_empty() {
         out.push_str(&format!("Cc: {cc}\n"));
@@ -784,7 +793,7 @@ async fn create_draft(db: &Db, args: &Value) -> ToolResult {
     let subject = str_arg(args, "subject");
     let account = str_arg(args, "account");
 
-    let draft_id = db
+    let (draft_id, to) = db
         .call(move |conn| {
             // Account, recipient and subject of the reply, from the original.
             let original: Option<(String, Option<String>, Option<String>)> = match reply_to {
@@ -859,7 +868,7 @@ async fn create_draft(db: &Db, args: &Value) -> ToolResult {
                     rusqlite::params![cc, draft.id],
                 )?;
             }
-            Ok(Ok(draft.id))
+            Ok(Ok((draft.id, to)))
         })
         .await
         .map_err(db_err)??;
@@ -867,10 +876,12 @@ async fn create_draft(db: &Db, args: &Value) -> ToolResult {
     // Hand it to the app, which opens it in a compose window — started now if
     // it was not running.
     Ok(if open_in_app(draft_id) {
-        "Draft saved and opened in Shiba Mail. It is not sent: the user reviews it and presses Send."
-            .into()
+        format!(
+            "Draft to {to} saved and opened in Shiba Mail. It is not sent: the user reviews it \
+             and presses Send."
+        )
     } else {
-        "Draft saved in Shiba Mail but could not be opened; it is not sent.".into()
+        format!("Draft to {to} saved in Shiba Mail but could not be opened; it is not sent.")
     })
 }
 
@@ -1307,6 +1318,22 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("next Wednesday"), "{text}");
+        assert!(!text.contains("Replies go to"), "{text}");
+        // An answer that goes to somebody else is said.
+        db.with(|conn| {
+            conn.execute(
+                "UPDATE messages SET reply_to_addr = 'pay@other.example'",
+                [],
+            )
+        })
+        .unwrap();
+        let (text, _) = tool(&mut server, "read_email", json!({"id": stored}));
+        assert!(
+            text.contains("Replies go to: pay@other.example (not the sender's address)"),
+            "{text}"
+        );
+        db.with(|conn| conn.execute("UPDATE messages SET reply_to_addr = NULL", []))
+            .unwrap();
 
         let (done, err) = tool(
             &mut server,
@@ -1314,6 +1341,7 @@ mod tests {
             json!({"reply_to_id": stored, "body": "Thanks, noted."}),
         );
         assert!(!err, "{done}");
+        assert!(done.contains("to sales@supplier.example "), "{done}");
         let draft = db
             .with(|conn| {
                 conn.query_row(

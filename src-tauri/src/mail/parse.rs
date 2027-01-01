@@ -444,14 +444,18 @@ pub struct Pictures(std::collections::HashSet<String>);
 impl Pictures {
     pub fn of(html: Option<&str>) -> Self {
         let html = html.unwrap_or_default().to_lowercase();
+        // Up to the next one, so that the work and what is kept grow with the
+        // text and not with its square: a mail of nothing but `cid:` once
+        // took all memory.
         Self(
-            html.match_indices("cid:")
-                .map(|(at, _)| {
-                    let id = &html[at + 4..];
+            html.split("cid:")
+                .skip(1)
+                .filter_map(|id| {
                     let end = id
                         .find(|c: char| c.is_whitespace() || "\"'()<>".contains(c))
                         .unwrap_or(id.len());
-                    crate::urlencoding_decode(&id[..end].replace("&amp;", "&"))
+                    (end <= 1000)
+                        .then(|| crate::urlencoding_decode(&id[..end].replace("&amp;", "&")))
                 })
                 .collect(),
         )

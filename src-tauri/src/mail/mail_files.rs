@@ -511,14 +511,15 @@ impl Importer<'_> {
     }
 
     /// Whether the message `id` is in the folder this file goes to.
-    fn has(&self, item: &Item, id: &Option<String>) -> Result<bool> {
+    fn has(&self, item: &Item, id: &Option<String>, size: usize) -> Result<bool> {
         let Some(id) = id else { return Ok(false) };
         let (account, folder) = (self.account_id, item.folder.join("/"));
         self.db.with(|conn| {
             conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
-                                WHERE m.account_id = ?1 AND m.message_id = ?2 AND f.imap_name = ?3)",
-                rusqlite::params![account, id, folder],
+                                WHERE m.account_id = ?1 AND m.message_id = ?2 AND f.imap_name = ?3
+                                  AND m.size = ?4)",
+                rusqlite::params![account, id, folder, size as i64],
                 |r| r.get(0),
             )
         })
@@ -725,7 +726,7 @@ pub fn run_with(
                     };
                     if known
                         || importer.already.contains(&key)
-                        || (by_place && importer.has(item, &id)?)
+                        || (by_place && importer.has(item, &id, raw.len())?)
                     {
                         continue;
                     }

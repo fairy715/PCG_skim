@@ -150,15 +150,20 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
     // Content for the attachment in hand actually arrived — possibly empty.
     // A name whose content never came (a cut-short stream) is not a file.
     let mut has_data = false;
+    // What the `.eml` files may come to together. Each holds its files once
+    // more, and rich text is a good deal larger than it was compressed.
+    let room = data.len().saturating_mul(3) + 16 * 1024 * 1024;
+    let mut written = 0;
     let mut has_rtf = false;
     let mut rtf = None;
 
     // Every `?`-like exit below is a `break`: whatever was complete is kept.
-    loop {
-        // Some gateways leave a line break or padding behind the last attribute.
-        if data[r.pos..].iter().all(|b| b" \t\r\n\0".contains(b)) {
-            break;
-        }
+    // Some gateways leave a line break or padding behind the last attribute.
+    let end = data
+        .iter()
+        .rposition(|b| !b" \t\r\n\0".contains(b))
+        .map_or(0, |last| last + 1);
+    while r.pos < end {
         let header = (r.u8(), r.u32(), r.u32());
         let (Some(level), Some(tag), Some(len)) = header else {
             out.incomplete = true;
@@ -169,7 +174,10 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
             break;
         };
         // There are no other levels: from here on the stream is out of step.
-        out.incomplete |= !matches!(level, LVL_MESSAGE | LVL_ATTACHMENT);
+        if !matches!(level, LVL_MESSAGE | LVL_ATTACHMENT) {
+            out.incomplete = true;
+            break;
+        }
         if r.u16().is_none() {
             // Missing checksum on the last attribute: the value itself is whole.
         }
@@ -280,11 +288,13 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
                                     // Its files are listed and are in the
                                     // `.eml`: done at every level, a few
                                     // nested messages would grow tenfold.
-                                    let letter = as_letter(&inner);
-                                    if depth == 0 {
-                                        out.attachments.extend(letter);
-                                    } else {
-                                        out.incomplete |= letter.is_some();
+                                    let has_text = inner.text.is_some() || inner.html.is_some();
+                                    let letter = (has_text && depth == 0 && written < room)
+                                        .then(|| as_letter(&inner));
+                                    out.incomplete |= has_text && letter.is_none();
+                                    if let Some(letter) = letter {
+                                        written += letter.data.len();
+                                        out.attachments.push(letter);
                                     }
                                     out.attachments.extend(inner.attachments);
                                     expanded = true;
@@ -321,11 +331,8 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
 
 /// An attached message with a text of its own, as the `.eml` file it would
 /// have been in any other mail program. One that only carries files is those.
-fn as_letter(inner: &Tnef) -> Option<TnefAttachment> {
+fn as_letter(inner: &Tnef) -> TnefAttachment {
     use crate::mail::export::{to_rfc822, ExportAttachment, ExportMessage};
-    if inner.text.is_none() && inner.html.is_none() {
-        return None;
-    }
     let pictures = crate::mail::parse::Pictures::of(inner.html.as_deref());
     let title = inner
         .subject
@@ -362,7 +369,7 @@ fn as_letter(inner: &Tnef) -> Option<TnefAttachment> {
             })
             .collect(),
     });
-    Some(TnefAttachment {
+    TnefAttachment {
         filename: Some(format!(
             "{}.eml",
             if title.is_empty() { "message" } else { &title }
@@ -370,7 +377,7 @@ fn as_letter(inner: &Tnef) -> Option<TnefAttachment> {
         mime_type: Some("message/rfc822".into()),
         content_id: None,
         data,
-    })
+    }
 }
 
 /// Close the attachment being assembled and keep it if it carries content.
@@ -1041,6 +1048,19 @@ mod tests {
         assert_eq!((t.attachments.len(), t.incomplete), (1, true));
         let rtf = props(&[prop_binary(PT_BINARY, PR_RTF_COMPRESSED, b"LZFu")]);
         assert!(holding(stream(&[attribute(LVL_MESSAGE, ATT_MAPI_PROPS, &rtf)])).incomplete);
+    }
+
+    /// Both once took minutes, holding the database all the while.
+    #[test]
+    fn a_wrapper_made_to_stall_is_read_at_once() {
+        let started = std::time::Instant::now();
+        let mut zeros = stream(&[]);
+        zeros.resize(4 * 1024 * 1024, 0);
+        zeros.push(1);
+        assert!(decode(&zeros).unwrap().incomplete);
+        let cids = "cid:".repeat(1024 * 1024);
+        assert!(!crate::mail::parse::Pictures::of(Some(&cids)).show(None, Some("x")));
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     }
 
     #[test]

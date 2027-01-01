@@ -24,6 +24,11 @@ fn password(account: &Account) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Held while an account's directory and its password change, and while both
+/// are read: seen half-changed, a directory the user typed a password for would
+/// be sent the mail password in its place.
+static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn account(state: &AppState, account_id: String) -> Result<Account> {
     state
         .db
@@ -41,6 +46,7 @@ pub async fn search_directory(state: State<'_, AppState>, query: String) -> Resu
     if query.chars().count() < 2 {
         return Ok(Vec::new());
     }
+    let changing = CHANGING.lock().await;
     let directories = state
         .db
         .call(|conn| {
@@ -52,15 +58,19 @@ pub async fn search_directory(state: State<'_, AppState>, query: String) -> Resu
             }
             Ok(out)
         })
-        .await?;
+        .await?
+        .into_iter()
+        .map(|(account, settings)| password(&account).map(|p| (settings, p)))
+        .collect::<Result<Vec<_>>>()?;
+    drop(changing);
     let mut people: Vec<Person> = Vec::new();
     let mut asked = std::collections::HashSet::new();
-    for (account, settings) in directories {
+    for (settings, password) in directories {
         // Two mailboxes of the same company share one directory.
         if !asked.insert((settings.host.to_ascii_lowercase(), settings.port)) {
             continue;
         }
-        let Some(password) = password(&account)? else {
+        let Some(password) = password else {
             continue;
         };
         match directory::search(&settings, &password, &query, LIMIT).await {
@@ -123,6 +133,7 @@ pub async fn save_directory(
             .ok_or_else(|| SkimError::other("directory_auth", "no password for the directory"))?,
     };
     let found = directory::search(&settings, &password, &account.email, LIMIT).await?;
+    let _changing = CHANGING.lock().await;
     if let Some(p) = &typed {
         secrets::set(&directory::password_key(&account.id), p)?;
     }
@@ -137,6 +148,7 @@ pub async fn save_directory(
 /// No directory for this account.
 #[tauri::command]
 pub async fn turn_off_directory(state: State<'_, AppState>, account_id: String) -> Result<()> {
+    let _changing = CHANGING.lock().await;
     secrets::delete(&directory::password_key(&account_id))?;
     state
         .db

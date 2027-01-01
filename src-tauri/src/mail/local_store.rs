@@ -148,27 +148,76 @@ pub fn store_raw(
     Ok(stored)
 }
 
-/// The message `raw` is, if this account has it already: the same Message-ID
-/// and the same length. Not one the user wrote — a letter to oneself is both
-/// sent and received.
+/// The message `raw` is, if this account has it already. Not one the user
+/// wrote — a letter to oneself is both sent and received.
+///
+/// The same Message-ID and length only make it likely: both are the sender's
+/// to choose, and somebody else who got a message could send a changed copy
+/// ahead of it. So what is stored has to be the same too, files and all.
 pub fn same_message(
     conn: &Connection,
     account_id: &str,
     raw: &[u8],
 ) -> rusqlite::Result<Option<i64>> {
-    use rusqlite::OptionalExtension;
     let Some(id) = crate::db::follow_ups::message_id_of(raw) else {
         return Ok(None);
     };
-    conn.query_row(
-        "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
-         WHERE m.account_id = ?1 AND m.message_id = ?2 AND m.size = ?3
-           AND COALESCE(f.role, '') NOT IN ('sent', 'drafts') AND m.body_state <> 0
-         LIMIT 1",
-        params![account_id, id, raw.len() as i64],
-        |r| r.get(0),
-    )
-    .optional()
+    let likely: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.account_id = ?1 AND m.message_id = ?2 AND m.size = ?3
+               AND COALESCE(f.role, '') NOT IN ('sent', 'drafts') AND m.body_state <> 0
+             LIMIT 5",
+        )?
+        .query_map(params![account_id, id, raw.len() as i64], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if likely.is_empty() {
+        return Ok(None);
+    }
+    let head = parse::parse_headers(account_id, 0, 0, raw, None, None, false, false, false);
+    let body = parse::parse_body(raw);
+    for pk in likely {
+        if is_stored_as(conn, pk, &head, &body)? {
+            return Ok(Some(pk));
+        }
+    }
+    Ok(None)
+}
+
+fn is_stored_as(
+    conn: &Connection,
+    pk: i64,
+    head: &crate::db::models::NewMessage,
+    body: &parse::ParsedBody,
+) -> rusqlite::Result<bool> {
+    let (from, subject): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT from_addr, subject FROM messages WHERE id = ?1",
+        [pk],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let stored = bodies::get_body(conn, pk)?.unwrap_or_default();
+    if (from, subject) != (head.from_addr.clone(), head.subject.clone())
+        || stored != (body.html.clone(), body.text.clone())
+    {
+        return Ok(false);
+    }
+    let files: Vec<(Option<String>, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT filename, cache_path FROM attachments WHERE message_id = ?1 ORDER BY id",
+        )?
+        .query_map([pk], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(files.len() == body.attachments.len()
+        && files
+            .iter()
+            .zip(&body.attachments)
+            .all(|((name, path), file)| {
+                *name == file.filename
+                    && path
+                        .as_deref()
+                        .and_then(|path| std::fs::read(path).ok())
+                        .is_some_and(|data| data == file.data)
+            }))
 }
 
 /// Remove what is left of messages the app was closed on while it stored them:
@@ -553,6 +602,19 @@ Date: Tue, 03 Mar 2026 10:00:00 +0000\r\n\r\nFirst line of the body.\r\n";
         db.with(|conn| {
             assert_eq!(same_message(conn, "acc", RAW)?, Some(whole));
             assert_eq!(same_message(conn, "other", RAW)?, None);
+            // Somebody else's copy of it, with a word or a file changed.
+            let text = String::from_utf8_lossy(RAW).into_owned();
+            for (was, now) in [("First line", "Fixed line"), ("FAKE_FROM", "")] {
+                let (was, now) = if was == "FAKE_FROM" {
+                    let from = text.lines().find(|l| l.starts_with("From:")).unwrap();
+                    (from.to_string(), from.replace('a', "e"))
+                } else {
+                    (was.to_string(), now.to_string())
+                };
+                let fake = text.replacen(&was, &now, 1);
+                assert!(fake != text && fake.len() == text.len(), "{was}");
+                assert_eq!(same_message(conn, "acc", fake.as_bytes())?, None, "{was}");
+            }
             let longer = [RAW, b"With a footer the list put on.\r\n"].concat();
             assert_eq!(same_message(conn, "acc", &longer)?, None);
             assert_eq!(same_message(conn, "acc", b"Subject: no id\r\n\r\nx")?, None);
@@ -1117,6 +1179,31 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
             let path = |i: usize| bodies::get_attachment(conn, listed[i].id).unwrap().unwrap();
             assert!(Path::new(&path(0).cache_path.unwrap()).exists());
             assert_eq!(path(1).cache_path, None, "and one known to be missing");
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_file_makes_another_message() {
+        let db = db_with_account("pop3");
+        let dir = temp_dir("samefile");
+        let letter = |data: &str| {
+            format!(
+                "From: a@x.com\r\nMessage-ID: <f@x>\r\nSubject: Bank\r\nMIME-Version: 1.0\r\n\
+                 Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\n\r\nSee file\r\n--b\r\n\
+                 Content-Type: application/pdf; name=\"a.pdf\"\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{data}\r\n--b--\r\n"
+            )
+        };
+        let inbox = folder(&db, "inbox");
+        db.with(|conn| {
+            let real = letter("JVBERi0xLjQK");
+            let stored = store_raw(conn, &dir, "acc", inbox, real.as_bytes(), false).unwrap();
+            assert_eq!(same_message(conn, "acc", real.as_bytes())?, stored);
+            let fake = letter("JVBERi0xLjUK");
+            assert_eq!(same_message(conn, "acc", fake.as_bytes())?, None);
             Ok(())
         })
         .unwrap();

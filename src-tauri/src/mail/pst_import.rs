@@ -182,13 +182,18 @@ impl Source {
     /// A message with all its properties and attachments.
     fn message(&self, node: NodeId) -> std::io::Result<Opened> {
         let entry_id = self.store().properties().make_entry_id(node)?;
+        let mut left = ALLOWANCE;
         Ok(match self {
-            Source::Unicode(store) => {
-                unicode_opened(UnicodeMessage::read(store.clone(), &entry_id, None)?, 0)
-            }
-            Source::Ansi(store) => {
-                ansi_opened(AnsiMessage::read(store.clone(), &entry_id, None)?, 0)
-            }
+            Source::Unicode(store) => unicode_opened(
+                UnicodeMessage::read(store.clone(), &entry_id, None)?,
+                0,
+                &mut left,
+            ),
+            Source::Ansi(store) => ansi_opened(
+                AnsiMessage::read(store.clone(), &entry_id, None)?,
+                0,
+                &mut left,
+            ),
         })
     }
 }
@@ -206,11 +211,23 @@ struct Opened {
 /// How far messages attached to attached messages are followed.
 const MAX_ATTACHED_DEPTH: usize = 3;
 
+/// What may still be read for one message of the file. Its tables can name the
+/// same few blocks over and over, each time as another attachment.
+struct Allowance {
+    items: usize,
+    bytes: usize,
+}
+
+const ALLOWANCE: Allowance = Allowance {
+    items: 2_000,
+    bytes: 512 * 1024 * 1024,
+};
+
 /// The two formats have a type each and nothing in common to read attachments
 /// through, so the same function is written out for both.
 macro_rules! opened {
     ($name:ident, $message:ty, $attachment:ty) => {
-        fn $name(message: Rc<$message>, depth: usize) -> Opened {
+        fn $name(message: Rc<$message>, depth: usize, left: &mut Allowance) -> Opened {
             let mut attachments: Vec<(Rc<dyn Attachment>, Option<Opened>)> = Vec::new();
             let mut lost = 0;
             for row in message
@@ -218,11 +235,19 @@ macro_rules! opened {
                 .into_iter()
                 .flat_map(|table| table.rows_matrix())
             {
+                if left.items == 0 || left.bytes == 0 {
+                    lost += 1;
+                    break;
+                }
+                left.items -= 1;
                 let node = NodeId::from(u32::from(row.id()));
                 let Ok(attachment) = <$attachment>::read(message.clone(), node, None) else {
                     lost += 1;
                     continue;
                 };
+                if let Some(AttachmentData::Binary(data)) = attachment.data() {
+                    left.bytes = left.bytes.saturating_sub(data.buffer().len());
+                }
                 let letter = match attachment.data() {
                     Some(AttachmentData::Message(letter)) if depth < MAX_ATTACHED_DEPTH => {
                         // SAFETY: what is attached to a message of one format
@@ -234,7 +259,7 @@ macro_rules! opened {
                         let letter: Rc<$message> = unsafe {
                             Rc::from_raw(Rc::into_raw(letter.clone()).cast::<$message>())
                         };
-                        Some($name(letter, depth + 1))
+                        Some($name(letter, depth + 1, left))
                     }
                     _ => None,
                 };

@@ -48,6 +48,11 @@ const PHOTO_BOX: Box = { width: 2560, height: 2560, bytes: 1.5 * 1024 * 1024 };
  *  small enough, or would not become much smaller. */
 export async function preparePhoto(file: File): Promise<InlineImage | null> {
   if (file.type !== "image/jpeg" || file.size <= PHOTO_BOX.bytes) return null;
+  const size = await createImageBitmap(file);
+  const long = Math.max(size.width, size.height) / Math.min(size.width, size.height);
+  size.close();
+  // A long screenshot would be made too narrow to read.
+  if (long > 2.5) return null;
   const smaller = await prepareInlineImage(file, PHOTO_BOX);
   return smaller && smaller.bytes.length < file.size * 0.7 ? { ...smaller, name: file.name } : null;
 }

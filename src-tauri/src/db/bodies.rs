@@ -806,7 +806,9 @@ const OUTGOING: &str = "('send', 'rsvp', 'unsubscribe', 'receipt')";
 
 /// Ops that take mail out of a folder. Held for a moment, so that they can be
 /// taken back, and nothing about the mailbox passes one: a folder deleted
-/// right after its mail was moved out is not to go before the mail has.
+/// right after its mail was moved out is not to go before the mail has. But
+/// for what is about single messages by their number: having another one back,
+/// and having read the next.
 const FILING: &str = "('archive', 'delete', 'junk', 'move')";
 
 pub fn is_outgoing(kind: &str) -> bool {
@@ -826,10 +828,11 @@ pub fn next_op(
         "SELECT id, kind, payload, attempts FROM pending_ops AS op
          WHERE account_id = ?1 AND state = 'pending' AND not_before <= unixepoch()
            AND CASE WHEN kind IN {OUTGOING} THEN NOT ?2 ELSE NOT ?3
-                    AND NOT EXISTS (SELECT 1 FROM pending_ops held
+                    AND (op.kind IN ('set_flag', '{BRING_BACK}')
+                         OR NOT EXISTS (SELECT 1 FROM pending_ops held
                                     WHERE held.account_id = ?1 AND held.state = 'pending'
                                       AND held.id < op.id AND held.kind IN {FILING}
-                                      AND held.not_before > unixepoch()) END
+                                      AND held.not_before > unixepoch())) END
          ORDER BY id LIMIT 1"
     ))?
     .query_row(params![account_id, held_up, stuck], |r| {
@@ -1428,6 +1431,19 @@ mod held_op_tests {
             let (_, kind, payload, _) = next_op(conn, "a1", false, false)?.unwrap();
             assert_eq!(kind, BRING_BACK);
             assert!(payload.contains("[4]"), "{payload}");
+            // While another is held, a folder waits; "read" and mail that is
+            // had back do not.
+            conn.execute("DELETE FROM pending_ops", [])?;
+            enqueue_held_op(conn, "a1", "delete", &mail, 60)?;
+            let second = enqueue_held_op(conn, "a1", "delete", &mail, 60)?;
+            enqueue_op(conn, "a1", "rename_folder", &serde_json::json!({}))?;
+            assert!(next_op(conn, "a1", false, false)?.is_none());
+            enqueue_op(conn, "a1", "set_flag", &serde_json::json!({}))?;
+            let (read, kind, ..) = next_op(conn, "a1", false, false)?.unwrap();
+            assert_eq!(kind, "set_flag");
+            conn.execute("DELETE FROM pending_ops WHERE id = ?1", [read])?;
+            assert!(undo_filing(conn, second)?);
+            assert_eq!(next_op(conn, "a1", false, false)?.unwrap().1, BRING_BACK);
             // Come due, it is the engine's.
             let due = enqueue_held_op(conn, "a1", "archive", &mail, 0)?;
             assert!(!undo_filing(conn, due)?);

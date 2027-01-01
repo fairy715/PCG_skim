@@ -650,6 +650,7 @@
   "filed.move": "已移動 {n} 封",
   "filed.undo": "復原封存、刪除、移動",
   "filed.too_late": "來不及復原了，信在移過去的資料夾裡。",
+  "filed.send_again": "信已放回草稿匣，要寄的話請再按一次傳送。",
   "followup.title": "待回覆",
   "followup.hint": "寄出後一直沒人回覆的信",
   "followup.days_ago": "{n} 天前寄出",

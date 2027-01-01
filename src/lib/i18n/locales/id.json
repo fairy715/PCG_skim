@@ -650,6 +650,7 @@
   "filed.move": "Dipindahkan: {n}",
   "filed.undo": "Batalkan arsip, hapus, atau pindah",
   "filed.too_late": "Terlambat untuk dibatalkan. Email ada di folder tujuannya.",
+  "filed.send_again": "Email kembali ke Draf. Tekan Kirim lagi untuk mengirimnya.",
   "followup.title": "Menunggu balasan",
   "followup.hint": "Email terkirim yang belum dibalas tepat waktu",
   "followup.days_ago": "dikirim {n} hari lalu",

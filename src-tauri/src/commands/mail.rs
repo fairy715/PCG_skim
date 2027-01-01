@@ -694,6 +694,9 @@ pub struct Filing {
     ops: Vec<(String, i64)>,
     /// Filed on this computer, and the folder it was in.
     moved: Vec<(i64, i64)>,
+    /// A letter that waited to go out was deleted among them. Had back, it is
+    /// a draft: it is for the user to send it.
+    unsent: bool,
 }
 
 /// The mail of local accounts among `ids`, and the folder each is in. What is
@@ -725,7 +728,18 @@ async fn file_messages(
     extra: serde_json::Value,
 ) -> Result<()> {
     let ids = message_ids.clone();
-    let before = state.db.call(move |conn| whereabouts(conn, &ids)).await?;
+    let (before, unsent) = state
+        .db
+        .call(move |conn| {
+            let mut unsent = false;
+            if kind == "delete" {
+                for id in &ids {
+                    unsent |= crate::db::drafts::is_going_out(conn, *id)?;
+                }
+            }
+            Ok((whereabouts(conn, &ids)?, unsent))
+        })
+        .await?;
     let ops = queue_held_in_db(
         &state.db,
         &state.data_dir,
@@ -760,6 +774,7 @@ async fn file_messages(
                 at: std::time::Instant::now(),
                 ops: ops.clone(),
                 moved,
+                unsent,
             });
         }
         let _ = app.emit(
@@ -792,9 +807,10 @@ async fn file_messages(
 }
 
 /// Put the mail that was filed last back where it was. `id` is the one the
-/// window offers: another may have been filed since.
+/// window offers: another may have been filed since. Returns whether a letter
+/// is among it that is to be sent again.
 #[tauri::command]
-pub async fn undo_filing(app: AppHandle, state: State<'_, AppState>, id: u64) -> Result<()> {
+pub async fn undo_filing(app: AppHandle, state: State<'_, AppState>, id: u64) -> Result<bool> {
     let too_late = || SkimError::other("too_late", "the mail has been filed for good");
     let filing = {
         let mut last = state
@@ -835,7 +851,7 @@ pub async fn undo_filing(app: AppHandle, state: State<'_, AppState>, id: u64) ->
     drop(engines);
     let _ = app.emit("mail:updated", json!({}));
     crate::badge::refresh(&app).await;
-    Ok(())
+    Ok(filing.unsent)
 }
 
 #[tauri::command]

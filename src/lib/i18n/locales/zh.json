@@ -623,6 +623,7 @@
   "filed.move": "已移动 {n} 封",
   "filed.undo": "撤销归档、删除、移动",
   "filed.too_late": "来不及撤销了，邮件在移过去的文件夹里。",
+  "filed.send_again": "邮件已放回草稿箱，要发的话请再按一次发送。",
   "followup.title": "待回复",
   "followup.hint": "发出后一直没人回复的邮件",
   "followup.days_ago": "{n} 天前发送",

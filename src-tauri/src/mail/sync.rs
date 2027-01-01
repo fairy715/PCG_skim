@@ -939,9 +939,6 @@ impl Engine {
         }
         match result {
             Ok(()) => {
-                // Mail comes in: whatever another connection was told, it is
-                // not the password.
-                let _ = sign_in::noted(&self.account.id, Way::In, Ok(()));
                 self.emit_status("idle", None);
             }
             Err(e) => {
@@ -1728,7 +1725,9 @@ impl Engine {
         if let Some(max_uid) = max_uid {
             db.call(move |conn| {
                 conn.execute(
-                    "UPDATE folders SET last_seen_uid = ?2 WHERE id = ?1",
+                    // Never back: what was deleted here a moment ago may
+                    // still be on the server, and is not to come again.
+                    "UPDATE folders SET last_seen_uid = max(last_seen_uid, ?2) WHERE id = ?1",
                     rusqlite::params![folder_id, max_uid],
                 )
                 .map(|_| ())

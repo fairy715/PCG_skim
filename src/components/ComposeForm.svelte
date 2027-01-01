@@ -822,13 +822,21 @@
     }
   }
 
+  /** The server says 552 to a full mailbox and a forbidden file as well: the
+   *  longer code, where there is one, tells them apart. */
+  function isTooBig(message: string): boolean {
+    const code = /\b5\.\d+\.\d+\b/.exec(message)?.[0];
+    if (code) return code === "5.3.4" || code === "5.2.3";
+    return /\b552\b|size (limit|exceed)|too large/i.test(message);
+  }
+
   /** Why a letter was not sent. An address that cannot be read is named. */
   function sendError(message: string): string {
     if (message.startsWith("the connection broke while sending")) return t("compose.send_interrupted");
     if (message === "held:interrupted") return t("compose.send_interrupted");
     const held = /^held:(certificate|sign_in|disk_full)$/.exec(message);
     if (held) return t(`compose.waiting_${held[1]}`);
-    if (/\b(552|5\.3\.4|5\.2\.3)\b|size (limit|exceed)|too large/i.test(message)) return t("compose.server_too_big");
+    if (isTooBig(message)) return t("compose.server_too_big");
     const bad = /^invalid recipient: ([\s\S]*)$/.exec(message);
     return bad ? t("compose.bad_recipient", { address: bad[1] }) : message;
   }

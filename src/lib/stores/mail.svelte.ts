@@ -863,7 +863,7 @@ export const mail = {
     if (!filed) return;
     clearFiled();
     try {
-      await api.undoFiling(filed.id);
+      if (await api.undoFiling(filed.id)) showOpError(t("filed.send_again"), true);
     } catch (e) {
       showOpError(errorCode(e) === "too_late" ? t("filed.too_late") : t("ops.failed"));
     }

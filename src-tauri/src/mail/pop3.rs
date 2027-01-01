@@ -17,6 +17,7 @@
 use crate::db::models::Account;
 use crate::db::{accounts as db_accounts, bodies, Db};
 use crate::error::{Result, SkimError};
+use crate::mail::sign_in::{self, Way};
 use crate::mail::sync::{SyncCommand, SyncHandle};
 use crate::mail::{imap_client, local_store, pop3_client, sent, smtp};
 use serde_json::json;
@@ -422,6 +423,8 @@ struct Engine {
     oauth_token: Option<(String, i64)>,
     /// The account is being taken over by another engine, or is gone.
     stopping: Arc<AtomicBool>,
+    /// A letter waits to go out: see `SyncHandle::hurry`.
+    hurry: Arc<AtomicBool>,
 }
 
 /// Outcome of one download pass.
@@ -805,6 +808,9 @@ async fn signed_in_pass<S: pop3_client::Stream>(
                     Ok(stored) => stored,
                     Err(e) => return Ok(Err(e)),
                 };
+                // The server forgets them with the message, and where a
+                // message came from cannot be told without.
+                crate::db::bodies::keep_headers(conn, pk, &raw)?;
                 // Recorded only once the message is safely stored: a crash
                 // in between costs one duplicate, never a lost message.
                 // The server's copy stays for good when a file is missing here.
@@ -970,10 +976,15 @@ async fn raised(stopping: &std::sync::atomic::AtomicBool) {
 }
 
 impl Engine {
-    fn emit_status(&self, state: &str, message: Option<String>) {
+    fn emit_status(&self, state: &str, error: Option<&SkimError>) {
         let _ = self.app.emit(
             "sync:status",
-            json!({ "accountId": self.account.id, "state": state, "message": message }),
+            json!({
+                "accountId": self.account.id,
+                "state": state,
+                "message": error.map(ToString::to_string),
+                "reason": error.map(sign_in::reason),
+            }),
         );
     }
 
@@ -992,9 +1003,16 @@ impl Engine {
     }
 
     async fn download(&mut self) -> Result<Pass> {
-        let credentials = self.credentials().await?;
+        let credentials = match self.credentials().await {
+            // Not for the gate to count: it may be the gate itself.
+            Err(e) if e.code() == "oauth_expired" => {
+                return sign_in::noted(&self.account.id, Way::In, Err(e));
+            }
+            other => other?,
+        };
         let app = self.app.clone();
         let stopping = self.stopping.clone();
+        let hurry = self.hurry.clone();
         let pass = download_pass(
             &self.db,
             &self.data_dir,
@@ -1006,7 +1024,9 @@ impl Engine {
                     "sync:progress",
                     json!({ "folderId": inbox, "done": done, "total": total }),
                 );
-                !stopping.load(Ordering::Relaxed)
+                // A letter to send goes between two messages, and the rest of
+                // the download after it.
+                !stopping.load(Ordering::Relaxed) && !hurry.load(Ordering::Relaxed)
             },
         )
         .await;
@@ -1029,7 +1049,8 @@ impl Engine {
             let _ = self.app.emit("mail:new", json!({ "count": stored.len() }));
             crate::notify::notify_new_mail(&self.app, &self.db, stored).await;
         }
-        pass.map_err(|partial| partial.error)
+        let pass = pass.map_err(|partial| partial.error);
+        sign_in::noted(&self.account.id, Way::In, pass)
     }
 
     /// One pass. Returns whether another should follow straight away.
@@ -1058,7 +1079,8 @@ impl Engine {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "POP3 sync failed");
-                self.emit_status("error", Some(e.to_string()));
+                self.emit_status("error", Some(&e));
+                crate::notify::notify_signed_out(&self.app, &self.db, &self.account).await;
                 false
             }
         };
@@ -1070,6 +1092,7 @@ impl Engine {
 
     async fn drain_ops(&mut self) {
         let _turn = crate::mail::turn(&self.account.id).await;
+        self.hurry.store(false, Ordering::SeqCst);
         // The server mail goes out through could not be reached: whatever
         // needs it waits for the next drain, and only that.
         let mut held_up = false;
@@ -1104,7 +1127,16 @@ impl Engine {
                     continue;
                 }
             };
-            match self.execute_op(&kind, &parsed).await {
+            let outgoing = bodies::is_outgoing(&kind);
+            if outgoing && sign_in::may_try(&self.account.id, Way::Out).is_err() {
+                held_up = true;
+                continue;
+            }
+            let mut done = self.execute_op(&kind, &parsed).await;
+            if outgoing {
+                done = sign_in::noted(&self.account.id, Way::Out, done);
+            }
+            match done {
                 Ok(()) => {
                     // Still in the queue, it would come up again without end.
                     if self.finish_op(op_id, Ok(())).await.is_err() {
@@ -1113,7 +1145,6 @@ impl Engine {
                 }
                 Err(e) => {
                     tracing::warn!(op = %kind, error = %e, "op failed");
-                    let outgoing = bodies::is_outgoing(&kind);
                     held_up |= outgoing && bodies::is_about_the_server(e.code());
                     if outgoing {
                         let e = SkimError::other(e.code(), e.to_string());
@@ -1475,8 +1506,10 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
         tx: tx.clone(),
         fetch_tx,
         stopping: Default::default(),
+        hurry: Default::default(),
     };
     let stopping = handle.stopping.clone();
+    let hurry = handle.hurry.clone();
 
     // Bodies are stored with the message at download time, so there is never
     // anything to fetch on a click — just answer, so the caller doesn't wait.
@@ -1500,6 +1533,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
             data_dir,
             oauth_token: None,
             stopping,
+            hurry,
         };
         // Folders first, so a brand-new account has a sidebar before (and even
         // without) its first successful login.
@@ -2177,6 +2211,10 @@ mod tests {
         assert_eq!((pass.stored.len(), pass.done, pass.more), (1, 1, false));
         // What is due on the server still goes.
         assert_eq!(*deleted.lock().unwrap(), ["done"]);
+        // Kept with it, for the server forgets them.
+        let stored = pass.stored[0];
+        let headers = db.with(|conn| bodies::headers(conn, stored)).unwrap();
+        assert!(headers.unwrap().contains("Subject: fine"));
         let state = local_state(&db, "acc").await.unwrap();
         assert!(state.initial_done);
         assert_eq!(state.failed.len(), 2);

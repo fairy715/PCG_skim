@@ -381,9 +381,15 @@
         </span>
       </div>
     {:else if mail.syncState === "error"}
-      <button class="sync error microlabel" onclick={() => mail.syncNow()} title={mail.syncMessage}>
+      {@const trouble = mail.syncTrouble}
+      {@const signIn = trouble?.reason === "password" || trouble?.reason === "sign_in"}
+      <button
+        class="sync error microlabel"
+        onclick={() => (signIn && trouble ? ui.openSettings(trouble.accountId) : mail.syncNow())}
+        title={mail.syncMessage}
+      >
         <span class="warn-icon">⚠</span>
-        <span class="name">{t("sync.error")}</span>
+        <span class="name why">{!trouble || trouble.reason === "other" ? t("sync.error") : t(`sync.error_${trouble.reason}`)}</span>
       </button>
     {:else if canSync}
       <button
@@ -907,6 +913,11 @@
     align-items: center;
     gap: 8px;
     padding: 6px 12px;
+  }
+  /* A whole sentence, where "syncing" and the like are a word. */
+  .sync.error .name.why {
+    white-space: normal;
+    text-align: left;
   }
   .sync.error {
     color: var(--danger);

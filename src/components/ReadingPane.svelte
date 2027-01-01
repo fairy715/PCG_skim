@@ -11,6 +11,7 @@
   import AiAsk from "./AiAsk.svelte";
   import AttachmentChips from "./AttachmentChips.svelte";
   import CopyAffordance from "./CopyAffordance.svelte";
+  import HeadersAffordance from "./HeadersAffordance.svelte";
   import AddContactAffordance from "./AddContactAffordance.svelte";
   import ChatAffordance from "./ChatAffordance.svelte";
   import HtmlViewer from "./HtmlViewer.svelte";
@@ -767,6 +768,9 @@
           <CopyAffordance value={message.from.addr} label={t("reading.copy_address")} />
           <AddContactAffordance name={message.from.name} email={message.from.addr} />
           <ChatAffordance email={message.from.addr} subject={message.subject ?? ""} />
+          {#if loaded?.hasHeaders}
+            <HeadersAffordance messageId={message.id} />
+          {/if}
         </div>
         {@render recipientsLine(message)}
         {#if message.replyTo}

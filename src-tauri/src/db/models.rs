@@ -220,6 +220,8 @@ pub struct RenderedBody {
     /// we sent — who has opened it. `None` for the mail that involves neither.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt: Option<crate::db::receipts::ReceiptView>,
+    /// Fork: its headers were kept, and can be copied for IT.
+    pub has_headers: bool,
 }
 
 /// Headers of a message as parsed from the wire, ready for insertion.

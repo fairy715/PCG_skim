@@ -435,6 +435,11 @@ pub async fn get_message_body(
         .await
         .ok()
         .filter(|view| !view.is_empty());
+    let has_headers = state
+        .db
+        .read("has_headers", move |conn| bodies::headers(conn, message_id))
+        .await
+        .is_ok_and(|headers| headers.is_some());
 
     Ok(RenderedBody {
         message_id,
@@ -446,6 +451,7 @@ pub async fn get_message_body(
         security,
         translate,
         receipt,
+        has_headers,
     })
 }
 
@@ -1637,8 +1643,25 @@ pub async fn open_attachment(
         .map_err(|e| SkimError::other("io", e.to_string()))
 }
 
+/// The headers of a message as they came, for IT to see where it is from and
+/// what held it up.
+#[tauri::command]
+pub async fn message_headers(
+    state: State<'_, AppState>,
+    message_id: i64,
+) -> Result<Option<String>> {
+    state
+        .db
+        .read("message_headers", move |conn| {
+            bodies::headers(conn, message_id)
+        })
+        .await
+}
+
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>, account_id: Option<String>) -> Result<()> {
+    // Asked for: not the time to hold back.
+    crate::mail::sign_in::forget(account_id.as_deref());
     let engines = state.engines.lock().await;
     match account_id {
         Some(id) => {

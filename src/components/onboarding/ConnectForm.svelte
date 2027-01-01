@@ -76,6 +76,7 @@
     const store = credentialStoreError(e);
     if (store) credStore = store;
     else if (code === "account_exists") error = t("accounts.exists");
+    else if (code === "auth") error = t("onb.err_auth");
     else if (code === "oauth_cancelled") error = t("onb.err_oauth_cancelled");
     else if (code === "oauth_consent_blocked") error = t("onb.err_admin_consent");
     else if (code === "starttls_unsupported") error = t("onb.err_starttls_unsupported");

@@ -179,6 +179,8 @@ export interface RenderedBody {
   translate?: TranslateState | null;
   /** Read receipts (fork addition); absent when the mail involves none. */
   receipt?: ReceiptView | null;
+  /** Fork: its headers were kept, and can be copied for IT. */
+  hasHeaders?: boolean;
 }
 
 export interface ReceiptView {
@@ -254,3 +256,5 @@ export type Lightness = "light" | "dark";
 export type Theme = `${Temperature}-${Lightness}`;
 
 export type SyncState = "syncing" | "idle" | "error" | "offline";
+/** Why mail does not come in (fork addition): see `sign_in::reason`. */
+export type SyncReason = "password" | "sign_in" | "disk_full" | "disabled" | "certificate" | "network" | "other";

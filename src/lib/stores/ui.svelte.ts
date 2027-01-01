@@ -29,6 +29,7 @@ const state = $state({
   temperature: "warm" as Temperature,
   lightness: "light" as Lightness,
   settingsOpen: false,
+  settingsSignIn: null as string | null,
   /** Address book panel (fork addition). */
   contactsOpen: false,
   /** AI Recap panel occupies the reading pane while open. */
@@ -160,8 +161,13 @@ export const ui = {
   get settingsOpen() {
     return state.settingsOpen;
   },
-  openSettings() {
+  /** With an account, its way of signing in is what is to be put right. */
+  openSettings(signIn: string | null = null) {
+    state.settingsSignIn = signIn;
     state.settingsOpen = true;
+  },
+  get settingsSignIn() {
+    return state.settingsSignIn;
   },
   closeSettings() {
     state.settingsOpen = false;

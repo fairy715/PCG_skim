@@ -82,7 +82,11 @@ async fn finish_add_account(
     state: &State<'_, AppState>,
     account: Account,
     secret: &str,
+    again: Option<String>,
 ) -> Result<Account> {
+    if let Some(id) = again {
+        return signed_in_again(app, state, id, &account.email, secret).await;
+    }
     // Refuse a mailbox that is already connected — before any secret is
     // written, so a duplicate attempt leaves the existing account untouched.
     let existing = state.db.call(|conn| db_accounts::list(conn)).await?;
@@ -120,6 +124,48 @@ async fn finish_add_account(
         .lock()
         .await
         .insert(account.id.clone(), handle);
+    Ok(account)
+}
+
+/// The user signed in again to a mailbox that is connected, whose sign-in had
+/// run out. Everything stays, and goes on with the new one: with POP3 the
+/// mail is nowhere else, and taking the account off and adding it anew would
+/// be the end of it.
+async fn signed_in_again(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    account_id: String,
+    email: &str,
+    secret: &str,
+) -> Result<Account> {
+    let id = account_id.clone();
+    let account = state
+        .db
+        .call(move |conn| db_accounts::get(conn, &id))
+        .await?
+        .ok_or_else(|| SkimError::other("account", "account not found"))?;
+    if account.auth_kind != "oauth" || !account.email.eq_ignore_ascii_case(email) {
+        return Err(SkimError::other(
+            "another_account",
+            format!("signed in as {email}, which is not {}", account.email),
+        ));
+    }
+    if let Some(handle) = state.engines.lock().await.remove(&account_id) {
+        handle.stop();
+    }
+    // It may be storing a token of its own: that one is not to come last.
+    let turn = crate::mail::turn(&account_id);
+    let turn = tokio::time::timeout(std::time::Duration::from_secs(5), turn).await;
+    let saved = secrets::set(&secrets::mail_key(&account_id), secret);
+    drop(turn);
+    let handle = crate::mail::spawn_engine(
+        app.clone(),
+        state.db.clone(),
+        account.clone(),
+        state.data_dir.clone(),
+    );
+    state.engines.lock().await.insert(account_id, handle);
+    saved?;
     Ok(account)
 }
 
@@ -190,7 +236,7 @@ pub async fn add_account(
     let keep = (account.provider == local_store::POP3)
         .then(|| crate::company::pop3_keep_days(&account.email))
         .flatten();
-    let account = finish_add_account(&app, &state, account, &password).await?;
+    let account = finish_add_account(&app, &state, account, &password, None).await?;
     // A company mailbox keeps mail on the server as long as IT asks. Nothing
     // downloaded yet is older than that, so the first pass deletes nothing.
     if let Some(days) = keep {
@@ -205,7 +251,11 @@ pub async fn add_account(
 
 /// Full Google OAuth flow: browser consent → tokens → account.
 #[tauri::command]
-pub async fn start_google_oauth(app: AppHandle, state: State<'_, AppState>) -> Result<Account> {
+pub async fn start_google_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    again: Option<String>,
+) -> Result<Account> {
     let config = oauth::baked_in_config(oauth::OauthProvider::Google).ok_or_else(|| {
         SkimError::other(
             "oauth_unconfigured",
@@ -245,7 +295,7 @@ pub async fn start_google_oauth(app: AppHandle, state: State<'_, AppState>) -> R
         auth_kind: "oauth".into(),
         signature: None,
     };
-    finish_add_account(&app, &state, account, &outcome.refresh_token).await
+    finish_add_account(&app, &state, account, &outcome.refresh_token, again).await
 }
 
 /// Where a Microsoft 365 mailbox is read from.
@@ -266,6 +316,7 @@ pub async fn start_microsoft_oauth(
     state: State<'_, AppState>,
     login_hint: Option<String>,
     pop3: Option<bool>,
+    again: Option<String>,
 ) -> Result<Account> {
     let mut config = oauth::baked_in_config(oauth::OauthProvider::Microsoft).ok_or_else(|| {
         SkimError::other(
@@ -349,7 +400,7 @@ pub async fn start_microsoft_oauth(
         auth_kind: "oauth".into(),
         signature: None,
     };
-    finish_add_account(&app, &state, account, &outcome.refresh_token).await
+    finish_add_account(&app, &state, account, &outcome.refresh_token, again).await
 }
 
 /// Sign in to the Microsoft 365 POP3 server with the token and leave.

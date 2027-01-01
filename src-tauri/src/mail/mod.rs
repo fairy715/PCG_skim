@@ -18,6 +18,7 @@ pub mod pst_import;
 pub mod rtf;
 pub mod sanitize;
 pub mod sent;
+pub mod sign_in;
 pub mod smtp;
 pub mod suspicion;
 pub mod sync;
@@ -35,6 +36,8 @@ pub fn spawn_engine(
     account: crate::db::models::Account,
     data_dir: std::path::PathBuf,
 ) -> sync::SyncHandle {
+    // Perhaps with another password.
+    sign_in::forget(Some(&account.id));
     if account.provider == local_store::POP3 {
         pop3::spawn(app, db, account, data_dir)
     } else if account.provider == local_store::ARCHIVE {

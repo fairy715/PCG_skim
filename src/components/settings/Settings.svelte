@@ -600,6 +600,40 @@
     };
   }
 
+  // Sent here because a mailbox does not take the password: that is what is
+  // to be typed in.
+  $effect(() => {
+    const id = ui.settingsSignIn;
+    const a = mail.accounts.find((x) => x.id === id);
+    if (!a) return;
+    untrack(() => {
+      tab = "account";
+      if (a.authKind === "password") editServers(a);
+    });
+  });
+
+  /** The caret goes where the user was sent to type. */
+  function focusWhen(node: HTMLInputElement, wanted: boolean) {
+    if (wanted) queueMicrotask(() => node.focus());
+  }
+
+  // ---- a sign-in with Microsoft or Google that ran out (fork addition) ----
+  let signingIn = $state<string | null>(null);
+  let signInError = $state<{ id: string; text: string } | null>(null);
+  async function signInAgain(a: Account) {
+    signingIn = a.id;
+    signInError = null;
+    try {
+      if (a.provider === "gmail") await api.startGoogleOauth(a.id);
+      else await api.startMicrosoftOauth(a.email, a.provider === "pop3", a.id);
+    } catch (e) {
+      const another = errorCode(e) === "another_account";
+      signInError = { id: a.id, text: another ? t("settings.sign_in_other", { email: a.email }) : errorMessage(e) };
+    } finally {
+      signingIn = null;
+    }
+  }
+
   /** Sign in with the edited settings; only a working set is saved. */
   async function saveServers(ev: SubmitEvent) {
     ev.preventDefault();
@@ -624,7 +658,13 @@
       mail.accountUpdated(updated);
       serverEdit = null;
     } catch (e) {
-      s.error = errorCode(e) === "password_needed" ? t("settings.password_needed") : errorMessage(e);
+      const code = errorCode(e);
+      s.error =
+        code === "password_needed"
+          ? t("settings.password_needed")
+          : code === "auth"
+            ? t("onb.err_auth")
+            : errorMessage(e);
       s.busy = false;
     }
   }
@@ -961,7 +1001,7 @@
     if (isArchive(a)) return null;
     const s = mail.accountStatus(a.id);
     if (s.state === "syncing") return { kind: "busy", text: t("sync.syncing"), title: "" };
-    if (s.state === "error") return { kind: "bad", text: t("settings.status_error"), title: s.message ?? "" };
+    if (s.state === "error") return { kind: "bad", text: !s.reason || s.reason === "other" ? t("settings.status_error") : t(`sync.error_${s.reason}`), title: s.message ?? "" };
     if (s.state === "offline") return { kind: "bad", text: t("settings.status_offline"), title: s.message ?? "" };
     if (s.checkedAt === null) return null;
     const time = new Date(s.checkedAt).toLocaleTimeString(getLocale(), { hour: "numeric", minute: "2-digit" });
@@ -1165,7 +1205,15 @@
                     {#if account.authKind === "password" && serverEdit?.id !== account.id}
                       <button class="ghost" onclick={() => editServers(account)}>{t("settings.change")}</button>
                     {/if}
+                    {#if account.authKind === "oauth" && status?.kind === "bad"}
+                      <button class="ghost" disabled={signingIn !== null} onclick={() => void signInAgain(account)}>
+                        {signingIn === account.id ? t("onb.connecting") : t("settings.sign_in_again")}
+                      </button>
+                    {/if}
                   </div>
+                  {#if signInError?.id === account.id}
+                    <div class="error-line">{signInError.text}</div>
+                  {/if}
                   {#if account.authKind === "password" && serverEdit?.id === account.id}
                     <form class="servers" onsubmit={saveServers}>
                       <label class="wide">
@@ -1195,6 +1243,7 @@
                         <input
                           type="password"
                           bind:value={serverEdit.password}
+                          use:focusWhen={ui.settingsSignIn === account.id}
                           placeholder={t(serverMoved ? "settings.password_needed" : "settings.server_password_keep")}
                           required={serverMoved}
                           autocomplete="off"

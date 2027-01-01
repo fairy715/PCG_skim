@@ -466,6 +466,7 @@ pub fn run() {
             commands::mail::save_attachments,
             commands::mail::empty_trash,
             commands::mail::open_attachment,
+            commands::mail::message_headers,
             commands::mail::sync_now,
             commands::mail::take_pending_open,
             commands::mail::open_thread_in_main,

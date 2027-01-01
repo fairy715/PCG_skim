@@ -456,6 +456,7 @@ pub fn run() {
             commands::mail::archive_messages,
             commands::mail::delete_messages,
             commands::mail::report_spam,
+            commands::mail::undo_filing,
             commands::mail::move_targets,
             commands::mail::move_messages,
             commands::mail::folder_message_count,

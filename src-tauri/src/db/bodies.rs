@@ -779,9 +779,37 @@ pub fn take_back(conn: &Connection, op_id: i64) -> rusqlite::Result<Option<serde
     Ok(payload.and_then(|p| serde_json::from_str(&p).ok()))
 }
 
+/// Take back an op that files mail on the server, which has not come due: the
+/// mail is where it was, and is shown again with the next word from there.
+/// False when it is too late.
+pub fn undo_filing(conn: &mut Connection, op_id: i64) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    let brought = tx.execute(
+        &format!(
+            "INSERT INTO pending_ops (account_id, kind, payload, created_at, not_before)
+             SELECT account_id, ?2, payload, unixepoch(), 0 FROM pending_ops
+              WHERE id = ?1 AND state = 'pending' AND kind IN {FILING}
+                AND not_before > unixepoch()"
+        ),
+        params![op_id, BRING_BACK],
+    )?;
+    if brought > 0 {
+        tx.execute("DELETE FROM pending_ops WHERE id = ?1", [op_id])?;
+    }
+    tx.commit()?;
+    Ok(brought > 0)
+}
+
 /// Ops that go out through the SMTP server. The rest of the queue is about
 /// the mailbox itself and has no reason to wait behind one of these.
 const OUTGOING: &str = "('send', 'rsvp', 'unsubscribe', 'receipt')";
+
+/// Ops that take mail out of a folder. Held for a moment, so that they can be
+/// taken back, and nothing about the mailbox passes one: a folder deleted
+/// right after its mail was moved out is not to go before the mail has. But
+/// for what is about single messages by their number: having another one back,
+/// and having read the next.
+const FILING: &str = "('archive', 'delete', 'junk', 'move')";
 
 pub fn is_outgoing(kind: &str) -> bool {
     OUTGOING.contains(&format!("'{kind}'"))
@@ -797,9 +825,14 @@ pub fn next_op(
     stuck: bool,
 ) -> rusqlite::Result<Option<(i64, String, String, i64)>> {
     conn.prepare_cached(&format!(
-        "SELECT id, kind, payload, attempts FROM pending_ops
+        "SELECT id, kind, payload, attempts FROM pending_ops AS op
          WHERE account_id = ?1 AND state = 'pending' AND not_before <= unixepoch()
-           AND CASE WHEN kind IN {OUTGOING} THEN NOT ?2 ELSE NOT ?3 END
+           AND CASE WHEN kind IN {OUTGOING} THEN NOT ?2 ELSE NOT ?3
+                    AND (op.kind IN ('set_flag', '{BRING_BACK}')
+                         OR NOT EXISTS (SELECT 1 FROM pending_ops held
+                                    WHERE held.account_id = ?1 AND held.state = 'pending'
+                                      AND held.id < op.id AND held.kind IN {FILING}
+                                      AND held.not_before > unixepoch())) END
          ORDER BY id LIMIT 1"
     ))?
     .query_row(params![account_id, held_up, stuck], |r| {
@@ -1370,6 +1403,50 @@ mod held_op_tests {
             keep_headers(conn, 1, &vec![b'x'; 2 * MAX_HEADERS])?;
             assert_eq!(headers(conn, 1)?.unwrap().len(), MAX_HEADERS);
             assert_eq!(headers(conn, 2)?, None);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn filed_mail_is_taken_back_until_its_hold_is_over() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            account(conn);
+            let mail = serde_json::json!({ "folderId": 1, "uids": [4] });
+            let held = enqueue_held_op(conn, "a1", "move", &mail, 60)?;
+            enqueue_op(conn, "a1", "delete_folder", &serde_json::json!({}))?;
+            enqueue_op(conn, "a1", "send", &serde_json::json!({}))?;
+            // The folder waits for its mail to be out; a letter does not.
+            let (sent, kind, ..) = next_op(conn, "a1", false, false)?.unwrap();
+            assert_eq!(kind, "send");
+            conn.execute("DELETE FROM pending_ops WHERE id = ?1", [sent])?;
+            assert!(next_op(conn, "a1", false, false)?.is_none());
+            // Taken back, it is fetched again, and nothing is left to wait for.
+            assert!(undo_filing(conn, held)?);
+            assert!(!undo_filing(conn, held)?, "once");
+            let (_, kind, ..) = next_op(conn, "a1", false, false)?.unwrap();
+            assert_eq!(kind, "delete_folder");
+            conn.execute("DELETE FROM pending_ops WHERE kind = 'delete_folder'", [])?;
+            let (_, kind, payload, _) = next_op(conn, "a1", false, false)?.unwrap();
+            assert_eq!(kind, BRING_BACK);
+            assert!(payload.contains("[4]"), "{payload}");
+            // While another is held, a folder waits; "read" and mail that is
+            // had back do not.
+            conn.execute("DELETE FROM pending_ops", [])?;
+            enqueue_held_op(conn, "a1", "delete", &mail, 60)?;
+            let second = enqueue_held_op(conn, "a1", "delete", &mail, 60)?;
+            enqueue_op(conn, "a1", "rename_folder", &serde_json::json!({}))?;
+            assert!(next_op(conn, "a1", false, false)?.is_none());
+            enqueue_op(conn, "a1", "set_flag", &serde_json::json!({}))?;
+            let (read, kind, ..) = next_op(conn, "a1", false, false)?.unwrap();
+            assert_eq!(kind, "set_flag");
+            conn.execute("DELETE FROM pending_ops WHERE id = ?1", [read])?;
+            assert!(undo_filing(conn, second)?);
+            assert_eq!(next_op(conn, "a1", false, false)?.unwrap().1, BRING_BACK);
+            // Come due, it is the engine's.
+            let due = enqueue_held_op(conn, "a1", "archive", &mail, 0)?;
+            assert!(!undo_filing(conn, due)?);
             Ok(())
         })
         .unwrap();

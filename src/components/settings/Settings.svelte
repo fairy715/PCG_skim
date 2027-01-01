@@ -15,7 +15,7 @@
   import { mail } from "../../lib/stores/mail.svelte";
   import { ui, ZOOMS } from "../../lib/stores/ui.svelte";
   import { updater } from "../../lib/stores/update.svelte";
-  import type { Account, Lightness, Temperature } from "../../lib/types";
+  import type { Account, Lightness, Temperature, SyncReason } from "../../lib/types";
   import ConnectForm from "../onboarding/ConnectForm.svelte";
   import { isArchive, isLocalMailbox } from "../../lib/accounts";
   import ShibaThinking from "../ShibaThinking.svelte";
@@ -1002,12 +1002,22 @@
       });
   });
 
+  // As the sidebar has it, but for what to press: that is further down here.
+  const SAID: Partial<Record<SyncReason, string>> = {
+    password: "settings.status_password",
+    sign_in: "settings.status_sign_in",
+    network: "settings.status_network",
+    certificate: "sync.error_certificate",
+    disabled: "sync.error_disabled",
+    disk_full: "sync.error_disk_full",
+  };
+
   /** One line on how a mailbox is doing, for its card. */
   function statusOf(a: Account): { kind: string; text: string; title: string } | null {
     if (isArchive(a)) return null;
     const s = mail.accountStatus(a.id);
     if (s.state === "syncing") return { kind: "busy", text: t("sync.syncing"), title: "" };
-    if (s.state === "error") return { kind: "bad", text: !s.reason || s.reason === "other" ? t("settings.status_error") : t(`sync.error_${s.reason}`), title: s.message ?? "" };
+    if (s.state === "error") return { kind: "bad", text: t(s.reason && s.reason in SAID ? SAID[s.reason]! : "settings.status_error"), title: s.message ?? "" };
     if (s.state === "offline") return { kind: "bad", text: t("settings.status_offline"), title: s.message ?? "" };
     if (s.checkedAt === null) return null;
     const time = new Date(s.checkedAt).toLocaleTimeString(getLocale(), { hour: "numeric", minute: "2-digit" });

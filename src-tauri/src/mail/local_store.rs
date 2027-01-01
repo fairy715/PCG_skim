@@ -19,7 +19,7 @@ use crate::db::{bodies, queries, Db};
 use crate::error::Result;
 use crate::mail::{attachment_files, parse, threading};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Account `provider` values whose mail lives only in the local database.
@@ -602,6 +602,19 @@ fn partition(conn: &Connection, message_ids: &[i64]) -> rusqlite::Result<(Vec<i6
         }
     }
     Ok((local, remote))
+}
+
+/// Put messages back into the folders they were in: `(message, folder)`. One
+/// whose folder is gone stays where it is. Returns whether any was.
+pub fn put_back(conn: &mut Connection, moved: &[(i64, i64)]) -> rusqlite::Result<bool> {
+    let mut by_folder: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (message, folder) in moved {
+        by_folder.entry(*folder).or_default().push(*message);
+    }
+    for (folder, messages) in by_folder {
+        relocate(conn, &messages, Destination::Folder(folder))?;
+    }
+    Ok(!moved.is_empty())
 }
 
 /// The hook in front of the IMAP op queue. For the mutations that move mail
@@ -1221,6 +1234,21 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
         // All of it is in the trash: now it is meant.
         delete(vec![old, new]).await;
         assert_eq!((folder_of(&db, old), folder_of(&db, new)), (None, None));
+        // Thrown away, and had back.
+        let inbox = folder(&db, "inbox");
+        let [a, b] = [
+            store(&db, &dir, inbox),
+            store(&db, &dir, folder(&db, "archive")),
+        ];
+        let was = [(a, inbox), (b, folder(&db, "archive"))];
+        delete(vec![a, b]).await;
+        assert_eq!(folder_of(&db, a), Some(trash));
+        assert!(db.with(|conn| put_back(conn, &was)).unwrap());
+        assert_eq!(
+            [folder_of(&db, a), folder_of(&db, b)],
+            was.map(|(_, f)| Some(f))
+        );
+        assert_eq!(unread(&db, inbox), 1);
         // A letter that waits to go out, thrown away in Drafts: it stays here.
         let draft = db
             .with(|conn| crate::db::drafts::create(conn, "acc", "new", None, "a@x.com", "", ""))

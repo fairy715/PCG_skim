@@ -40,6 +40,23 @@ export function prepareSignatureImage(file: File): Promise<InlineImage | null> {
   return prepareInlineImage(file, SIGNATURE_BOX);
 }
 
+/** A photo off a phone, as a file with a letter: large enough to look into a
+ *  seam, a fraction of the four or five megabytes it comes with. */
+const PHOTO_BOX: Box = { width: 2560, height: 2560, bytes: 1.5 * 1024 * 1024 };
+
+/** A smaller copy of a photo to attach; `null` when the file is none, or is
+ *  small enough, or would not become much smaller. */
+export async function preparePhoto(file: File): Promise<InlineImage | null> {
+  if (file.type !== "image/jpeg" || file.size <= PHOTO_BOX.bytes) return null;
+  const size = await createImageBitmap(file);
+  const long = Math.max(size.width, size.height) / Math.min(size.width, size.height);
+  size.close();
+  // A long screenshot would be made too narrow to read.
+  if (long > 2.5) return null;
+  const smaller = await prepareInlineImage(file, PHOTO_BOX);
+  return smaller && smaller.bytes.length < file.size * 0.7 ? { ...smaller, name: file.name } : null;
+}
+
 /** The bytes to store for a picture going into the body: the file itself when
  *  it is small enough and in a format everyone reads, otherwise a redrawn
  *  copy — no wider than `MAX_IMAGE_WIDTH`, same proportions. `null` when the

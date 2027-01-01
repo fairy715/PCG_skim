@@ -56,6 +56,8 @@ const state = $state({
   // A send still held back, so it can be undone (fork addition): seconds left
   // tick down to zero, then the offer goes.
   heldSend: null as { opId: number; draftId: number; left: number } | null,
+  /** Mail just archived, deleted or moved, while it can be had back. */
+  filed: null as { id: number; kind: FilingKind; count: number; left: number } | null,
   /** Letters that could not be sent (fork addition). Kept in the database, so
    *  they are still here after a restart. */
   unsent: [] as UnsentDraft[],
@@ -98,6 +100,14 @@ function clearHeld() {
 }
 // Last reported engine state per account — the unified view's indicator
 // aggregates these instead of following one mailbox.
+export type FilingKind = "archive" | "delete" | "junk" | "move";
+let filedTimer: ReturnType<typeof setInterval> | null = null;
+function clearFiled() {
+  if (filedTimer) clearInterval(filedTimer);
+  filedTimer = null;
+  state.filed = null;
+}
+
 type SyncStatus = { state: SyncState; message: string | null; reason: SyncReason | null };
 const syncByAccount = new Map<string, SyncStatus>();
 
@@ -242,6 +252,17 @@ async function attachListeners() {
     heldTimer = setInterval(() => {
       if (!state.heldSend || state.heldSend.left <= 1) clearHeld();
       else state.heldSend = { ...state.heldSend, left: state.heldSend.left - 1 };
+    }, 1000);
+  });
+  // The same for mail that was filed, from this window or another: the last
+  // one only, as with undo everywhere.
+  await listen<{ id: number; kind: FilingKind; count: number; seconds: number }>("mail:filed", (e) => {
+    clearFiled();
+    const { id, kind, count, seconds } = e.payload;
+    state.filed = { id, kind, count, left: seconds - 1 };
+    filedTimer = setInterval(() => {
+      if (!state.filed || state.filed.left <= 1) clearFiled();
+      else state.filed = { ...state.filed, left: state.filed.left - 1 };
     }, 1000);
   });
   await listen<{ opId: number }>("send:undone", (e) => {
@@ -833,6 +854,19 @@ export const mail = {
   },
   get opError() {
     return state.opError;
+  },
+  get filed() {
+    return state.filed;
+  },
+  async undoFiling() {
+    const filed = state.filed;
+    if (!filed) return;
+    clearFiled();
+    try {
+      if (await api.undoFiling(filed.id)) showOpError(t("filed.send_again"), true);
+    } catch (e) {
+      showOpError(errorCode(e) === "too_late" ? t("filed.too_late") : t("ops.failed"));
+    }
   },
   get heldSend() {
     return state.heldSend;

@@ -28,7 +28,7 @@
     wordsOf,
     type BodyPart,
   } from "../lib/bodyHtml";
-  import { isInlineImageType, prepareInlineImage } from "../lib/inlineImage";
+  import { isInlineImageType, prepareInlineImage, preparePhoto } from "../lib/inlineImage";
   import { pastedParts, type Pasted } from "../lib/tableClean";
   import WindowControls from "./WindowControls.svelte";
 
@@ -173,7 +173,18 @@
     return (filing = filing.then(() => attachNow(files)).catch(notFiled));
   }
 
-  async function attachNow(files: File[]) {
+  /** The photos that were made smaller, as they were: for whoever needs every
+   *  detail, while this window is open. */
+  const originals = $state<Record<number, File>>({});
+  async function useOriginal(id: number) {
+    const file = originals[id];
+    if (!file) return;
+    delete originals[id];
+    await removeAttachment(id);
+    await (filing = filing.then(() => attachNow([file], true)).catch(notFiled));
+  }
+
+  async function attachNow(files: File[], asItIs = false) {
     if (!draft) return;
     for (const file of files) {
       if (file.size > MAX_ATTACHMENT_BYTES) {
@@ -181,13 +192,15 @@
         continue;
       }
       try {
-        const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+        const photo = asItIs ? null : await preparePhoto(file).catch(() => null);
+        const bytes = Array.from(photo?.bytes ?? new Uint8Array(await file.arrayBuffer()));
         const meta = await api.addDraftAttachment(
           draft.id,
           file.name,
           file.type || "application/octet-stream",
           bytes,
         );
+        if (photo) originals[meta.id] = file;
         attachments.push(meta);
         worked = true;
         markDirty();
@@ -763,6 +776,13 @@
   // per Send; "Send anyway" skips the question for that press.
   let missingAttachment = $state(false);
 
+  // Fork addition: too much for most mail servers, which turn the letter away
+  // after all of it has gone up a slow line. Asked once, like the above.
+  const MOST_BYTES = 25 * 1024 * 1024;
+  let tooBig = $state(0);
+  /** What the files come to in a letter: a third more than on the disk. */
+  const lettersSize = () => attachments.reduce((sum, a) => sum + a.size, 0) * 1.37;
+
   async function send(anyway = false) {
     if (!draft || sending) return;
     sending = true;
@@ -781,6 +801,11 @@
       return;
     }
     missingAttachment = false;
+    if (!anyway && lettersSize() > MOST_BYTES) {
+      tooBig = lettersSize();
+      return;
+    }
+    tooBig = 0;
     sending = true;
     error = "";
     try {
@@ -797,12 +822,21 @@
     }
   }
 
+  /** The server says 552 to a full mailbox and a forbidden file as well: the
+   *  longer code, where there is one, tells them apart. */
+  function isTooBig(message: string): boolean {
+    const code = /\b5\.\d+\.\d+\b/.exec(message)?.[0];
+    if (code) return code === "5.3.4" || code === "5.2.3";
+    return /\b552\b|size (limit|exceed)|too large/i.test(message);
+  }
+
   /** Why a letter was not sent. An address that cannot be read is named. */
   function sendError(message: string): string {
     if (message.startsWith("the connection broke while sending")) return t("compose.send_interrupted");
     if (message === "held:interrupted") return t("compose.send_interrupted");
     const held = /^held:(certificate|sign_in|disk_full)$/.exec(message);
     if (held) return t(`compose.waiting_${held[1]}`);
+    if (isTooBig(message)) return t("compose.server_too_big");
     const bad = /^invalid recipient: ([\s\S]*)$/.exec(message);
     return bad ? t("compose.bad_recipient", { address: bad[1] }) : message;
   }
@@ -1120,6 +1154,11 @@
             <svg class="clip" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M12.5 7.5l-5 5a3 3 0 0 1-4.243-4.243l5.657-5.657a2 2 0 0 1 2.829 2.829l-5.657 5.657a1 1 0 0 1-1.415-1.415l4.95-4.95" /></svg>
             <span class="name">{a.filename}</span>
             <span class="size">{formatSize(a.size)}</span>
+            {#if originals[a.id]}
+              <button class="original" onclick={() => void useOriginal(a.id)} title={formatSize(originals[a.id].size)}>
+                {t("compose.made_smaller")}
+              </button>
+            {/if}
             <button class="remove" onclick={() => removeAttachment(a.id)} title={t("compose.attach_remove")} aria-label={t("compose.attach_remove")}>
               <svg width="11" height="11" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M1 1l8 8M9 1L1 9" /></svg>
             </button>
@@ -1140,6 +1179,12 @@
       </div>
     {/if}
 
+    {#if tooBig > 0}
+      <div class="nudge" role="alert">
+        <span class="nudge-text">{t("compose.too_big", { size: formatSize(tooBig) })}</span>
+        <button class="nudge-skip" onclick={() => void send(true)}>{t("compose.send_anyway")}</button>
+      </div>
+    {/if}
     {#if missingAttachment}
       <div class="nudge" role="alert">
         <span class="nudge-text">{t("compose.attach_missing")}</span>
@@ -1619,6 +1664,16 @@
   }
   .file-input {
     display: none;
+  }
+  .original {
+    font-size: 11px;
+    color: var(--text-dim);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    white-space: nowrap;
+  }
+  .original:hover {
+    color: var(--text);
   }
   .discard {
     width: 34px;

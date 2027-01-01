@@ -594,7 +594,7 @@
   "settings.update_current": "已是最新版本",
   "settings.update_failed": "無法檢查，重試",
   "settings.update_get": "更新到 v{version}",
-  "compose.sent_held": "已寄出",
+  "compose.sent_held": "即將寄出",
   "compose.undo": "復原",
   "compose.undo_too_late": "來不及了，信已經寄出。",
   "compose.unsent_one": "{n} 封信沒有寄出",

@@ -97,13 +97,23 @@ pub fn patch_local_draft(
     message_id: i64,
     subject: &str,
     body: &str,
+    // To, Cc and Bcc, as far as they are addresses yet.
+    recipients: [&[Address]; 3],
 ) -> rusqlite::Result<()> {
     let snippet: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let snippet: String = snippet.chars().take(200).collect();
     let tx = conn.transaction()?;
     tx.execute(
-        "UPDATE messages SET subject = ?2, snippet = ?3 WHERE id = ?1",
-        params![message_id, subject, snippet],
+        "UPDATE messages SET subject = ?2, snippet = ?3, to_addrs = ?4, cc_addrs = ?5,
+                             bcc_addrs = ?6 WHERE id = ?1",
+        params![
+            message_id,
+            subject,
+            snippet,
+            queries::addresses_to_json(recipients[0]),
+            queries::addresses_to_json(recipients[1]),
+            queries::addresses_to_json(recipients[2])
+        ],
     )?;
     tx.execute(
         "INSERT INTO message_bodies (message_id, body_html, body_text)
@@ -422,6 +432,31 @@ pub fn answer_to(from: Option<&str>, reply_to: Option<&str>, own: &str) -> Optio
             && !a.eq_ignore_ascii_case(own)
     });
     asked.or(from).map(str::to_string)
+}
+
+/// Who a reply is addressed to. To mail of one's own — asking again, adding
+/// something — that is whoever it went to, not oneself.
+pub fn answer_goes_to(
+    from: Option<&str>,
+    reply_to: Option<&str>,
+    own: &str,
+    sent_to: &[Address],
+) -> Vec<String> {
+    let answer = answer_to(from, reply_to, own);
+    if answer
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case(own))
+    {
+        let others: Vec<String> = sent_to
+            .iter()
+            .filter(|a| !a.addr.eq_ignore_ascii_case(own))
+            .map(|a| a.addr.clone())
+            .collect();
+        if !others.is_empty() {
+            return others;
+        }
+    }
+    answer.into_iter().collect()
 }
 
 fn row_to_meta(r: &rusqlite::Row) -> rusqlite::Result<MessageMeta> {
@@ -822,6 +857,15 @@ pub fn waiting_sends(conn: &Connection) -> rusqlite::Result<Waiting> {
         )
         .optional()?;
     Ok(found.unwrap_or_default())
+}
+
+/// How many letters have not gone out yet and will, by themselves.
+pub fn letters_to_send(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.query_row(
+        "SELECT count(*) FROM pending_ops WHERE kind = 'send' AND state = 'pending'",
+        [],
+        |r| r.get(0),
+    )
 }
 
 /// Stop trying to send a letter and offer it as one that was not sent. Only

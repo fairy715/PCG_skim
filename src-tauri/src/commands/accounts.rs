@@ -1,7 +1,7 @@
 use crate::db::accounts as db_accounts;
 use crate::db::models::Account;
 use crate::error::{Result, SkimError};
-use crate::mail::{autoconfig, imap_client, local_store, oauth, pop3_client};
+use crate::mail::{attachment_files, autoconfig, imap_client, local_store, oauth, pop3_client};
 use crate::secrets;
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
@@ -624,7 +624,11 @@ pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> R
         })
         .await?;
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || local_store::sweep_leftovers(&data_dir));
+    tokio::task::spawn_blocking(move || {
+        local_store::sweep_leftovers(&data_dir);
+        let opened = data_dir.join(crate::OPENED_DIR);
+        attachment_files::sweep_opened(&opened, std::time::Duration::ZERO);
+    });
     Ok(())
 }
 

@@ -799,18 +799,22 @@ async fn create_draft(db: &Db, args: &Value) -> ToolResult {
             let original: Option<(String, Option<String>, Option<String>)> = match reply_to {
                 Some(id) => conn
                     .query_row(
-                        "SELECT m.account_id, m.from_addr, m.subject, m.reply_to_addr, a.email
+                        "SELECT m.account_id, m.from_addr, m.subject, m.reply_to_addr, a.email,
+                                m.to_addrs
                          FROM messages m JOIN accounts a ON a.id = m.account_id WHERE m.id = ?1",
                         rusqlite::params![id],
                         |r| {
                             let from: Option<String> = r.get(1)?;
                             let reply_to: Option<String> = r.get(3)?;
                             let own: String = r.get(4)?;
-                            let to = crate::db::bodies::answer_to(
+                            let sent_to: Option<String> = r.get(5)?;
+                            let to = crate::db::bodies::answer_goes_to(
                                 from.as_deref(),
                                 reply_to.as_deref(),
                                 &own,
+                                &addresses_from_json(sent_to.as_deref()),
                             );
+                            let to = Some(to.join(", ")).filter(|to| !to.is_empty());
                             Ok((r.get(0)?, to, r.get(2)?))
                         },
                     )
@@ -863,10 +867,7 @@ async fn create_draft(db: &Db, args: &Value) -> ToolResult {
             // Nor was it cut short, when it is what starts the app.
             conn.execute("UPDATE drafts SET edited = NULL WHERE id = ?1", [draft.id])?;
             if !cc.is_empty() {
-                conn.execute(
-                    "UPDATE drafts SET cc_addrs = ?1 WHERE id = ?2",
-                    rusqlite::params![cc, draft.id],
-                )?;
+                drafts::set_cc(conn, draft.id, &cc)?;
             }
             Ok(Ok((draft.id, to)))
         })

@@ -352,7 +352,17 @@ pub async fn save_server_draft(
             drafts::ensure_imap_message_id(conn, draft.id, &candidate)?;
             if let Some(msg_id) = drafts::live_copy(conn, draft.id)? {
                 drafts::relink_origin(conn, draft.id, msg_id)?;
-                bodies::patch_local_draft(conn, msg_id, &draft.subject, &draft.body)?;
+                let [to, cc, bcc] = [&draft.to, &draft.cc, &draft.bcc].map(|field| {
+                    let (found, _) = crate::mail::smtp::parse_recipients(field);
+                    let found = found.into_iter().map(|m| crate::db::models::Address {
+                        name: m.name,
+                        addr: m.email.to_string(),
+                    });
+                    found.collect::<Vec<_>>()
+                });
+                let recipients = [&to[..], &cc[..], &bcc[..]];
+                let (subject, body) = (&draft.subject, &draft.body);
+                bodies::patch_local_draft(conn, msg_id, subject, body, recipients)?;
             }
             // What failed before is made good by this one.
             drafts::forget_failed(conn, draft.id, "save_draft")?;
@@ -638,28 +648,35 @@ fn build_reply_draft(
     )?;
     let sign_off = SignOff::of(conn, &account_id)?;
 
-    // Recipients.
-    let answer_to = bodies::answer_to(from_addr.as_deref(), reply_to.as_deref(), &account_email);
-    let to_field = match mode_for_db {
-        "reply" => answer_to.unwrap_or_default(),
+    // Recipients. To all, whoever had a copy gets a copy again.
+    let sent_to = crate::db::queries::addresses_from_json(to_json.as_deref());
+    let answer = bodies::answer_goes_to(
+        from_addr.as_deref(),
+        reply_to.as_deref(),
+        &account_email,
+        &sent_to,
+    );
+    let (to_field, cc_field) = match mode_for_db {
+        "reply" => (answer.join(", "), String::new()),
         "reply_all" => {
-            let mut all: Vec<String> = Vec::new();
-            all.extend(answer_to);
-            for a in crate::db::queries::addresses_from_json(to_json.as_deref())
-                .iter()
-                .chain(crate::db::queries::addresses_from_json(cc_json.as_deref()).iter())
-            {
-                all.push(a.addr.clone());
+            let copies = crate::db::queries::addresses_from_json(cc_json.as_deref());
+            let mut seen = std::collections::HashSet::from([account_email.to_lowercase()]);
+            let mut once = |all: Vec<String>| -> Vec<String> {
+                all.into_iter()
+                    .filter(|a| seen.insert(a.to_lowercase()))
+                    .collect()
+            };
+            let addresses = |all: Vec<crate::db::models::Address>| all.into_iter().map(|a| a.addr);
+            let to = once(answer.into_iter().chain(addresses(sent_to)).collect());
+            let cc = once(addresses(copies).collect());
+            // Nobody left but those: then it is to them.
+            if to.is_empty() {
+                (cc.join(", "), String::new())
+            } else {
+                (to.join(", "), cc.join(", "))
             }
-            let own = account_email.to_lowercase();
-            let mut seen = std::collections::HashSet::new();
-            all.retain(|a| {
-                let l = a.to_lowercase();
-                l != own && seen.insert(l)
-            });
-            all.join(", ")
         }
-        _ => String::new(),
+        _ => (String::new(), String::new()),
     };
 
     // Subject.
@@ -721,6 +738,10 @@ fn build_reply_draft(
         &subject_field,
         &body,
     )?;
+    if !cc_field.is_empty() {
+        drafts::set_cc(&tx, draft.id, &cc_field)?;
+        draft.cc = cc_field;
+    }
     sign_off.place_image(&tx, &mut draft, below)?;
     if let Some(rich) = rich {
         for image in &rich.images {
@@ -1058,30 +1079,19 @@ pub async fn edit_draft(
     Ok(draft)
 }
 
+/// When a quoted original was written, as the clock here had it. It says by
+/// which one: the others may be in Taiwan, in Java or in Bali.
 fn format_date(unix: i64) -> String {
-    // RFC-ish absolute date for the quote header; avoids locale machinery.
-    let days = unix / 86400;
-    let (y, m, d) = civil_from_days(days);
-    let secs = unix % 86400;
-    format!(
-        "{y}-{m:02}-{d:02} {:02}:{:02}",
-        secs / 3600,
-        (secs % 3600) / 60
-    )
-}
-
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    // Howard Hinnant's algorithm.
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    use chrono::{DateTime, FixedOffset, Local, Offset, TimeZone};
+    let at = DateTime::from_timestamp(unix, 0).unwrap_or_default();
+    let here = if cfg!(test) {
+        FixedOffset::east_opt(8 * 3600).unwrap_or(chrono::Utc.fix())
+    } else {
+        Local.offset_from_utc_datetime(&at.naive_utc()).fix()
+    };
+    at.with_timezone(&here)
+        .format("%Y-%m-%d %H:%M %:z")
+        .to_string()
 }
 
 #[tauri::command]
@@ -1699,9 +1709,9 @@ mod tests {
         ]
     }
 
-    const HEAD: &str = "On 2026-12-22 09:14, Kiya <kiya@asics.com> wrote:";
+    const HEAD: &str = "On 2026-12-22 17:14 +08:00, Kiya <kiya@asics.com> wrote:";
     /// The original as a reply has always quoted it.
-    const CLASSIC: &str = "\n\nOn 2026-12-22 09:14, Kiya <kiya@asics.com> wrote:\n\
+    const CLASSIC: &str = "\n\nOn 2026-12-22 17:14 +08:00, Kiya <kiya@asics.com> wrote:\n\
         > Dear Alex,\n> Schedule confirmed, ship by Friday:\n> Item\t1,200\n> PO 4411\n";
     const SIGNED: &str = "\n\n-- \nAlex";
 
@@ -1712,6 +1722,49 @@ mod tests {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
+    }
+
+    #[test]
+    fn an_answer_to_ones_own_letter_goes_where_the_letter_went() {
+        let dir = scratch("own");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(conn, &dir, None, Some("Hello"), &[]);
+            let answers = |to: &str, cc: &str| {
+                let list = |all: &str| {
+                    let all = all.split_whitespace();
+                    let all: Vec<_> = all
+                        .map(|addr| serde_json::json!({ "name": null, "addr": addr }))
+                        .collect();
+                    serde_json::Value::from(all).to_string()
+                };
+                conn.execute(
+                    "UPDATE messages SET from_addr = 'Me@example.com', to_addrs = ?1, cc_addrs = ?2",
+                    [list(to), list(cc)],
+                )
+                .unwrap();
+                ["reply", "reply_all"].map(|mode| {
+                    let draft = super::build_reply_draft(conn, message, mode).unwrap();
+                    let draft = draft.expect("draft");
+                    format!("{} | {}", draft.to, draft.cc)
+                })
+            };
+            assert_eq!(
+                answers("plant@pci.co.id", "boss@pci.co.id"),
+                ["plant@pci.co.id | ", "plant@pci.co.id | boss@pci.co.id"]
+            );
+            // Each address once, and the one to do something before the copy.
+            assert_eq!(
+                answers("a@x.com me@example.com b@x.com", "A@x.com c@x.com"),
+                ["a@x.com, b@x.com | ", "a@x.com, b@x.com | c@x.com"]
+            );
+            // A note to oneself, and one that went to others as a copy only.
+            assert_eq!(answers("me@example.com", "")[0], "Me@example.com | ");
+            assert_eq!(answers("", "c@x.com")[1], "c@x.com | ");
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1726,13 +1779,15 @@ mod tests {
                      cc_addrs = '[{"name":null,"addr":"ann@example.com"}]'"#,
                 [],
             )?;
-            for (mode, to) in [
-                ("reply", "orders@asics.com"),
-                ("reply_all", "orders@asics.com, ann@example.com"),
-                ("forward", ""),
+            for (mode, to, cc) in [
+                ("reply", "orders@asics.com", ""),
+                ("reply_all", "orders@asics.com", "ann@example.com"),
+                ("forward", "", ""),
             ] {
                 let draft = super::build_reply_draft(conn, message, mode)?.expect("draft");
-                assert_eq!(draft.to, to, "{mode}");
+                assert_eq!((draft.to.as_str(), draft.cc.as_str()), (to, cc), "{mode}");
+                let stored = crate::db::drafts::get(conn, draft.id)?.expect("stored");
+                assert_eq!(stored.cc, cc);
                 // The quote still says who wrote it.
                 assert!(
                     draft.body.contains("Kiya <kiya@asics.com> wrote:"),
@@ -1962,7 +2017,7 @@ mod tests {
             let draft = super::build_reply_draft(conn, message, "reply")?.expect("draft");
             assert_eq!(
                 draft.body,
-                format!("{SIGNED}\n\nOn 2026-12-22 09:14, Kiya <kiya@asics.com> wrote:\n")
+                format!("{SIGNED}\n\nOn 2026-12-22 17:14 +08:00, Kiya <kiya@asics.com> wrote:\n")
             );
             assert_eq!(draft.quote, None);
             Ok(())
@@ -2103,7 +2158,7 @@ mod tests {
             assert_eq!(shown.blocked_images, 0, "nothing in it loads from the web");
             let (own, quoted) = shown.html.split_once("<blockquote").expect("a quote block");
             assert!(own.contains("Noted, will ship Friday.<br><br>-- <br>Alex"), "{own}");
-            assert!(own.contains("On 2026-12-22 09:14, Kiya &lt;kiya@asics.com&gt; wrote:"), "{own}");
+            assert!(own.contains("On 2026-12-22 17:14 +08:00, Kiya &lt;kiya@asics.com&gt; wrote:"), "{own}");
             for kept in [
                 "Schedule <b>confirmed</b>",
                 "<span style=\"color:#C00000\">ship by Friday</span>",
@@ -2115,7 +2170,7 @@ mod tests {
             }
             assert_eq!(
                 crate::mail::sanitize::outside_blockquotes(&shown.html),
-                "Noted, will ship Friday.-- AlexOn 2026-12-22 09:14, Kiya &lt;kiya@asics.com&gt; wrote:"
+                "Noted, will ship Friday.-- AlexOn 2026-12-22 17:14 +08:00, Kiya &lt;kiya@asics.com&gt; wrote:"
             );
             let all = String::from_utf8_lossy(&raw).to_lowercase();
             for never in ["tracker.example", "image001", "01dc7421", "steal", "javascript"] {
@@ -2282,7 +2337,7 @@ mod tests {
             let draft = super::build_reply_draft(conn, message, "reply")?.expect("draft");
             let logo = logo_of(conn, draft.id);
             let quoted =
-                "\n\nOn 2026-12-22 09:14, Kiya <kiya@asics.com> wrote:\n> one\n> two < three\n";
+                "\n\nOn 2026-12-22 17:14 +08:00, Kiya <kiya@asics.com> wrote:\n> one\n> two < three\n";
             assert_eq!(draft.body, format!("\n\n-- \nAlex\n{quoted}"));
             assert_eq!(
                 draft.body_html,

@@ -594,7 +594,7 @@
   "settings.update_current": "Sudah versi terbaru",
   "settings.update_failed": "Gagal memeriksa — coba lagi",
   "settings.update_get": "Perbarui ke v{version}",
-  "compose.sent_held": "Terkirim",
+  "compose.sent_held": "Segera dikirim",
   "compose.undo": "Batalkan",
   "compose.undo_too_late": "Terlambat — email sudah terkirim.",
   "compose.unsent_one": "{n} email tidak terkirim",

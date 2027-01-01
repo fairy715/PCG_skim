@@ -598,7 +598,7 @@
   "settings.update_current": "Up to date",
   "settings.update_failed": "Couldn't check — retry",
   "settings.update_get": "Update to v{version}",
-  "compose.sent_held": "Sent",
+  "compose.sent_held": "Sending soon",
   "compose.undo": "Undo",
   "compose.undo_too_late": "Too late — the message has already gone out.",
   "compose.unsent": "{n} not sent",

@@ -1,4 +1,4 @@
-; NSIS hooks (bundle.windows.nsis.installerHooks).
+﻿; NSIS hooks (bundle.windows.nsis.installerHooks).
 
 !macro NSIS_HOOK_PREINSTALL
   ; 1.0.41 renamed "PCG Mail" to "Shiba Mail". The install folder and the
@@ -26,6 +26,16 @@
   ${EndIf}
   Pop $R1
   Pop $R0
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  ; "Delete the application data" means settings in most programs. Here it is
+  ; the mail itself, and with POP3 the only copy of it. It is never deleted
+  ; from here: whoever wants that is told where it is.
+  ${If} $DeleteAppDataCheckboxState = 1
+    StrCpy $DeleteAppDataCheckboxState 0
+    MessageBox MB_OK|MB_ICONINFORMATION "信件沒有刪除，因為這台電腦上的可能是唯一一份。確定不要的話，請自己刪除這個資料夾：$\r$\n$LOCALAPPDATA\${BUNDLEID}$\r$\n$\r$\nEmail Anda tidak dihapus, karena mungkin hanya ada di komputer ini. Jika memang tidak diperlukan, hapus sendiri folder di atas.$\r$\n$\r$\nYour mail was not deleted: this computer may hold the only copy. If you are sure, delete the folder above yourself." /SD IDOK
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL

@@ -224,6 +224,9 @@ export interface Draft {
    *  fetched for display (`api.draftQuote`) and never sent back; the backend
    *  ignores this field on a save. Absent or null on every other draft. */
   quote?: { on: boolean; head: string } | null;
+  /** Somebody else wrote it, such as Claude through the connector: it is to be
+   *  kept as it is. The backend ignores this field on a save. */
+  written?: boolean;
 }
 
 /** A file staged on a draft. Metadata only — the bytes stay in the backend. */

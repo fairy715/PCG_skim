@@ -175,6 +175,7 @@
   "list.load_older": "Load older messages",
   "list.empty_trash": "Empty trash",
   "list.empty_trash_sure": "Delete {n} for good?",
+  "list.empty_trash_wait": "Older mail is still being downloaded. Empty the trash once it is done.",
   "reading.no_selection": "Select a message to read",
   "reading.hint_browse": "browse",
   "reading.hint_command": "search & any command",

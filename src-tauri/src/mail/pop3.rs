@@ -1003,8 +1003,8 @@ impl Engine {
     }
 
     async fn download(&mut self) -> Result<Pass> {
+        sign_in::may_try(&self.account.id, Way::In)?;
         let credentials = match self.credentials().await {
-            // Not for the gate to count: it may be the gate itself.
             Err(e) if e.code() == "oauth_expired" => {
                 return sign_in::noted(&self.account.id, Way::In, Err(e));
             }

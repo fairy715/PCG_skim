@@ -175,6 +175,7 @@
   "list.load_older": "載入較舊的郵件",
   "list.empty_trash": "清空垃圾桶",
   "list.empty_trash_sure": "永久刪除 {n} 封？",
+  "list.empty_trash_wait": "較舊的信還在下載，下載完再清空。",
   "reading.no_selection": "選取一封郵件來閱讀",
   "reading.hint_browse": "瀏覽",
   "reading.hint_command": "搜尋與所有指令",

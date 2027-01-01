@@ -602,12 +602,17 @@
 
   // Sent here because a mailbox does not take the password: that is what is
   // to be typed in.
+  let typeInto = $state<string | null>(null);
   $effect(() => {
     const id = ui.settingsSignIn;
-    const a = mail.accounts.find((x) => x.id === id);
-    if (!a) return;
+    if (id === null) return;
+    // Once: saved, the form is not to come up again.
     untrack(() => {
+      ui.openSettings();
+      const a = mail.accounts.find((x) => x.id === id);
+      if (!a) return;
       tab = "account";
+      typeInto = id;
       if (a.authKind === "password") editServers(a);
     });
   });
@@ -657,6 +662,7 @@
       );
       mail.accountUpdated(updated);
       serverEdit = null;
+      typeInto = null;
     } catch (e) {
       const code = errorCode(e);
       s.error =
@@ -1243,7 +1249,7 @@
                         <input
                           type="password"
                           bind:value={serverEdit.password}
-                          use:focusWhen={ui.settingsSignIn === account.id}
+                          use:focusWhen={typeInto === account.id}
                           placeholder={t(serverMoved ? "settings.password_needed" : "settings.server_password_keep")}
                           required={serverMoved}
                           autocomplete="off"

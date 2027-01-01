@@ -175,6 +175,7 @@
   "list.load_older": "Muat pesan lebih lama",
   "list.empty_trash": "Kosongkan sampah",
   "list.empty_trash_sure": "Hapus {n} email selamanya?",
+  "list.empty_trash_wait": "Email lama masih diunduh. Kosongkan sampah setelah selesai.",
   "reading.no_selection": "Pilih pesan untuk dibaca",
   "reading.hint_browse": "jelajahi",
   "reading.hint_command": "cari & semua perintah",

@@ -723,7 +723,9 @@ export const mail = {
     try {
       const ids = await mail.idsOf(h);
       if (ids.length === 0) return;
-      mail.removeRowsFromList(mail.rowsOf(h), true);
+      // Not in the trash: a second press there would be the end of a message
+      // nobody has looked at.
+      mail.removeRowsFromList(mail.rowsOf(h), mail.listRole !== "trash");
       if (state.selectedThreadId === h.threadId && state.selectedMessageId === h.messageId) {
         state.selectedThreadId = null;
         state.selectedMessageId = null;

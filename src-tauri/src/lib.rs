@@ -531,6 +531,7 @@ pub fn run() {
             commands::search::prefetch_search_bodies,
             commands::search::thread_message_ids,
             commands::search::thread_message_ids_bulk,
+            commands::search::thread_messages_here,
             commands::settings::get_settings,
             commands::settings::set_setting,
             commands::settings::log_frontend_error,

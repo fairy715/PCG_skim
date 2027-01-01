@@ -17,11 +17,12 @@ const CHUNK = 500;
  *  the action stays on exactly the rows that were ticked. Grouping on means a
  *  row stands for a whole conversation, whose messages have to be looked up —
  *  batched, because doing it per row would be one IPC round trip per tick. */
-async function messageIdsFor(rows: ThreadRow[]): Promise<number[]> {
+async function messageIdsFor(rows: ThreadRow[], deleting = false): Promise<number[]> {
   const ids = rows.filter((r) => r.messageId != null).map((r) => r.messageId as number);
   const threadIds = rows.filter((r) => r.messageId == null).map((r) => r.id);
   for (let i = 0; i < threadIds.length; i += CHUNK) {
-    ids.push(...(await api.threadMessageIdsBulk(threadIds.slice(i, i + CHUNK), mail.listRole)));
+    const some = threadIds.slice(i, i + CHUNK);
+    ids.push(...(await (deleting ? mail.idsHere(some) : api.threadMessageIdsBulk(some, mail.listRole))));
   }
   return ids;
 }
@@ -46,7 +47,7 @@ let acting = false;
 async function act(action: BulkAction, rows: ThreadRow[]): Promise<void> {
   const keys = rows.map(rowKey);
   // Resolve before the optimistic removal — `selectedRows` reads the live list.
-  const ids = await messageIdsFor(rows);
+  const ids = await messageIdsFor(rows, action === "delete");
   if (ids.length === 0) return;
 
   if (action === "read") {

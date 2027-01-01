@@ -20,7 +20,7 @@
 use crate::db::Db;
 use crate::error::{Result, SkimError};
 use crate::mail::local_store;
-use crate::mail::pst_import::{ensure_folder, role_for, Phase, Progress};
+use crate::mail::pst_import::{ensure_folder, note, role_for, Phase, Progress};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -65,12 +65,14 @@ pub fn is_pst(path: &Path) -> bool {
         && &magic == b"!BDN"
 }
 
+/// Whether it is an mbox. One that cannot be opened may well be: it is taken
+/// for one, and then named among those that were not read.
 fn starts_with_from(path: &Path) -> bool {
     let mut head = [0u8; 5];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .is_ok()
-        && &head == b"From "
+    match std::fs::File::open(path) {
+        Ok(mut f) => f.read_exact(&mut head).is_ok() && &head == b"From ",
+        Err(_) => true,
+    }
 }
 
 /// What a file is, by its name and, for names that say nothing, its start.
@@ -106,9 +108,19 @@ fn mbox_folder(path: &Path) -> String {
     }
 }
 
+/// A file that was not read, or not to its end.
+fn skip(skipped: &mut Vec<String>, rel: &str, e: &impl std::fmt::Display) {
+    note(&format!("{rel} was not read to the end: {e}"));
+    skipped.push(rel.to_string());
+}
+
 /// Everything importable under `root`, in a stable order. `None` when
 /// cancelled.
-fn collect(root: &Path, cancel: &AtomicBool) -> Result<Option<Vec<Item>>> {
+fn collect(
+    root: &Path,
+    cancel: &AtomicBool,
+    skipped: &mut Vec<String>,
+) -> Result<Option<Vec<Item>>> {
     if !root.exists() {
         return Err(SkimError::other(
             IMPORT_ERROR,
@@ -138,8 +150,12 @@ fn collect(root: &Path, cancel: &AtomicBool) -> Result<Option<Vec<Item>>> {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                skip(skipped, &format!("{rel}/"), &e);
+                continue;
+            }
         };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
@@ -481,7 +497,7 @@ pub fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 /// archive; the same one picked again continues the old.
 pub fn identify(path: &Path) -> Result<String> {
     let never = AtomicBool::new(false);
-    collect(path, &never)?;
+    collect(path, &never, &mut Vec::new())?;
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Ok(format!("files:{}", canonical.to_string_lossy()))
 }
@@ -562,7 +578,10 @@ impl Importer<'_> {
                 self.io_failures = 0;
             }
             Err(e) => {
-                tracing::warn!(file = %item.rel, error = %e, "cannot store imported message");
+                note(&format!(
+                    "a message of {} could not be stored: {e}",
+                    item.rel
+                ));
                 progress.failed += 1;
                 if matches!(e, SkimError::Io(_)) {
                     self.io_failures += 1;
@@ -596,13 +615,14 @@ pub fn run_with(
         failed: 0,
         contacts: 0,
         message: None,
+        skipped: Vec::new(),
     };
     let cancelled = |mut progress: Progress, report: &mut dyn FnMut(&Progress)| {
         progress.phase = Phase::Cancelled;
         report(&progress);
         Ok(progress)
     };
-    let Some(items) = collect(path, cancel)? else {
+    let Some(items) = collect(path, cancel, &mut progress.skipped)? else {
         return cancelled(progress, &mut report);
     };
     for item in &items {
@@ -668,11 +688,12 @@ pub fn run_with(
                 let raw = match (too_big, std::fs::read(&item.path)) {
                     (false, Ok(raw)) => without_bom(raw),
                     (_, Err(e)) => {
-                        tracing::warn!(file = %item.rel, error = %e, "cannot read .eml file");
+                        note(&format!("{} could not be read: {e}", item.rel));
                         progress.failed += 1;
                         continue;
                     }
                     (true, _) => {
+                        note(&format!("{} is too large", item.rel));
                         progress.failed += 1;
                         continue;
                     }
@@ -683,7 +704,7 @@ pub fn run_with(
                 let file = match std::fs::File::open(&item.path) {
                     Ok(f) => f,
                     Err(e) => {
-                        tracing::warn!(file = %item.rel, error = %e, "cannot open mbox file");
+                        skip(&mut progress.skipped, &item.rel, &e);
                         continue;
                     }
                 };
@@ -698,8 +719,7 @@ pub fn run_with(
                         Ok(Some(m)) => m,
                         Ok(None) => break,
                         Err(e) => {
-                            tracing::warn!(file = %item.rel, error = %e, "mbox read failed");
-                            progress.failed += 1;
+                            skip(&mut progress.skipped, &item.rel, &e);
                             break;
                         }
                     };
@@ -709,7 +729,10 @@ pub fn run_with(
                     let place = format!("{}#{start}", item.rel);
                     let known = importer.already.contains(&place);
                     let Some(raw) = raw else {
-                        progress.failed += u64::from(!known);
+                        if !known {
+                            note(&format!("{} message at {start} is too large", item.rel));
+                            progress.failed += 1;
+                        }
                         continue;
                     };
                     let id = crate::db::follow_ups::message_id_of(&raw);
@@ -898,7 +921,9 @@ mod tests {
         std::fs::write(root.join("Deleted items").join("1.eml"), b"Subject: y\n\nz").unwrap();
         std::fs::write(root.join("notes.txt"), b"From not mail").unwrap();
 
-        let items = collect(&root, &AtomicBool::new(false)).unwrap().unwrap();
+        let items = collect(&root, &AtomicBool::new(false), &mut Vec::new())
+            .unwrap()
+            .unwrap();
         let got: Vec<(Vec<String>, Kind)> =
             items.iter().map(|i| (i.folder.clone(), i.kind)).collect();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
@@ -912,7 +937,12 @@ mod tests {
             ]
         );
         assert!(!is_pst(&root.join("Inbox")));
-        assert!(collect(&root.join("notes.txt"), &AtomicBool::new(false)).is_err());
+        assert!(collect(
+            &root.join("notes.txt"),
+            &AtomicBool::new(false),
+            &mut Vec::new()
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

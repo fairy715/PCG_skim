@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, errorCode } from "../lib/api";
+  import { api, errorCode, errorMessage } from "../lib/api";
   import { t } from "../lib/i18n/index.svelte";
   import type { AttachmentMeta } from "../lib/types";
 
@@ -18,7 +18,9 @@
       const code = errorCode(e);
       if (code === "attachment_blocked") problem = t("reading.attachment_blocked");
       else if (code === "attachment_missing") problem = t("reading.attachment_missing");
-      else throw e;
+      // Saved over a file that is open elsewhere, or where nothing may be
+      // written: the old file would pass for the new one.
+      else problem = t("reading.attachment_failed", { error: errorMessage(e) });
     }
   }
 

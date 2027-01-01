@@ -475,6 +475,7 @@ pub fn run() {
             commands::compose::unsent_drafts,
             commands::compose::waiting_sends,
             commands::compose::stop_waiting,
+            commands::compose::letters_in_no_folder,
             commands::compose::set_draft_reminder,
             commands::compose::draft_reminder,
             commands::compose::set_draft_receipt,

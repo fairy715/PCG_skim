@@ -45,6 +45,9 @@ fn raw_terms(input: &str) -> Vec<String> {
 fn fts_terms(input: &str) -> Vec<String> {
     raw_terms(input)
         .into_iter()
+        // A dash or an ampersand by itself is no word, and looked for as one
+        // it is in no message.
+        .filter(|t| t.chars().any(char::is_alphanumeric))
         .map(|t| match spaced(&t) {
             std::borrow::Cow::Borrowed(t) => format!("\"{t}\"*"),
             std::borrow::Cow::Owned(apart) if apart == t => format!("\"{t}\"*"),
@@ -712,6 +715,8 @@ mod tests {
             Some("\"hello\"* AND \"world\"*".into())
         );
         assert_eq!(build_fts_query("  "), None);
+        assert_eq!(build_fts_query("PO - 7 & ／"), build_fts_query("PO 7"));
+        assert_eq!(build_fts_query("- &"), None);
         // embedded quotes can't break out of the term
         assert_eq!(build_fts_query("a\"b"), Some("\"ab\"*".into()));
     }

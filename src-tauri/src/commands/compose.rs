@@ -842,7 +842,11 @@ fn addrs_to_field(json: Option<&str>) -> String {
 /// Message-ID across resyncs); otherwise builds one from the stored headers and
 /// body (fetching the body over IMAP if it isn't cached yet).
 #[tauri::command]
-pub async fn edit_draft(state: State<'_, AppState>, message_id: i64) -> Result<Draft> {
+pub async fn edit_draft(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message_id: i64,
+) -> Result<Draft> {
     // Fast path: a local draft already mirrors this server copy.
     let existing = state
         .db
@@ -871,6 +875,9 @@ pub async fn edit_draft(state: State<'_, AppState>, message_id: i64) -> Result<D
         })
         .await?;
     if let Some(d) = existing {
+        if hold_back(&state, d.id).await? {
+            let _ = app.emit("drafts:updated", json!({}));
+        }
         return Ok(d);
     }
 
@@ -1207,7 +1214,7 @@ const UNDO_SEND_SECS: i64 = 10;
 pub async fn undo_send(app: AppHandle, state: State<'_, AppState>, op_id: i64) -> Result<i64> {
     let payload = state
         .db
-        .call(move |conn| bodies::cancel_held_op(conn, op_id, "send"))
+        .call(move |conn| bodies::take_back(conn, op_id))
         .await?
         .ok_or_else(|| SkimError::other("too_late", "the message has already been sent"))?;
     let draft_id = payload["draftId"]
@@ -1236,11 +1243,29 @@ pub async fn unsent_drafts(
     Ok(found)
 }
 
+/// How many letters of an account are in no folder: not sent, still trying to,
+/// or not finished. They go with the account, and are in no export.
+#[tauri::command]
+pub async fn letters_in_no_folder(state: State<'_, AppState>, account_id: String) -> Result<usize> {
+    state
+        .db
+        .read("letters_in_no_folder", move |conn| {
+            drafts::in_no_folder(conn, &account_id)
+        })
+        .await
+}
+
 /// Have back a letter that is still trying to go out: from now on it is one
 /// that was not sent, to be changed, sent again or thrown away. Returns its
 /// draft.
 #[tauri::command]
 pub async fn stop_waiting(app: AppHandle, state: State<'_, AppState>, op_id: i64) -> Result<i64> {
+    let draft_id = take_from_queue(&state, op_id).await?;
+    let _ = app.emit("drafts:updated", json!({}));
+    Ok(draft_id)
+}
+
+async fn take_from_queue(state: &AppState, op_id: i64) -> Result<i64> {
     use rusqlite::OptionalExtension;
     let too_late = || SkimError::other("too_late", "the message is being sent");
     let found: Option<(String, Option<String>)> = state
@@ -1264,13 +1289,32 @@ pub async fn stop_waiting(app: AppHandle, state: State<'_, AppState>, op_id: i64
     if message_id.is_some_and(|id| crate::mail::sent::is_out(&state.data_dir, &id)) {
         return Err(too_late());
     }
-    let draft_id = state
+    state
         .db
         .call(move |conn| bodies::stop_waiting(conn, op_id))
         .await?
-        .ok_or_else(too_late)?;
-    let _ = app.emit("drafts:updated", json!({}));
-    Ok(draft_id)
+        .ok_or_else(too_late)
+}
+
+/// A draft is opened from the Drafts folder while it waits to go out: it waits
+/// no longer. What is written in it from here on would otherwise be sent, half
+/// done, the moment the server answers.
+async fn hold_back(state: &AppState, draft_id: i64) -> Result<bool> {
+    let waiting = state
+        .db
+        .call(move |conn| drafts::waiting_send(conn, draft_id))
+        .await?;
+    let Some(op_id) = waiting else {
+        return Ok(false);
+    };
+    let undone = state
+        .db
+        .call(move |conn| bodies::take_back(conn, op_id))
+        .await?;
+    if undone.is_none() {
+        take_from_queue(state, op_id).await?;
+    }
+    Ok(true)
 }
 
 /// How many letters have been trying to go out for a while, and why they have
@@ -2110,7 +2154,7 @@ mod tests {
                 &serde_json::json!({ "draftId": draft.id }),
                 10,
             )?;
-            let undone = crate::db::bodies::cancel_held_op(conn, held, "send")?.expect("still held");
+            let undone = crate::db::bodies::take_back(conn, held)?.expect("still held");
             assert_eq!(undone["draftId"].as_i64(), Some(draft.id));
             let reopened = drafts::get(conn, draft.id)?.expect("the draft is untouched");
             assert_eq!(

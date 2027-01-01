@@ -162,7 +162,7 @@
     }
   }
 
-  const notSent = $derived(mail.unsent.filter((u) => !u.interrupted));
+  const notSent = $derived(mail.unsent.filter((u) => !u.interrupted && !(u.open && u.error === "undone")));
   const cutShort = $derived(mail.unsent.filter((u) => u.interrupted && !u.open));
 </script>
 

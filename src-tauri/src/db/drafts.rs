@@ -571,6 +571,60 @@ pub fn unsent(conn: &Connection) -> rusqlite::Result<Vec<Unsent>> {
     rows
 }
 
+/// The op that is to send this draft, if it is queued.
+pub fn waiting_send(conn: &Connection, draft_id: i64) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        &format!(
+            "SELECT id FROM pending_ops
+             WHERE kind = 'send' AND state = 'pending' AND {OP_DRAFT} = ?1 LIMIT 1"
+        ),
+        [draft_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// These messages are being deleted: those that are saved drafts are not to go
+/// out any more either.
+pub fn do_not_send(conn: &Connection, message_ids: &[i64]) -> rusqlite::Result<()> {
+    let mut drafts = conn.prepare(
+        "SELECT d.id FROM messages m
+         JOIN folders f ON f.id = m.folder_id AND f.role = 'drafts'
+         JOIN drafts d ON d.account_id = m.account_id
+                      AND (d.origin_message_id = m.id
+                           OR d.imap_message_id = m.message_id COLLATE NOCASE)
+         WHERE m.id = ?1",
+    )?;
+    for id in message_ids {
+        for draft in drafts.query_map([id], |r| r.get::<_, i64>(0))? {
+            conn.execute(
+                &format!("DELETE FROM pending_ops WHERE kind = 'send' AND {OP_DRAFT} = ?1"),
+                [draft?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// How many of an account's letters stand in no folder: those [`unsent`]
+/// lists, and those on their way out.
+pub fn in_no_folder(conn: &Connection, account_id: &str) -> rusqlite::Result<usize> {
+    let mut letters: std::collections::HashSet<i64> =
+        unsent(conn)?.into_iter().map(|u| u.draft_id).collect();
+    let waiting = format!(
+        "SELECT {OP_DRAFT} FROM pending_ops WHERE kind = 'send' AND {OP_DRAFT} IS NOT NULL"
+    );
+    for id in conn.prepare(&waiting)?.query_map([], |r| r.get(0))? {
+        letters.insert(id?);
+    }
+    let mut own = conn.prepare("SELECT 1 FROM drafts WHERE id = ?1 AND account_id = ?2")?;
+    let mut count = 0;
+    for id in letters {
+        count += usize::from(own.exists(params![id, account_id])?);
+    }
+    Ok(count)
+}
+
 /// A draft is being sent or saved again: its earlier failures no longer count.
 pub fn forget_failed(conn: &Connection, draft_id: i64, kind: &str) -> rusqlite::Result<()> {
     conn.execute(
@@ -756,6 +810,13 @@ mod tests {
             assert_eq!(super::live_copy(conn, draft.id)?, None);
             let again = add(conn, 5, 2, "d@skim.local", None);
             assert_eq!(super::live_copy(conn, draft.id)?, Some(again));
+            // Deleted there while it waits to go out, it does not go out.
+            for (id, goes) in [(other, true), (again, false)] {
+                let payload = serde_json::json!({ "draftId": draft.id });
+                crate::db::bodies::enqueue_op(conn, "a", "send", &payload)?;
+                super::do_not_send(conn, &[id])?;
+                assert_eq!(super::waiting_send(conn, draft.id)?.is_some(), goes);
+            }
             assert_eq!(super::live_copy(conn, plain.id)?, None);
             Ok(())
         })

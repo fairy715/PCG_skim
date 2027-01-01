@@ -242,6 +242,10 @@ export const api = {
   /** Fetch a few results' bodies so their rows get an opening line; resolves when done. */
   prefetchSearchBodies: (messageIds: number[]) =>
     invoke<void>("prefetch_search_bodies", { messageIds }),
+  /** Of these conversations, what is in the folder they are shown in. `label`:
+   *  the name of a view across mailboxes that has no role. */
+  threadMessagesHere: (threadIds: number[], folderId: number, label: string | null) =>
+    invoke<number[]>("thread_messages_here", { threadIds, folderId, label }),
   /** `role`: of the folder whose list the conversation is shown in. */
   threadMessageIds: (threadId: number, role: string | null) =>
     invoke<number[]>("thread_message_ids", { threadId, role }),

@@ -380,6 +380,60 @@ pub async fn thread_message_ids_bulk(
         .await
 }
 
+/// The messages of conversations that are in the folder whose list they are
+/// shown in: what deleting them there throws away. The user's own answers stay
+/// in Sent, and what was filed elsewhere stays filed. `folder_id` may be that
+/// of a view across mailboxes, with its `label` when it is no standard folder.
+#[tauri::command]
+pub async fn thread_messages_here(
+    state: State<'_, AppState>,
+    thread_ids: Vec<i64>,
+    folder_id: i64,
+    label: Option<String>,
+) -> Result<Vec<i64>> {
+    state
+        .db
+        .read("thread_messages_here", move |conn| {
+            messages_here(conn, &thread_ids, folder_id, label.as_deref())
+        })
+        .await
+}
+
+fn messages_here(
+    conn: &rusqlite::Connection,
+    thread_ids: &[i64],
+    folder_id: i64,
+    label: Option<&str>,
+) -> rusqlite::Result<Vec<i64>> {
+    let role = crate::db::queries::virtual_folder_role(folder_id);
+    let ids = serde_json::json!(thread_ids).to_string();
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.id, COALESCE(f.role, ''),
+                CASE WHEN ?2 >= 0 THEN f.id = ?2
+                     WHEN ?3 IS NOT NULL THEN COALESCE(f.role, '') = ?3
+                     ELSE f.role IS NULL AND f.display_name = COALESCE(?4, '') COLLATE NOCASE END
+         FROM messages m JOIN json_each(?1) j ON j.value = m.thread_id
+         JOIN folders f ON f.id = m.folder_id",
+    )?;
+    let all = stmt
+        .query_map(rusqlite::params![ids, folder_id, role, label], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(i64, String, bool)>>>()?;
+    if all.iter().any(|(_, _, here)| *here) {
+        let here = all.into_iter().filter(|(_, _, here)| *here);
+        return Ok(here.map(|(id, ..)| id).collect());
+    }
+    // A window of its own does not know the name of such a view: then it is
+    // what came in.
+    let came_in = |role: &str| !matches!(role, "trash" | "sent" | "drafts");
+    Ok(all
+        .into_iter()
+        .filter(|(_, role, _)| came_in(role))
+        .map(|(id, ..)| id)
+        .collect())
+}
+
 /// The messages a conversation stands for in the list it is shown in, by the
 /// role of that list's folder. In the trash that is what is in the trash, and
 /// in Drafts the drafts. Everywhere else it is the rest: what was thrown away
@@ -433,6 +487,50 @@ mod thread_id_tests {
     use crate::db::models::NewMessage;
     use crate::db::queries::insert_message;
     use crate::db::Db;
+
+    #[test]
+    fn deleting_a_conversation_takes_what_is_in_the_folder() {
+        use super::messages_here;
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a', 'a@x.com', 'custom', 'i', 's', 0), ('b', 'b@x.com', 'custom', 'i', 's', 0);
+                 INSERT INTO folders (id, account_id, imap_name, role, display_name)
+                 VALUES (1, 'a', 'INBOX', 'inbox', 'Inbox'), (2, 'a', 'Sent', 'sent', 'Sent'),
+                        (3, 'a', 'Trash', 'trash', 'Trash'), (4, 'a', 'PO', NULL, 'PO'),
+                        (5, 'b', 'INBOX', 'inbox', 'Inbox'), (6, 'b', 'po', NULL, 'po'),
+                        (7, 'a', 'Drafts', 'drafts', 'Drafts');
+                 INSERT INTO threads (id, account_id, subject_norm, last_date)
+                 VALUES (1, 'a', '', 0), (2, 'b', '', 0);
+                 INSERT INTO messages (id, account_id, folder_id, uid, date, thread_id)
+                 VALUES (1, 'a', 1, 1, 0, 1), (2, 'a', 2, 1, 0, 1), (3, 'a', 3, 1, 0, 1),
+                        (4, 'a', 4, 1, 0, 1), (5, 'a', 1, 2, 0, 1), (6, 'b', 5, 1, 0, 2),
+                        (7, 'b', 6, 1, 0, 2), (8, 'a', 7, 1, 0, 1);",
+            )?;
+            let here = |threads: &[i64], folder, label| {
+                let mut ids = messages_here(conn, threads, folder, label).unwrap();
+                ids.sort_unstable();
+                ids
+            };
+            // The answer in Sent stays, as does what was filed under PO.
+            assert_eq!(here(&[1], 1, None), [1, 5]);
+            assert_eq!(here(&[1], 2, None), [2]);
+            assert_eq!(here(&[1], 3, None), [3]);
+            assert_eq!(here(&[1], 4, None), [4]);
+            assert_eq!(here(&[1], 7, None), [8]);
+            // Across mailboxes: by what the folder is, or its name.
+            assert_eq!(here(&[1, 2], -1, None), [1, 5, 6]);
+            assert_eq!(here(&[1, 2], -6, None), [3]);
+            assert_eq!(here(&[1, 2], -5000, Some("PO")), [4, 7]);
+            // Not known by name, or moved meanwhile: never what was sent, nor
+            // for good what is in the trash.
+            assert_eq!(here(&[1], -5000, None), [1, 4, 5]);
+            assert!(here(&[], 1, None).is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn collects_every_message_of_the_named_threads() {

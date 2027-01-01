@@ -726,6 +726,14 @@ export const mail = {
       ? null
       : { threadId: state.selectedThreadId, messageId: state.selectedMessageId };
   },
+  /** What deleting conversations throws away: what is in the folder on screen.
+   *  One's own answers stay in Sent. */
+  idsHere(threadIds: number[]): Promise<number[]> {
+    const folder = mail.selectedFolder;
+    const id = state.selectedFolderId;
+    if (id === null) return Promise.resolve([]);
+    return api.threadMessagesHere(threadIds, id, folder?.role === null ? folder.displayName : null);
+  },
   async idsOf(h: Highlighted): Promise<number[]> {
     return h.messageId !== null ? [h.messageId] : api.threadMessageIds(h.threadId, mail.listRole);
   },
@@ -742,7 +750,8 @@ export const mail = {
     if (!h || filing.has(filingKey(h))) return;
     filing.add(filingKey(h));
     try {
-      const ids = await mail.idsOf(h);
+      const deleting = action === api.deleteMessages;
+      const ids = await (deleting && h.messageId === null ? mail.idsHere([h.threadId]) : mail.idsOf(h));
       if (ids.length === 0) return;
       // Not in the trash: a second press there would be the end of a message
       // nobody has looked at.

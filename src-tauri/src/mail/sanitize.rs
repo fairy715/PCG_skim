@@ -268,7 +268,11 @@ fn email_cleaner(
                     || lower.starts_with("https://")
                     || lower.starts_with("mailto:")
                 {
-                    return Some(Cow::Borrowed(value));
+                    // The warning about a link is looked up by its address, so
+                    // nothing may be in it that is read one way here and
+                    // another in the window.
+                    let plain = value.replace(|c: char| c.is_control(), "");
+                    return Some(Cow::Owned(plain.replace('\u{a0}', "%C2%A0")));
                 }
                 return None;
             }

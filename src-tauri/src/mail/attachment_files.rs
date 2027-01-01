@@ -71,6 +71,25 @@ pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The name offered for saving a file: the sender's, without any folder or
+/// server they put in front of it. Windows would go there — and sign in.
+pub fn name_to_save(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = crate::mail::parse::shown(last)
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let clean = clean.trim().trim_end_matches(['.', ' ']);
+    if clean.is_empty() {
+        return "attachment".into();
+    }
+    clean.to_string()
+}
+
 /// Give `path` the Mark of the Web (zone 3, Internet). Best effort: a drive
 /// without alternate data streams (FAT32, exFAT, some network shares) cannot
 /// hold it, and the file is still useful without it.
@@ -132,6 +151,11 @@ const RUNS_CODE: &[&str] = &[
     "library-ms",
     "lnk",
     "mde",
+    "accde",
+    "odc",
+    "oqy",
+    "dqy",
+    "rqy",
     "msc",
     "msh",
     "msh1",
@@ -202,6 +226,20 @@ pub fn runs_code(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_to_save_says_nothing_about_where() {
+        for (name, offered) in [
+            ("\\\\evil.example\\s\\invoice.pdf", "invoice.pdf"),
+            ("..\\..\\Startup\\a.pdf", "a.pdf"),
+            ("C:\\x/報價單、第二版.xlsx", "報價單、第二版.xlsx"),
+            ("C:a.pdf", "C_a.pdf"),
+            ("what?.txt. ", "what_.txt"),
+            ("dir/", "attachment"),
+        ] {
+            assert_eq!(name_to_save(name), offered);
+        }
+    }
 
     #[test]
     fn names_stay_inside_the_cache_and_keep_their_extension() {

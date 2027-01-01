@@ -1442,7 +1442,8 @@ pub async fn save_attachment(
         SkimError::other("attachment_missing", "the file is not on this computer")
     })?;
 
-    let suggested = file.filename.unwrap_or_else(|| "attachment".into());
+    let suggested =
+        crate::mail::attachment_files::name_to_save(file.filename.as_deref().unwrap_or_default());
     let dialog = app.dialog().file().set_file_name(&suggested);
     let picked = tokio::task::spawn_blocking(move || dialog.blocking_save_file())
         .await

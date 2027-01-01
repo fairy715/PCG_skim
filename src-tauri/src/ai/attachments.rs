@@ -268,6 +268,12 @@ mod pdf {
     /// What a file's index and object streams may unpack to all together. They
     /// are unpacked while it is opened, all of them, and kept.
     const LOAD_LIMIT: usize = 64 * 1024 * 1024;
+    /// The same for a font's table of codes, and for what all those of a page
+    /// come to, written out.
+    const TABLE_LIMIT: usize = 2 * 1024 * 1024;
+    const TABLES_LIMIT: u64 = 64 * 1024 * 1024;
+    /// Text beyond this is not read on: nobody is shown more than a fraction.
+    const TEXT_LIMIT: usize = 4 * 1024 * 1024;
     /// Max nesting of Form XObjects invoked via `Do`.
     const MAX_FORM_DEPTH: usize = 8;
 
@@ -331,15 +337,98 @@ mod pdf {
         }
     }
 
+    /// What one page may hold on to while it is read.
+    #[derive(Default)]
+    struct Page {
+        /// The forms shown on it, each once: a form may name itself.
+        forms: HashSet<ObjectId>,
+        /// What the tables of its fonts take, written out.
+        tables: u64,
+    }
+
+    /// What a font's codes stand for. Its table may say so for a range of them
+    /// in one line, and the library writes out every code of the range: four
+    /// billion, from a file of a kilobyte.
+    fn encoding_of<'a>(
+        doc: &'a Document,
+        font: &'a Dictionary,
+        page: &mut Page,
+    ) -> Option<Encoding<'a>> {
+        let table = font
+            .get(b"ToUnicode")
+            .ok()
+            .and_then(|o| doc.dereference(o).ok())
+            .and_then(|(_, o)| o.as_stream().ok());
+        if let Some(table) = table {
+            let text = table
+                .decompressed_content_with_limit(TABLE_LIMIT)
+                .unwrap_or_else(|_| table.content.clone());
+            page.tables = page.tables.saturating_add(written_out(&text));
+            if text.len() > TABLE_LIMIT || page.tables > TABLES_LIMIT {
+                return None;
+            }
+        }
+        font.get_font_encoding_with_limit(doc, TABLE_LIMIT).ok()
+    }
+
+    /// The bytes the ranges of a font's table come to, one entry for a code.
+    pub fn written_out(table: &[u8]) -> u64 {
+        let mut total = 0u64;
+        let after = |rest: &[u8], word: &[u8]| {
+            let at = rest.windows(word.len()).position(|w| w == word)?;
+            Some(at + word.len())
+        };
+        let mut rest = table;
+        while let Some(at) = after(rest, b"beginbfrange") {
+            rest = &rest[at..];
+            let end = after(rest, b"endbfrange").unwrap_or(rest.len());
+            let (section, next) = rest.split_at(end);
+            rest = next;
+            // Three to a line: from, to, and what the first stands for — or a
+            // list with what each does, in brackets.
+            let mut line: Vec<&[u8]> = Vec::new();
+            let mut at = 0;
+            while at < section.len() {
+                let close = match section[at] {
+                    b'<' => b'>',
+                    b'[' => b']',
+                    _ => {
+                        at += 1;
+                        continue;
+                    }
+                };
+                let len = section[at..].iter().position(|b| *b == close);
+                let end = len.map_or(section.len(), |len| at + len);
+                line.push(&section[at + 1..end]);
+                at = end + 1;
+                if let [from, to, target] = line[..] {
+                    let number = |hex: &[u8]| {
+                        let hex = std::str::from_utf8(hex).ok()?;
+                        u32::from_str_radix(hex, 16).ok()
+                    };
+                    if let (Some(from), Some(to)) = (number(from), number(to)) {
+                        let codes = u64::from(to.saturating_sub(from)) + 1;
+                        total = total.saturating_add(codes.saturating_mul(
+                            32 + if close == b']' {
+                                0
+                            } else {
+                                target.len() as u64 / 2
+                            },
+                        ));
+                    }
+                    line.clear();
+                }
+            }
+        }
+        total
+    }
+
     fn append_page_text(doc: &Document, page_id: ObjectId, out: &mut String) -> lopdf::Result<()> {
+        let mut page = Page::default();
         let fonts = doc.get_page_fonts(page_id)?;
         let encodings: BTreeMap<Vec<u8>, Encoding> = fonts
             .into_iter()
-            .filter_map(|(name, font)| {
-                font.get_font_encoding_with_limit(doc, STREAM_LIMIT)
-                    .ok()
-                    .map(|enc| (name, enc))
-            })
+            .filter_map(|(name, font)| Some((name, encoding_of(doc, font, &mut page)?)))
             .collect();
         let content = Content::decode(&doc.get_page_content_with_limit(page_id, STREAM_LIMIT)?)?;
 
@@ -351,9 +440,6 @@ mod pdf {
                 .filter_map(|id| doc.get_dictionary(*id).ok()),
         );
 
-        // `visited` keeps one page from pulling the same form in twice and
-        // guards against reference cycles.
-        let mut visited = HashSet::new();
         walk(
             doc,
             &content.operations,
@@ -361,7 +447,7 @@ mod pdf {
             &resources,
             out,
             0,
-            &mut visited,
+            &mut page,
         );
         Ok(())
     }
@@ -375,7 +461,7 @@ mod pdf {
         resources: &[&Dictionary],
         out: &mut String,
         depth: usize,
-        visited: &mut HashSet<ObjectId>,
+        page: &mut Page,
     ) {
         let mut encoding: Option<&Encoding> = None;
         let mut font_size: f32 = 12.0;
@@ -384,6 +470,9 @@ mod pdf {
         // the width of the text drawn on the current line segment.
         let mut seg_chars: usize = 0;
         for op in operations {
+            if out.len() > TEXT_LIMIT {
+                return;
+            }
             match op.operator.as_ref() {
                 "Tf" => {
                     encoding = op
@@ -462,7 +551,7 @@ mod pdf {
                 // own stream (letterheads, some invoice generators).
                 "Do" if depth < MAX_FORM_DEPTH => {
                     if let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) {
-                        append_form_text(doc, name, encodings, resources, out, depth, visited);
+                        append_form_text(doc, name, encodings, resources, out, depth, page);
                     }
                 }
                 _ => {}
@@ -479,7 +568,7 @@ mod pdf {
         parent_resources: &[&Dictionary],
         out: &mut String,
         depth: usize,
-        visited: &mut HashSet<ObjectId>,
+        page: &mut Page,
     ) {
         let Some(id) = parent_resources.iter().find_map(|res| {
             deref_dict(doc, res.get(b"XObject").ok()?)?
@@ -490,7 +579,7 @@ mod pdf {
         }) else {
             return;
         };
-        if !visited.insert(id) {
+        if !page.forms.insert(id) {
             return;
         }
         let Some(stream) = doc.get_object(id).ok().and_then(|o| o.as_stream().ok()) else {
@@ -519,7 +608,7 @@ mod pdf {
             .and_then(|o| deref_dict(doc, o));
         match own_resources {
             Some(res) => {
-                let encodings = encodings_from_resources(doc, res);
+                let encodings = encodings_from_resources(doc, res, page);
                 let resources = [res];
                 walk(
                     doc,
@@ -528,7 +617,7 @@ mod pdf {
                     &resources,
                     out,
                     depth + 1,
-                    visited,
+                    page,
                 );
             }
             None => {
@@ -539,7 +628,7 @@ mod pdf {
                     parent_resources,
                     out,
                     depth + 1,
-                    visited,
+                    page,
                 );
             }
         }
@@ -548,6 +637,7 @@ mod pdf {
     fn encodings_from_resources<'a>(
         doc: &'a Document,
         resources: &'a Dictionary,
+        page: &mut Page,
     ) -> BTreeMap<Vec<u8>, Encoding<'a>> {
         let Some(fonts) = resources.get(b"Font").ok().and_then(|o| deref_dict(doc, o)) else {
             return BTreeMap::new();
@@ -555,10 +645,8 @@ mod pdf {
         fonts
             .iter()
             .filter_map(|(name, obj)| {
-                deref_dict(doc, obj)?
-                    .get_font_encoding_with_limit(doc, STREAM_LIMIT)
-                    .ok()
-                    .map(|enc| (name.clone(), enc))
+                let font = deref_dict(doc, obj)?;
+                Some((name.clone(), encoding_of(doc, font, page)?))
             })
             .collect()
     }
@@ -574,7 +662,14 @@ mod pdf {
         for op in operands {
             match op {
                 Object::String(bytes, _) => {
-                    let _ = enc.write_to_string(bytes, out);
+                    // A code may stand for a whole paragraph. (Codes have one,
+                    // two or four bytes, so none is cut in two.)
+                    for some in bytes.chunks(1024) {
+                        if out.len() > TEXT_LIMIT {
+                            return;
+                        }
+                        let _ = enc.write_to_string(some, out);
+                    }
                 }
                 Object::Array(arr) => show_text(out, encoding, arr),
                 _ => {
@@ -610,6 +705,74 @@ mod tests {
             Kind::Text => "text",
             Kind::Other => "other",
         }
+    }
+
+    #[test]
+    fn a_font_table_is_measured_before_it_is_written_out() {
+        let table = |lines: &str| {
+            let all = format!("1 beginbfrange\n{lines}\nendbfrange\n");
+            pdf::written_out(all.as_bytes())
+        };
+        assert_eq!(table("<0003> <0005> <0041>"), 3 * 34);
+        assert_eq!(
+            table("<0003><0004>[<0041> <0042>]\n<07> <07> <D83DDE00>"),
+            2 * 32 + 36
+        );
+        assert!(table("<00000000> <ffffffff> <0041>") > 1 << 36);
+        assert_eq!(pdf::written_out(b"1 begincodespacerange <0000> <FFFF>"), 0);
+        // A table the size of a Chinese font's stays far below the limit.
+        let chinese: String = (0..20_000)
+            .map(|n| format!("<{n:04X}> <{n:04X}> <{:04X}>\n", 0x4E00 + n % 20_000))
+            .collect();
+        assert!(table(&chinese) < 1 << 20);
+    }
+
+    #[test]
+    fn a_font_that_stands_for_billions_of_letters_is_left_out() {
+        use lopdf::{dictionary, Document, Object, Stream};
+        let page_of = |range: &str| {
+            let mut doc = Document::with_version("1.5");
+            let table = format!(
+                "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+                 /CIDSystemInfo\n<< /Registry (Adobe)\n/Ordering (UCS)\n/Supplement 0\n\
+                 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
+                 1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+                 1 beginbfrange\n{range}\nendbfrange\nendcmap\n\
+                 CMapName currentdict /CMap defineresource pop\nend\nend"
+            );
+            let table = doc.add_object(Stream::new(dictionary! {}, table.into_bytes()));
+            let font = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "X",
+                "Encoding" => "Identity-H", "ToUnicode" => table,
+            });
+            let plain = doc.add_object(dictionary! {
+                "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+            });
+            let content = doc.add_object(Stream::new(
+                dictionary! {},
+                b"BT /F1 9 Tf (Hello) Tj /F2 9 Tf <00030004> Tj ET".to_vec(),
+            ));
+            let pages = doc.new_object_id();
+            let page = doc.add_object(dictionary! {
+                "Type" => "Page", "Parent" => pages, "Contents" => content,
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => plain, "F2" => font },
+                },
+            });
+            let kids = dictionary! {
+                "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+            };
+            doc.objects.insert(pages, Object::Dictionary(kids));
+            let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+            doc.trailer.set("Root", root);
+            pdf::extract_text(&doc, 100)
+        };
+        assert_eq!(page_of("<0003> <0005> <0041>").as_deref(), Some("HelloAB"));
+        // The rest of the page is still read, at once.
+        let start = std::time::Instant::now();
+        let text = page_of("<00000000> <FFFFFFFF> <0041>").unwrap();
+        assert!(text.starts_with("Hello"), "{text}");
+        assert!(start.elapsed().as_secs() < 5);
     }
 
     #[test]

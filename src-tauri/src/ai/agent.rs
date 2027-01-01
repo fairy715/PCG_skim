@@ -608,8 +608,10 @@ pub async fn run(
             on_tool_done(&tc.id, count);
             // Emails the model reads widen the fetch allowlist — a link is only
             // fetchable once it has appeared in mail. Never harvest from a
-            // fetched page, so the web can't expand its own reach.
-            if tc.name != "fetch_url" {
+            // fetched page, so the web can't expand its own reach — nor from a
+            // tool that repeats what the model wrote: an address made up of
+            // somebody's mail would be one that "appeared".
+            if matches!(tc.name.as_str(), "read_email" | "search_emails") {
                 harvest_urls(&content, &mut allowed_urls);
             }
             results.push(ToolResult {

@@ -67,14 +67,22 @@ pub fn parse_auth_results(raw: &str) -> AuthVerdicts {
     out
 }
 
-/// Two-part public suffixes we special-case so `example.co.uk` registers as
-/// `example.co.uk`, not `co.uk`. A deliberate mini-list, not the PSL — the
-/// distance-1 and frequency gates around every comparison absorb the rare
-/// miss, and a full PSL is a dependency this heuristic doesn't earn.
-const TWO_PART_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "co.jp", "ne.jp", "or.jp", "com.au", "net.au", "org.au",
-    "com.br", "com.mx", "com.ar", "co.in", "co.nz", "co.za", "com.tr", "com.cn",
-];
+/// Whether names are registered below `sld.tld` and not as it, so that
+/// `example.co.uk` is a domain and `co.uk` is not. Countries that do so use the
+/// same few words, and two more have some of their own here: Indonesia and
+/// Taiwan, where the people who use this work. Not the whole public suffix
+/// list: that is a dependency this heuristic doesn't earn.
+fn is_shared_suffix(sld: &str, tld: &str) -> bool {
+    tld.len() == 2
+        && (matches!(
+            sld,
+            "co" | "com" | "net" | "org" | "or" | "ne" | "ac" | "edu" | "go" | "gov" | "mil"
+        ) || match tld {
+            "id" => matches!(sld, "web" | "sch" | "my" | "biz" | "desa" | "ponpes"),
+            "tw" => matches!(sld, "idv" | "game" | "ebiz" | "club"),
+            _ => false,
+        })
+}
 
 /// Last-two-labels registrable domain, extended by the suffix mini-list.
 /// Input must already be lowercase (hosts from the `url` crate are).
@@ -84,9 +92,7 @@ pub fn registrable_domain(host: &str) -> &str {
     let (Some(tld), Some(sld)) = (parts.next(), parts.next()) else {
         return host;
     };
-    let take = if TWO_PART_SUFFIXES.contains(&&host[host.len() - tld.len() - sld.len() - 1..])
-        && parts.clone().next().is_some()
-    {
+    let take = if is_shared_suffix(sld, tld) && parts.clone().next().is_some() {
         3
     } else {
         2
@@ -233,7 +239,7 @@ fn decode_entities(s: &str) -> String {
             "gt" => Some('>'),
             "quot" => Some('"'),
             "apos" => Some('\''),
-            "nbsp" => Some(' '),
+            "nbsp" => Some('\u{a0}'),
             _ => entity
                 .strip_prefix('#')
                 .and_then(|num| {
@@ -473,7 +479,8 @@ fn sender_history(
 }
 
 /// Message-level suspicion signals. Own/outgoing mail (From = one of the
-/// user's accounts) never flags. Missing data (no auth headers, unknown
+/// user's accounts) flags only when the server found it to be forged: what the
+/// user sent carries no such verdict. Missing data (no auth headers, unknown
 /// sender history) is never treated as suspicious by itself.
 ///
 /// Same two tiers as the link checks: signals that legitimate relays produce
@@ -490,9 +497,7 @@ pub fn sender_signals(conn: &Connection, message_id: i64) -> rusqlite::Result<Ve
         .prepare("SELECT lower(email) FROM accounts")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    if own.contains(&from_addr.to_ascii_lowercase()) {
-        return Ok(vec![]);
-    }
+    let from_self = own.contains(&from_addr.to_ascii_lowercase());
     let Some(from_domain) = addr_domain(from_addr) else {
         return Ok(vec![]);
     };
@@ -510,6 +515,9 @@ pub fn sender_signals(conn: &Connection, message_id: i64) -> rusqlite::Result<Ve
         out.push(reason("auth_dmarc_fail", None));
     } else if row.auth_spf.as_deref() == Some("fail") && row.auth_dkim.as_deref() == Some("fail") {
         out.push(reason("auth_fail", None));
+    }
+    if from_self {
+        return Ok(out);
     }
     // The auth block is the only thing that can have fired so far.
     let auth_failed = !out.is_empty();
@@ -710,6 +718,41 @@ mod tests {
         assert_eq!(registrable_domain("a.b.example.co.uk"), "example.co.uk");
         assert_eq!(registrable_domain("co.uk"), "co.uk");
         assert_eq!(registrable_domain("localhost"), "localhost");
+        // The companies and offices the users write to.
+        assert_eq!(registrable_domain("mail.pci.co.id"), "pci.co.id");
+        assert_eq!(registrable_domain("pci.co.id"), "pci.co.id");
+        assert_eq!(registrable_domain("www.x.com.tw"), "x.com.tw");
+        assert_eq!(registrable_domain("djp.pajak.go.id"), "pajak.go.id");
+        assert_eq!(registrable_domain("a.shop.web.id"), "shop.web.id");
+        // Nothing of the kind under these.
+        assert_eq!(registrable_domain("a.co.example.com"), "example.com");
+        assert_eq!(registrable_domain("mail.go.com"), "go.com");
+        assert_eq!(registrable_domain("x.web.de"), "web.de");
+    }
+
+    #[test]
+    fn companies_under_one_country_are_told_apart() {
+        let flag = analyze_link("https://pay.evil.co.id/x", "www.pci.co.id", false);
+        let flag = flag.expect("another company's address in the text");
+        assert_eq!(flag.reasons[0].code, "mismatch");
+        assert!(analyze_link("https://mail.pci.co.id/x", "pci.co.id", false).is_none());
+    }
+
+    #[test]
+    fn a_warning_is_found_under_the_address_of_its_link() {
+        for odd in [
+            "&nbsp;", "&#160;", "&#xA0;", "&#13;", "&#9;", "&#x7f;", "\u{a0}",
+        ] {
+            let html = format!("<a href=\"https://evil.example/a{odd}b\">https://bank.example</a>");
+            let clean = super::super::sanitize::sanitize_email_html(&html, 1, true).html;
+            // What the window reads out of the attribute, and asks about.
+            let (_, rest) = clean.split_once("href=\"").unwrap();
+            let (address, _) = rest.split_once('"').unwrap();
+            assert!(address.is_ascii() && !address.contains('&'), "{address}");
+            let links = extract_links(&clean);
+            let flag = analyze_link(&links[0].0, &links[0].1, false).expect("flagged");
+            assert_eq!(flag.href, address, "{odd}");
+        }
     }
 
     // ---- damerau1 ----
@@ -969,20 +1012,21 @@ mod tests {
     }
 
     #[test]
-    fn own_outgoing_mail_never_flags() {
+    fn own_mail_flags_only_when_it_is_forged() {
         let db = test_db();
-        insert_message(
-            &db,
-            10,
-            None,
-            "me@mymail.com",
-            Some("other@x.com"),
-            Some("fail"),
-            None,
-            None,
-        );
+        let own = "me@mymail.com";
+        let other = Some("other@x.com");
+        insert_message(&db, 10, None, own, other, None, None, None);
+        insert_message(&db, 11, None, own, other, Some("pass"), None, None);
+        insert_message(&db, 12, None, own, other, Some("fail"), None, None);
         db.with(|conn| {
             assert!(sender_signals(conn, 10)?.is_empty());
+            assert!(sender_signals(conn, 11)?.is_empty());
+            let codes: Vec<_> = sender_signals(conn, 12)?
+                .into_iter()
+                .map(|r| r.code)
+                .collect();
+            assert_eq!(codes, ["auth_dmarc_fail"]);
             Ok(())
         })
         .unwrap();

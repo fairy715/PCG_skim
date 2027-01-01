@@ -3,7 +3,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { api, errorCode, reportError, type ListFilter, type ListSort, type UnsentDraft, type WaitingSends } from "../api";
 import { t } from "../i18n/index.svelte";
-import type { Account, Folder, SyncState, ThreadRow } from "../types";
+import type { Account, Folder, SyncReason, SyncState, ThreadRow } from "../types";
 
 const PAGE = 100;
 
@@ -31,6 +31,8 @@ const state = $state({
   listFilter: "all" as ListFilter,
   syncState: "idle" as SyncState,
   syncMessage: null as string | null,
+  /** What is wrong, and with which mailbox. */
+  syncTrouble: null as { accountId: string; reason: SyncReason } | null,
   syncProgress: null as { done: number; total: number } | null,
   // When the mailbox in view last finished a pass (ms), for the "checked at"
   // line under the folders. Null until one finishes in this session.
@@ -96,7 +98,12 @@ function clearHeld() {
 }
 // Last reported engine state per account — the unified view's indicator
 // aggregates these instead of following one mailbox.
-const syncByAccount = new Map<string, { state: SyncState; message: string | null }>();
+type SyncStatus = { state: SyncState; message: string | null; reason: SyncReason | null };
+const syncByAccount = new Map<string, SyncStatus>();
+
+function troubleOf(accountId: string | null, s: SyncStatus | undefined) {
+  return accountId && s?.state === "error" ? { accountId, reason: s.reason ?? "other" } : null;
+}
 // When each engine last finished a pass, so switching mailboxes shows its own time.
 const checkedByAccount = new Map<string, number>();
 let syncRequestTimer: ReturnType<typeof setTimeout> | null = null;
@@ -126,12 +133,10 @@ function isUnified(): boolean {
 
 /** One indicator over every engine: busy wins, then trouble, then quiet. */
 function applyAggregateSyncState() {
-  const states = [...syncByAccount.values()];
-  const pick =
-    states.find((s) => s.state === "syncing") ??
-    states.find((s) => s.state === "error") ??
-    states.find((s) => s.state === "offline") ??
-    null;
+  const states = [...syncByAccount.entries()];
+  const first = (wanted: SyncState) => states.find(([, s]) => s.state === wanted);
+  const [id, pick] = first("syncing") ?? first("error") ?? first("offline") ?? [null, undefined];
+  state.syncTrouble = troubleOf(id, pick);
   state.syncState = pick?.state ?? "idle";
   state.syncMessage = pick?.message ?? null;
   if (state.syncState !== "syncing") state.syncProgress = null;
@@ -194,7 +199,7 @@ async function attachListeners() {
   // Every account's engine reports here — only the active one drives the
   // sync indicator (so a background mailbox can't clobber it), except in the
   // unified view, where the indicator aggregates all of them.
-  await listen<{ state: SyncState; message: string | null; accountId?: string }>(
+  await listen<{ state: SyncState; message: string | null; reason?: SyncReason | null; accountId?: string }>(
     "sync:status",
     (e) => {
       // Nothing is reported while a letter just waits, so look when a round ends.
@@ -203,6 +208,7 @@ async function attachListeners() {
         syncByAccount.set(e.payload.accountId, {
           state: e.payload.state,
           message: e.payload.message ?? null,
+          reason: e.payload.reason ?? null,
         });
         if (e.payload.state === "idle") checkedByAccount.set(e.payload.accountId, Date.now());
       }
@@ -217,6 +223,8 @@ async function attachListeners() {
       applyLastChecked();
       state.syncState = e.payload.state;
       state.syncMessage = e.payload.message ?? null;
+      const id = e.payload.accountId ?? null;
+      state.syncTrouble = troubleOf(id, id ? syncByAccount.get(id) : undefined);
       if (e.payload.state !== "syncing") state.syncProgress = null;
     },
   );
@@ -351,8 +359,11 @@ async function switchAccount(id: string) {
   state.threads = [];
   state.fetched = 0;
   clearSelection();
-  state.syncState = "idle";
-  state.syncMessage = null;
+  // What is wrong with it was said while another one was in view.
+  const known = syncByAccount.get(id);
+  state.syncState = known?.state === "error" ? "error" : "idle";
+  state.syncMessage = known?.state === "error" ? known.message : null;
+  state.syncTrouble = troubleOf(id, known);
   state.syncProgress = null;
   endSyncRequest();
   if (id === UNIFIED) applyAggregateSyncState();
@@ -712,7 +723,9 @@ export const mail = {
     try {
       const ids = await mail.idsOf(h);
       if (ids.length === 0) return;
-      mail.removeRowsFromList(mail.rowsOf(h));
+      // Not in the trash: a second press there would be the end of a message
+      // nobody has looked at.
+      mail.removeRowsFromList(mail.rowsOf(h), mail.listRole !== "trash");
       if (state.selectedThreadId === h.threadId && state.selectedMessageId === h.messageId) {
         state.selectedThreadId = null;
         state.selectedMessageId = null;
@@ -789,6 +802,9 @@ export const mail = {
   get syncState() {
     return state.syncState;
   },
+  get syncTrouble() {
+    return state.syncTrouble;
+  },
   get syncMessage() {
     return state.syncMessage;
   },
@@ -801,13 +817,14 @@ export const mail = {
   /** Fork: one mailbox's connection state and when it last checked, for the
    *  settings page. Reads the reactive aggregate first so callers re-run when
    *  any engine reports. */
-  accountStatus(accountId: string): { state: SyncState; message: string | null; checkedAt: number | null } {
+  accountStatus(accountId: string): SyncStatus & { checkedAt: number | null } {
     void state.syncState;
     void state.lastChecked;
     const s = syncByAccount.get(accountId);
     return {
       state: s?.state ?? "idle",
       message: s?.message ?? null,
+      reason: s?.reason ?? null,
       checkedAt: checkedByAccount.get(accountId) ?? null,
     };
   },
@@ -1056,8 +1073,11 @@ export const mail = {
 
   /** Optimistically drop specific rows — the bulk path, which acts on exactly
    *  the rows that were ticked rather than on whole threads. */
-  removeRowsFromList(keys: number[]) {
+  /** With `advance`, the row that comes into the place of the one that was open
+   *  is opened: going through one's mail is one key after another. */
+  removeRowsFromList(keys: number[], advance = false) {
     const dropped = new Set(keys);
+    const at = state.threads.findIndex((t) => dropped.has(rowKey(t)));
     const wasHighlighted = state.threads.some(
       (t) =>
         dropped.has(rowKey(t)) &&
@@ -1067,8 +1087,10 @@ export const mail = {
     );
     state.threads = state.threads.filter((t) => !dropped.has(rowKey(t)));
     if (wasHighlighted) {
-      state.selectedThreadId = null;
-      state.selectedMessageId = null;
+      // At the end of the list it is the one above.
+      const next = advance ? (state.threads[at] ?? state.threads[at - 1]) : undefined;
+      state.selectedThreadId = next?.id ?? null;
+      state.selectedMessageId = next?.messageId ?? null;
     }
     state.selectedKeys = state.selectedKeys.filter((k) => !dropped.has(k));
     if (state.anchorKey !== null && dropped.has(state.anchorKey)) state.anchorKey = null;

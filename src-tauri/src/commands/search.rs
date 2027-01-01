@@ -90,7 +90,7 @@ pub async fn search_messages(
         return Ok(Vec::new());
     };
     let terms = raw_terms(&query);
-    let limit = limit.clamp(1, 50);
+    let limit = limit.clamp(1, 1000);
     state
         .db
         .read("search_messages", move |conn| {

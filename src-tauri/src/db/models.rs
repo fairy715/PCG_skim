@@ -76,6 +76,9 @@ pub struct ThreadRow {
     /// Grouped rows of more than one message only; empty otherwise.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub participants: Vec<String>,
+    /// Fork: the user has it as a copy only, and is asked nothing. Mail to a
+    /// group says nothing of the kind: the user may well be meant.
+    pub is_copy: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -217,6 +220,8 @@ pub struct RenderedBody {
     /// we sent — who has opened it. `None` for the mail that involves neither.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt: Option<crate::db::receipts::ReceiptView>,
+    /// Fork: its headers were kept, and can be copied for IT.
+    pub has_headers: bool,
 }
 
 /// Headers of a message as parsed from the wire, ready for insertion.

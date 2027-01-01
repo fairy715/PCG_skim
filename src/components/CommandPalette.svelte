@@ -5,7 +5,8 @@
   import { backdropClose } from "../lib/backdrop";
   import { folderIcon, folderLabel } from "../lib/folders";
   import { highlight } from "../lib/highlight";
-  import { getLocale, t } from "../lib/i18n/index.svelte";
+  import { dayOf } from "../lib/dates";
+  import { t } from "../lib/i18n/index.svelte";
   import { ai } from "../lib/stores/ai.svelte";
   import { aiSessions } from "../lib/stores/aiSession.svelte";
   import { mail } from "../lib/stores/mail.svelte";
@@ -151,6 +152,7 @@
     if (searchTimer) clearTimeout(searchTimer);
     if (bodyTimer) clearTimeout(bodyTimer);
     const q = input.trim();
+    wanted = FIRST;
     if (q.length < 2) {
       hits = [];
       return;
@@ -165,7 +167,36 @@
   }
 
   // Search the mailbox the user is looking at — the active account.
-  const search = (q: string) => api.searchMessages(q, 12, mail.account?.id).catch(() => []);
+  const search = (q: string) => api.searchMessages(q, wanted, mail.account?.id).catch(() => []);
+
+  // The latest few come at once, and as many more as are scrolled to.
+  const FIRST = 12;
+  const MORE = 40;
+  let wanted = FIRST;
+  let more = false;
+  async function searchFurther() {
+    const q = input.trim();
+    if (more || hits.length < wanted || hitsQuery !== q) return;
+    more = true;
+    wanted = hits.length + MORE;
+    const result = await search(q);
+    more = false;
+    // What is there stays where it is: rows are only added.
+    if (input.trim() === q && result.length > hits.length) hits = result;
+  }
+  function onScroll(e: Event) {
+    const el = e.currentTarget as HTMLElement;
+    if (el.scrollTop + el.clientHeight > el.scrollHeight - 200) void searchFurther();
+  }
+
+  // The row the arrow keys come to is to be seen.
+  let itemsEl: HTMLDivElement | undefined = $state();
+  function showActive() {
+    queueMicrotask(() => {
+      itemsEl?.querySelector(".item.active")?.scrollIntoView({ block: "nearest" });
+      if (active >= totalItems - 2) void searchFurther();
+    });
+  }
 
   /** Most mail's body is still on the server, so its row has no second line.
    *  Once the query settles, pull the top few missing bodies (the user is
@@ -209,9 +240,11 @@
     if (e.key === "ArrowDown") {
       e.preventDefault();
       active = Math.min(active + 1, totalItems - 1);
+      showActive();
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       active = Math.max(active - 1, 0);
+      showActive();
     } else if (e.key === "Enter") {
       e.preventDefault();
       void activate(active);
@@ -239,12 +272,6 @@
     }
   }
 
-  function formatDate(unix: number): string {
-    return new Date(unix * 1000).toLocaleDateString(getLocale(), {
-      month: "short",
-      day: "numeric",
-    });
-  }
 </script>
 
 {#snippet marked(text: string)}
@@ -279,7 +306,7 @@
         <kbd>ESC</kbd>
       </div>
 
-      <div class="items">
+      <div class="items" bind:this={itemsEl} onscroll={onScroll}>
         {#if aiItemVisible}
           <button
             class="item ai-item"
@@ -331,7 +358,7 @@
                   <span class="hit-preview">{@render marked(hit.preview)}</span>
                 {/if}
               </span>
-              <span class="date microlabel">{formatDate(hit.date)}</span>
+              <span class="date microlabel">{dayOf(hit.date)}</span>
             </button>
           {/each}
         {/if}

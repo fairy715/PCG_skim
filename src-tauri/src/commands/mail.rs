@@ -435,6 +435,11 @@ pub async fn get_message_body(
         .await
         .ok()
         .filter(|view| !view.is_empty());
+    let has_headers = state
+        .db
+        .read("has_headers", move |conn| bodies::headers(conn, message_id))
+        .await
+        .is_ok_and(|headers| headers.is_some());
 
     Ok(RenderedBody {
         message_id,
@@ -446,6 +451,7 @@ pub async fn get_message_body(
         security,
         translate,
         receipt,
+        has_headers,
     })
 }
 
@@ -1473,6 +1479,139 @@ pub async fn save_attachment(
     Ok(Some(dest_path.to_string_lossy().into_owned()))
 }
 
+/// A name in `dir` that is not taken: "a.pdf", else "a (2).pdf".
+fn free_name(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let whole = dir.join(name);
+    if !whole.exists() {
+        return whole;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    (2..)
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .find(|path| !path.exists())
+        .unwrap_or(whole)
+}
+
+/// What [`save_attachments`] did, for the line under the files.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAll {
+    pub folder: String,
+    pub saved: usize,
+    /// Names of those that are not on this computer.
+    pub missing: Vec<String>,
+}
+
+/// Save several attachments into one folder the user picks. Nothing that is
+/// there already is written over: there is no asking about each.
+#[tauri::command]
+pub async fn save_attachments(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    attachment_ids: Vec<i64>,
+) -> Result<Option<SavedAll>> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let files = state
+        .db
+        .call(move |conn| {
+            let mut files = Vec::new();
+            for id in attachment_ids {
+                files.extend(bodies::get_attachment(conn, id)?);
+            }
+            Ok(files)
+        })
+        .await?;
+    let dialog = app.dialog().file();
+    let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_folder())
+        .await
+        .map_err(|e| SkimError::other("internal", e.to_string()))?;
+    let Some(folder) = picked else {
+        return Ok(None); // user cancelled
+    };
+    let folder = folder
+        .into_path()
+        .map_err(|e| SkimError::other("io", e.to_string()))?;
+    tokio::task::spawn_blocking(move || {
+        let mut all = SavedAll {
+            folder: folder.to_string_lossy().into_owned(),
+            saved: 0,
+            missing: Vec::new(),
+        };
+        for file in files {
+            let name = crate::mail::attachment_files::name_to_save(
+                file.filename.as_deref().unwrap_or_default(),
+            );
+            let Some(from) = file.cache_path.filter(|p| std::path::Path::new(p).exists()) else {
+                all.missing.push(name);
+                continue;
+            };
+            let to = free_name(&folder, &name);
+            std::fs::copy(from, &to)?;
+            crate::mail::attachment_files::mark_from_internet(&to);
+            all.saved += 1;
+        }
+        Ok(Some(all))
+    })
+    .await
+    .map_err(|e| SkimError::other("internal", e.to_string()))?
+}
+
+/// How much there is in the trash to throw away. `None` while its history is
+/// still coming down: emptied now, it would fill up again with what is older.
+#[tauri::command]
+pub async fn trash_count(state: State<'_, AppState>, folder_id: i64) -> Result<Option<i64>> {
+    state
+        .db
+        .read("trash_count", move |conn| {
+            conn.query_row(
+                "SELECT CASE WHEN f.backfill_done OR a.provider IN (?2, ?3)
+                             THEN (SELECT count(*) FROM messages WHERE folder_id = f.id) END
+                 FROM folders f JOIN accounts a ON a.id = f.account_id WHERE f.id = ?1",
+                rusqlite::params![
+                    folder_id,
+                    crate::mail::local_store::POP3,
+                    crate::mail::local_store::ARCHIVE
+                ],
+                |r| r.get(0),
+            )
+        })
+        .await
+}
+
+/// Throw away for good all that is in a mailbox's trash. Asked about first,
+/// in the list: there is no way back.
+#[tauri::command]
+pub async fn empty_trash(app: AppHandle, state: State<'_, AppState>, folder_id: i64) -> Result<()> {
+    let ids: Vec<i64> = state
+        .db
+        .call(move |conn| {
+            conn.prepare(
+                "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE f.id = ?1 AND f.role = 'trash'",
+            )?
+            .query_map([folder_id], |r| r.get(0))?
+            .collect()
+        })
+        .await?;
+    // In portions: each is one command to the server, and has a length.
+    for some in ids.chunks(500) {
+        queue_op(
+            &app,
+            state.inner(),
+            some.to_vec(),
+            "delete",
+            json!({}),
+            bodies::remove_messages_local,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn open_attachment(
     app: AppHandle,
@@ -1526,8 +1665,25 @@ pub async fn open_attachment(
         .map_err(|e| SkimError::other("io", e.to_string()))
 }
 
+/// The headers of a message as they came, for IT to see where it is from and
+/// what held it up.
+#[tauri::command]
+pub async fn message_headers(
+    state: State<'_, AppState>,
+    message_id: i64,
+) -> Result<Option<String>> {
+    state
+        .db
+        .read("message_headers", move |conn| {
+            bodies::headers(conn, message_id)
+        })
+        .await
+}
+
 #[tauri::command]
 pub async fn sync_now(state: State<'_, AppState>, account_id: Option<String>) -> Result<()> {
+    // Asked for: not the time to hold back.
+    crate::mail::sign_in::forget(account_id.as_deref());
     let engines = state.engines.lock().await;
     match account_id {
         Some(id) => {
@@ -1570,6 +1726,7 @@ pub async fn open_message_window(
         .title(crate::brand::NAME)
         .inner_size(820.0, 760.0)
         .min_inner_size(520.0, 420.0)
+        .prevent_overflow()
         .decorations(false)
         .center()
         .build()
@@ -1581,6 +1738,23 @@ pub async fn open_message_window(
 mod folder_level_tests {
     use super::{folder_levels, unread_ids};
     use crate::db::Db;
+
+    #[test]
+    fn a_file_saved_with_others_writes_over_nothing() {
+        let dir = std::env::temp_dir().join(format!("skim-all-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let take = |name: &str| {
+            let path = super::free_name(&dir, name);
+            std::fs::write(&path, b"x").unwrap();
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        assert_eq!(take("PO 1.pdf"), "PO 1.pdf");
+        assert_eq!(take("PO 1.pdf"), "PO 1 (2).pdf");
+        assert_eq!(take("PO 1.pdf"), "PO 1 (3).pdf");
+        assert_eq!([take("README"), take("README")], ["README", "README (2)"]);
+        assert_eq!([take(".cfg"), take(".cfg")], [".cfg", ".cfg (2)"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn mark_folder_read_finds_only_that_folders_unread_mail() {

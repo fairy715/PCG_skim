@@ -88,6 +88,38 @@ pub fn set_body(
     tx.commit()
 }
 
+/// The most of a message's headers that is kept: beyond that they are not
+/// what anybody would look at.
+const MAX_HEADERS: usize = 64 * 1024;
+
+/// Keep the headers of a message as they came, for whoever has to find out
+/// where it came from or what held it up.
+pub fn keep_headers(conn: &Connection, message_pk: i64, raw: &[u8]) -> rusqlite::Result<()> {
+    let end = raw
+        .windows(2)
+        .enumerate()
+        .find(|(i, two)| two == b"\n\n" || (*two == b"\n\r" && raw.get(i + 2) == Some(&b'\n')))
+        .map_or(raw.len(), |(i, _)| i + 1);
+    let headers = String::from_utf8_lossy(&raw[..end.min(MAX_HEADERS)]);
+    conn.execute(
+        "UPDATE message_bodies SET headers_raw = ?2 WHERE message_id = ?1",
+        params![message_pk, headers],
+    )?;
+    Ok(())
+}
+
+/// The same back; `None` for mail from before they were kept, and for mail
+/// that was imported.
+pub fn headers(conn: &Connection, message_pk: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT headers_raw FROM message_bodies WHERE message_id = ?1",
+        [message_pk],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
 /// Optimistically mirror an edited server draft onto its local message row so
 /// the list and a reopen show the new content before the write-back to the IMAP
 /// Drafts folder lands. Overwrites subject/snippet/body (drafts are plain text,
@@ -1311,6 +1343,33 @@ mod held_op_tests {
             count_failure(conn, again)?;
             assert!(next_op(conn, "a1", false, false)?.is_none());
             assert_eq!(allowed_failures(BRING_BACK, "imap"), Some(20));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn headers_are_kept_as_they_came() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            account(conn);
+            conn.execute_batch(
+                "INSERT INTO folders (id, account_id, imap_name, display_name) VALUES (1, 'a1', 'I', 'I');
+                 INSERT INTO messages (id, account_id, folder_id, uid, date) VALUES (1, 'a1', 1, 1, 0);",
+            )?;
+            set_body(conn, 1, None, Some("text"), "", &[])?;
+            assert_eq!(headers(conn, 1)?, None);
+            for (raw, kept) in [
+                ("Received: a\r\n\tb\r\nSubject: x\r\n\r\nbody\r\n\r\nmore", "Received: a\r\n\tb\r\nSubject: x\r\n"),
+                ("Subject: x\n\nbody", "Subject: x\n"),
+                ("Subject: no body", "Subject: no body"),
+            ] {
+                keep_headers(conn, 1, raw.as_bytes())?;
+                assert_eq!(headers(conn, 1)?.as_deref(), Some(kept));
+            }
+            keep_headers(conn, 1, &vec![b'x'; 2 * MAX_HEADERS])?;
+            assert_eq!(headers(conn, 1)?.unwrap().len(), MAX_HEADERS);
+            assert_eq!(headers(conn, 2)?, None);
             Ok(())
         })
         .unwrap();

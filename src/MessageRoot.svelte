@@ -29,6 +29,7 @@
         const settings = await api.getSettings();
         if (settings.locale) await setLocale(settings.locale as never);
         ui.hydrate(settings.theme);
+        ui.hydrateZoom(settings.zoom);
         grouped = settings.group_threads !== "off";
       } catch {
         // best effort

@@ -9,6 +9,7 @@
 use crate::db::models::{Account, NewMessage};
 use crate::db::{accounts as db_accounts, bodies, queries, Db};
 use crate::error::{Result, SkimError};
+use crate::mail::sign_in::{self, Way};
 use crate::mail::{imap_client, oauth, parse, sent, smtp};
 use crate::secrets;
 use futures::StreamExt;
@@ -107,6 +108,9 @@ pub struct SyncHandle {
     pub fetch_tx: mpsc::UnboundedSender<SyncCommand>,
     /// Raised by [`Self::stop`], for work too long to wait for the command.
     pub stopping: Arc<std::sync::atomic::AtomicBool>,
+    /// Raised by [`Self::run_ops`]: a letter waits behind what is being
+    /// downloaded, which can be gone on with after it.
+    pub hurry: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SyncHandle {
@@ -114,6 +118,7 @@ impl SyncHandle {
         let _ = self.tx.send(SyncCommand::SyncAll);
     }
     pub fn run_ops(&self) {
+        self.hurry.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = self.tx.send(SyncCommand::RunOps);
     }
     pub fn stop(&self) {
@@ -416,6 +421,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
         tx: tx.clone(),
         fetch_tx: fetch_tx.clone(),
         stopping: Default::default(),
+        hurry: Default::default(),
     };
     let stopping = handle.stopping.clone();
 
@@ -706,10 +712,15 @@ fn now_unix() -> i64 {
 }
 
 impl Engine {
-    fn emit_status(&self, state: &str, message: Option<String>) {
+    fn emit_status(&self, state: &str, error: Option<&SkimError>) {
         let _ = self.app.emit(
             "sync:status",
-            json!({ "accountId": self.account.id, "state": state, "message": message }),
+            json!({
+                "accountId": self.account.id,
+                "state": state,
+                "message": error.map(ToString::to_string),
+                "reason": error.map(sign_in::reason),
+            }),
         );
     }
 
@@ -927,11 +938,24 @@ impl Engine {
             }
         }
         match result {
-            Ok(()) => self.emit_status("idle", None),
+            Ok(()) => {
+                // Mail comes in: whatever another connection was told, it is
+                // not the password.
+                let _ = sign_in::noted(&self.account.id, Way::In, Ok(()));
+                self.emit_status("idle", None);
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "sync failed");
                 self.reset_session();
-                self.emit_status("error", Some(e.to_string()));
+                if e.code() == "oauth_expired" {
+                    let _ = sign_in::noted::<()>(
+                        &self.account.id,
+                        Way::In,
+                        Err(SkimError::other("oauth_expired", e.to_string())),
+                    );
+                }
+                self.emit_status("error", Some(&e));
+                crate::notify::notify_signed_out(&self.app, &self.db, &self.account).await;
             }
         }
         // Repainted after the attempt either way: on success from fresh
@@ -1025,18 +1049,21 @@ impl Engine {
             let started = std::time::Instant::now();
             let creds = {
                 let mut cache = cache.lock().await;
-                resolve_credentials(&account, &mut cache).await
+                match sign_in::may_try(&account.id, Way::In) {
+                    Ok(()) => resolve_credentials(&account, &mut cache).await,
+                    Err(e) => Err(e),
+                }
             };
             let cred_ms = started.elapsed().as_millis();
             let session = match creds.and_then(|creds| still_ours(&stopping, creds)) {
                 Ok(creds) => {
-                    imap_client::login(
+                    let login = imap_client::login(
                         &account.imap_host,
                         account.imap_port,
                         account.login_user(),
                         &creds,
-                    )
-                    .await
+                    );
+                    sign_in::noted(&account.id, Way::In, login.await)
                 }
                 Err(e) => Err(e),
             };
@@ -2203,7 +2230,7 @@ impl Engine {
                     rusqlite::params![message_pk, reply_to, spf, dkim, dmarc],
                 )?;
                 crate::db::receipts::record(conn, message_pk, &receipt_facts)?;
-                Ok(())
+                bodies::keep_headers(conn, message_pk, &raw)
             })
             .await?;
         phases.store_ms = store_started.elapsed().as_millis();
@@ -2253,7 +2280,16 @@ impl Engine {
                     continue;
                 }
             };
-            match self.execute_op(&kind, &parsed).await {
+            let outgoing = bodies::is_outgoing(&kind);
+            if outgoing && sign_in::may_try(&self.account.id, Way::Out).is_err() {
+                held_up = true;
+                continue;
+            }
+            let mut done = self.execute_op(&kind, &parsed).await;
+            if outgoing {
+                done = sign_in::noted(&self.account.id, Way::Out, done);
+            }
+            match done {
                 Ok(folder_ids) => {
                     affected.extend(folder_ids);
                     // Still in the queue, it would come up again without end.
@@ -2263,7 +2299,6 @@ impl Engine {
                 }
                 Err(e) => {
                     tracing::warn!(op = %kind, error = %e, "op failed");
-                    let outgoing = bodies::is_outgoing(&kind);
                     self.reset_session();
                     held_up |= outgoing && bodies::is_about_the_server(e.code());
                     if outgoing {
@@ -3238,17 +3273,18 @@ async fn idle_session(
     // token on every use and `resolve_credentials` persists the new one, so two
     // connections reconnecting at once (which is exactly what a wake from sleep
     // looks like) must not both spend the same one.
+    sign_in::may_try(&account.id, Way::In)?;
     let creds = {
         let mut cache = oauth_token.lock().await;
         still_ours(stopping, resolve_credentials(account, &mut cache).await?)?
     };
-    let mut session = imap_client::login(
+    let login = imap_client::login(
         &account.imap_host,
         account.imap_port,
         account.login_user(),
         &creds,
-    )
-    .await?;
+    );
+    let mut session = sign_in::noted(&account.id, Way::In, login.await)?;
     session
         .select("INBOX")
         .await

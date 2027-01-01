@@ -1,6 +1,7 @@
 <script lang="ts">
   import { drag } from "../lib/stores/drag.svelte";
   import { getLocale, t } from "../lib/i18n/index.svelte";
+  import { dayOf } from "../lib/dates";
   import { mail } from "../lib/stores/mail.svelte";
   import type { ThreadRow } from "../lib/types";
 
@@ -62,7 +63,7 @@
     const days = (now.getTime() - d.getTime()) / 86400000;
     if (days < 7)
       return d.toLocaleDateString(locale, { weekday: "short" });
-    return d.toLocaleDateString(locale, { month: "short", day: "numeric" });
+    return dayOf(unix);
   }
 </script>
 
@@ -113,6 +114,7 @@
         <bdi class="names">{thread.participants?.length ? thread.participants.join("; ") : thread.fromName}</bdi>
         {#if thread.messageCount > 1}<span class="mcount">{thread.messageCount}</span>{/if}
       </span>
+      {#if thread.isCopy}<span class="copy">{t("compose.cc")}</span>{/if}
       {#if thread.hasAttachments}<span class="clip" role="img" aria-label={t("list.filter_attachments")}>📎</span>{/if}
       <span class="date">{formatDate(thread.date)}</span>
     </div>
@@ -274,10 +276,19 @@
     color: var(--surface);
     flex-shrink: 0;
   }
+  /* Both stand with the date, whichever of them is there. */
+  .copy,
   .clip {
-    margin-left: auto;
     font-size: 10px;
     flex-shrink: 0;
+  }
+  .from + .copy,
+  .from + .clip {
+    margin-left: auto;
+  }
+  .copy {
+    color: var(--text-faint);
+    white-space: nowrap;
   }
   .date {
     font-family: var(--font-mono);

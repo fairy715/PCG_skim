@@ -13,7 +13,7 @@
   import { createOllamaDetection, ollamaV1 } from "../../lib/ollama-detect.svelte";
   import { ai } from "../../lib/stores/ai.svelte";
   import { mail } from "../../lib/stores/mail.svelte";
-  import { ui } from "../../lib/stores/ui.svelte";
+  import { ui, ZOOMS } from "../../lib/stores/ui.svelte";
   import { updater } from "../../lib/stores/update.svelte";
   import type { Account, Lightness, Temperature } from "../../lib/types";
   import ConnectForm from "../onboarding/ConnectForm.svelte";
@@ -600,6 +600,45 @@
     };
   }
 
+  // Sent here because a mailbox does not take the password: that is what is
+  // to be typed in.
+  let typeInto = $state<string | null>(null);
+  $effect(() => {
+    const id = ui.settingsSignIn;
+    if (id === null) return;
+    // Once: saved, the form is not to come up again.
+    untrack(() => {
+      ui.openSettings();
+      const a = mail.accounts.find((x) => x.id === id);
+      if (!a) return;
+      tab = "account";
+      typeInto = id;
+      if (a.authKind === "password") editServers(a);
+    });
+  });
+
+  /** The caret goes where the user was sent to type. */
+  function focusWhen(node: HTMLInputElement, wanted: boolean) {
+    if (wanted) queueMicrotask(() => node.focus());
+  }
+
+  // ---- a sign-in with Microsoft or Google that ran out (fork addition) ----
+  let signingIn = $state<string | null>(null);
+  let signInError = $state<{ id: string; text: string } | null>(null);
+  async function signInAgain(a: Account) {
+    signingIn = a.id;
+    signInError = null;
+    try {
+      if (a.provider === "gmail") await api.startGoogleOauth(a.id);
+      else await api.startMicrosoftOauth(a.email, a.provider === "pop3", a.id);
+    } catch (e) {
+      const another = errorCode(e) === "another_account";
+      signInError = { id: a.id, text: another ? t("settings.sign_in_other", { email: a.email }) : errorMessage(e) };
+    } finally {
+      signingIn = null;
+    }
+  }
+
   /** Sign in with the edited settings; only a working set is saved. */
   async function saveServers(ev: SubmitEvent) {
     ev.preventDefault();
@@ -623,8 +662,15 @@
       );
       mail.accountUpdated(updated);
       serverEdit = null;
+      typeInto = null;
     } catch (e) {
-      s.error = errorCode(e) === "password_needed" ? t("settings.password_needed") : errorMessage(e);
+      const code = errorCode(e);
+      s.error =
+        code === "password_needed"
+          ? t("settings.password_needed")
+          : code === "auth"
+            ? t("onb.err_auth")
+            : errorMessage(e);
       s.busy = false;
     }
   }
@@ -932,6 +978,7 @@
     ["write", "settings.write_undo", "undo send recall attachment 復原 撤回 附件"],
     ["look", "settings.language", "language bahasa 語言 中文 english"],
     ["look", "settings.theme", "theme dark light color 主題 深色 淺色"],
+    ["look", "settings.zoom", "font text size zoom larger 字 大小 放大"],
     ["look", "settings.group_threads", "thread conversation group 對話"],
     ["look", "settings.images", "images remote tracking pictures 圖片"],
     ["look", "settings.autostart", "startup autostart windows boot 開機"],
@@ -960,7 +1007,7 @@
     if (isArchive(a)) return null;
     const s = mail.accountStatus(a.id);
     if (s.state === "syncing") return { kind: "busy", text: t("sync.syncing"), title: "" };
-    if (s.state === "error") return { kind: "bad", text: t("settings.status_error"), title: s.message ?? "" };
+    if (s.state === "error") return { kind: "bad", text: !s.reason || s.reason === "other" ? t("settings.status_error") : t(`sync.error_${s.reason}`), title: s.message ?? "" };
     if (s.state === "offline") return { kind: "bad", text: t("settings.status_offline"), title: s.message ?? "" };
     if (s.checkedAt === null) return null;
     const time = new Date(s.checkedAt).toLocaleTimeString(getLocale(), { hour: "numeric", minute: "2-digit" });
@@ -1164,7 +1211,15 @@
                     {#if account.authKind === "password" && serverEdit?.id !== account.id}
                       <button class="ghost" onclick={() => editServers(account)}>{t("settings.change")}</button>
                     {/if}
+                    {#if account.authKind === "oauth" && status?.kind === "bad"}
+                      <button class="ghost" disabled={signingIn !== null} onclick={() => void signInAgain(account)}>
+                        {signingIn === account.id ? t("onb.connecting") : t("settings.sign_in_again")}
+                      </button>
+                    {/if}
                   </div>
+                  {#if signInError?.id === account.id}
+                    <div class="error-line">{signInError.text}</div>
+                  {/if}
                   {#if account.authKind === "password" && serverEdit?.id === account.id}
                     <form class="servers" onsubmit={saveServers}>
                       <label class="wide">
@@ -1194,6 +1249,7 @@
                         <input
                           type="password"
                           bind:value={serverEdit.password}
+                          use:focusWhen={typeInto === account.id}
                           placeholder={t(serverMoved ? "settings.password_needed" : "settings.server_password_keep")}
                           required={serverMoved}
                           autocomplete="off"
@@ -1554,6 +1610,19 @@
                           <span class="theme-name">{t(`theme.${light}`)} · {t(`theme.${temp}`)}</span>
                         </div>
                       {/each}
+                    {/each}
+                  </div>
+                </div>
+              </div>
+              <div class="srow">
+                <div class="slabel">
+                  <span class="sname">{t("settings.zoom")}</span>
+                  <span class="shint">{t("settings.zoom_hint")}</span>
+                </div>
+                <div class="sval">
+                  <div class="chips">
+                    {#each ZOOMS as zoom (zoom)}
+                      <button class="chip" class:active={ui.zoom === zoom} onclick={() => ui.setZoom(zoom)}>{zoom}%</button>
                     {/each}
                   </div>
                 </div>

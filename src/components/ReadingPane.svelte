@@ -1,6 +1,7 @@
 <script lang="ts">
   import { aiErrorText, aiStream, api, errorMessage } from "../lib/api";
   import { getLocale, t } from "../lib/i18n/index.svelte";
+  import { dayOf } from "../lib/dates";
   import { ai } from "../lib/stores/ai.svelte";
   import { aiSessions } from "../lib/stores/aiSession.svelte";
   import { mail } from "../lib/stores/mail.svelte";
@@ -10,6 +11,7 @@
   import AiAsk from "./AiAsk.svelte";
   import AttachmentChips from "./AttachmentChips.svelte";
   import CopyAffordance from "./CopyAffordance.svelte";
+  import HeadersAffordance from "./HeadersAffordance.svelte";
   import AddContactAffordance from "./AddContactAffordance.svelte";
   import ChatAffordance from "./ChatAffordance.svelte";
   import HtmlViewer from "./HtmlViewer.svelte";
@@ -410,9 +412,14 @@
   async function file(action: (ids: number[]) => Promise<unknown>) {
     if (detail) await mail.fileHighlighted(action);
   }
-  const archive = () => void file(api.archiveMessages);
-  const remove = () => void file(api.deleteMessages);
-  const reportSpam = () => void file(api.reportSpam);
+  // The next message opens where this one was: the second click of a double
+  // one would be for that, which nobody has read.
+  const once = (action: (ids: number[]) => Promise<unknown>) => (e?: MouseEvent) => {
+    if ((e?.detail ?? 0) <= 1) void file(action);
+  };
+  const archive = once(api.archiveMessages);
+  const remove = once(api.deleteMessages);
+  const reportSpam = once(api.reportSpam);
 
   function unsubscribe(id: number) {
     if (unsubscribed[id]) return;
@@ -463,12 +470,7 @@
   }
 
   function formatFull(unix: number): string {
-    return new Date(unix * 1000).toLocaleString(getLocale(), {
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    });
+    return dayOf(unix, { hour: "numeric", minute: "2-digit" });
   }
 
   async function reply(mode: "reply" | "reply_all" | "forward") {
@@ -766,6 +768,9 @@
           <CopyAffordance value={message.from.addr} label={t("reading.copy_address")} />
           <AddContactAffordance name={message.from.name} email={message.from.addr} />
           <ChatAffordance email={message.from.addr} subject={message.subject ?? ""} />
+          {#if loaded?.hasHeaders}
+            <HeadersAffordance messageId={message.id} />
+          {/if}
         </div>
         {@render recipientsLine(message)}
         {#if message.replyTo}
@@ -949,7 +954,7 @@
       {t("reading.to_me")}
     {:else}
       {#each all as a, i (i)}
-        {#if i === open.length}<span class="rcpt-sep">{i > 0 ? " · " : ""}{t("compose.bcc")}: </span>{:else if i > 0}<span class="rcpt-sep">, </span>{/if}<span class="rcpt copy-host"
+        {#if i === open.length}<span class="rcpt-sep">{i > 0 ? " · " : ""}{t("compose.bcc")}: </span>{:else if i === m.to.length}<span class="rcpt-sep">{i > 0 ? " · " : ""}{t("compose.cc")}: </span>{:else if i > 0}<span class="rcpt-sep">, </span>{/if}<span class="rcpt copy-host"
           ><bdi class="rcpt-name">{a.name || a.addr}</bdi><CopyAffordance
             value={a.addr}
             label={t("reading.copy_address")}

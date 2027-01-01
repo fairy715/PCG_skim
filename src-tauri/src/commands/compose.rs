@@ -1356,6 +1356,7 @@ pub async fn open_compose_window(app: AppHandle, draft_id: i64) -> Result<()> {
     .title(crate::brand::NAME)
     .inner_size(720.0, 680.0)
     .min_inner_size(520.0, 420.0)
+    .prevent_overflow()
     .decorations(false)
     // Let HTML5 dragover/drop reach the webview (for file attachments) instead
     // of Tauri intercepting native file drops. Window-move via

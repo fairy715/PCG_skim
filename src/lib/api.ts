@@ -119,11 +119,12 @@ export const api = {
   listAccounts: () => invoke<Account[]>("list_accounts"),
   addAccount: (input: AddAccountInput, password: string) =>
     invoke<Account>("add_account", { input, password }),
-  startGoogleOauth: () => invoke<Account>("start_google_oauth"),
+  /** `again`: the account whose sign-in ran out; it stays as it is. */
+  startGoogleOauth: (again: string | null = null) => invoke<Account>("start_google_oauth", { again }),
   // `loginHint`: the address typed first, so a company one signs in with a
   // work account rather than a personal Microsoft account of the same name.
-  startMicrosoftOauth: (loginHint?: string, pop3 = false) =>
-    invoke<Account>("start_microsoft_oauth", { loginHint: loginHint ?? null, pop3 }),
+  startMicrosoftOauth: (loginHint?: string, pop3 = false, again: string | null = null) =>
+    invoke<Account>("start_microsoft_oauth", { loginHint: loginHint ?? null, pop3, again }),
   /** The name on outgoing mail and the sign-off, per account. Blank clears. */
   updateAccountIdentity: (
     accountId: string,
@@ -218,6 +219,15 @@ export const api = {
     invoke<"submitted" | "opened">("unsubscribe", { messageId }),
   saveAttachment: (attachmentId: number) =>
     invoke<string | null>("save_attachment", { attachmentId }),
+  /** As they came; `null` for mail whose headers were not kept. */
+  messageHeaders: (messageId: number) => invoke<string | null>("message_headers", { messageId }),
+  /** Into one folder the user picks; `null` when they picked none. */
+  saveAttachments: (attachmentIds: number[]) =>
+    invoke<{ folder: string; saved: number; missing: string[] } | null>("save_attachments", { attachmentIds }),
+  /** `null` while older mail is still coming down. */
+  trashCount: (folderId: number) => invoke<number | null>("trash_count", { folderId }),
+  /** For good: the caller has asked. */
+  emptyTrash: (folderId: number) => invoke<void>("empty_trash", { folderId }),
   openAttachment: (attachmentId: number) => invoke<void>("open_attachment", { attachmentId }),
   syncNow: (accountId?: string) => invoke<void>("sync_now", { accountId: accountId ?? null }),
   takePendingOpen: () =>

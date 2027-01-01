@@ -29,6 +29,7 @@ const state = $state({
   temperature: "warm" as Temperature,
   lightness: "light" as Lightness,
   settingsOpen: false,
+  settingsSignIn: null as string | null,
   /** Address book panel (fork addition). */
   contactsOpen: false,
   /** AI Recap panel occupies the reading pane while open. */
@@ -37,6 +38,7 @@ const state = $state({
   shortcutsOpen: false,
   /** Left menu collapsed to an icon-only rail. */
   sidebarCollapsed: false,
+  zoom: 100,
   /** Open folder picker, and the thread it will file. */
   movePicker: null as MoveRequest | null,
   /** Open rename/delete dialog, and the folder it acts on. */
@@ -79,7 +81,49 @@ function applyTheme() {
 
 applyTheme();
 
+/** How large everything is drawn, in percent (fork addition). */
+export const ZOOMS = [90, 100, 110, 125, 150];
+
+function applyZoom() {
+  if (!("__TAURI_INTERNALS__" in window)) return;
+  void import("@tauri-apps/api/webview")
+    .then((w) => w.getCurrentWebview().setZoom(state.zoom / 100))
+    .catch(() => {});
+}
+
+// As in a browser, in every window.
+window.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey !== (e.key === "+" && e.code === "Equal")) return;
+  const at = ZOOMS.indexOf(state.zoom);
+  const next =
+    e.key === "+" || e.key === "="
+      ? ZOOMS[at + 1]
+      : e.key === "-"
+        ? ZOOMS[at - 1]
+        : e.key === "0"
+          ? 100
+          : null;
+  if (next === null) return;
+  e.preventDefault();
+  if (next !== undefined) ui.setZoom(next);
+});
+
 export const ui = {
+  get zoom() {
+    return state.zoom;
+  },
+  /** Apply the stored size (boot path). */
+  hydrateZoom(raw: string | undefined) {
+    const zoom = Number(raw);
+    if (!ZOOMS.includes(zoom) || zoom === state.zoom) return;
+    state.zoom = zoom;
+    applyZoom();
+  },
+  setZoom(zoom: number) {
+    state.zoom = zoom;
+    applyZoom();
+    void api.setSetting("zoom", String(zoom)).catch(() => {});
+  },
   get temperature() {
     return state.temperature;
   },
@@ -117,8 +161,13 @@ export const ui = {
   get settingsOpen() {
     return state.settingsOpen;
   },
-  openSettings() {
+  /** With an account, its way of signing in is what is to be put right. */
+  openSettings(signIn: string | null = null) {
+    state.settingsSignIn = signIn;
     state.settingsOpen = true;
+  },
+  get settingsSignIn() {
+    return state.settingsSignIn;
   },
   closeSettings() {
     state.settingsOpen = false;

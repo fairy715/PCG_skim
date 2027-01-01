@@ -135,6 +135,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
         tx,
         fetch_tx,
         stopping: Default::default(),
+        hurry: Default::default(),
     };
 
     tauri::async_runtime::spawn(async move {

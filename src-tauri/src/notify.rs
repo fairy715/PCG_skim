@@ -352,6 +352,70 @@ pub async fn notify_due_follow_ups(app: &AppHandle, db: &Db) {
     .await;
 }
 
+/// Say once that a mailbox no longer lets the app in (fork addition). With
+/// the window in the tray, a day without mail looks like a quiet one.
+pub async fn notify_signed_out(app: &AppHandle, db: &Db, account: &crate::db::models::Account) {
+    if !crate::mail::sign_in::is_news(&account.id) {
+        return;
+    }
+    let (enabled, locale) = db
+        .call(|conn| {
+            Ok((
+                queries::get_setting(conn, "notifications")?
+                    .map(|v| v != "off")
+                    .unwrap_or(true),
+                queries::get_setting(conn, "locale")?.unwrap_or_else(|| "en".into()),
+            ))
+        })
+        .await
+        .unwrap_or((true, "en".into()));
+    if !enabled {
+        return;
+    }
+    // In front of the user already: the sidebar says so.
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_focused().unwrap_or(false) {
+            return;
+        }
+    }
+    let (title, text) = match locale.as_str() {
+        "zh-TW" => (
+            "收不到信：需要重新登入",
+            "密碼可能換過了。按這裡打開程式修改。",
+        ),
+        "zh" => (
+            "收不到邮件：需要重新登录",
+            "密码可能换过了。点这里打开程序修改。",
+        ),
+        "id" => (
+            "Email tidak bisa diterima: perlu masuk lagi",
+            "Kata sandi mungkin sudah diganti. Klik untuk membuka aplikasi.",
+        ),
+        _ => (
+            "No mail comes in: sign in again",
+            "The password may have been changed. Click to open the app.",
+        ),
+    };
+    let xml = format!(
+        r#"<toast activationType="protocol" launch="{URL_SCHEME}://open">
+    <visual>
+        <binding template="ToastGeneric">
+            <text>{title}</text>
+            <text>{text}</text>
+            <text placement="attribution">{email}</text>
+        </binding>
+    </visual>
+</toast>"#,
+        email = xml_escape(&account.email),
+    );
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = show_toast_xml(&xml) {
+            tracing::warn!(error = %e, "failed to show toast");
+        }
+    })
+    .await;
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")

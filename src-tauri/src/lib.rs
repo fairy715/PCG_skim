@@ -465,6 +465,7 @@ pub fn run() {
             commands::mail::unsubscribe,
             commands::mail::save_attachment,
             commands::mail::save_attachments,
+            commands::mail::trash_count,
             commands::mail::empty_trash,
             commands::mail::open_attachment,
             commands::mail::message_headers,

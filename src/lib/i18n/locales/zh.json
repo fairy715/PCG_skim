@@ -168,6 +168,7 @@
   "list.load_older": "加载更早的邮件",
   "list.empty_trash": "清空垃圾箱",
   "list.empty_trash_sure": "永久删除 {n} 封？",
+  "list.empty_trash_wait": "较旧的邮件还在下载，下载完再清空。",
   "reading.no_selection": "选择一封邮件",
   "reading.hint_browse": "浏览",
   "reading.hint_command": "搜索与命令",

@@ -1699,6 +1699,28 @@ pub async fn save_attachments(
     .map_err(|e| SkimError::other("internal", e.to_string()))?
 }
 
+/// How much there is in the trash to throw away. `None` while its history is
+/// still coming down: emptied now, it would fill up again with what is older.
+#[tauri::command]
+pub async fn trash_count(state: State<'_, AppState>, folder_id: i64) -> Result<Option<i64>> {
+    state
+        .db
+        .read("trash_count", move |conn| {
+            conn.query_row(
+                "SELECT CASE WHEN f.backfill_done OR a.provider IN (?2, ?3)
+                             THEN (SELECT count(*) FROM messages WHERE folder_id = f.id) END
+                 FROM folders f JOIN accounts a ON a.id = f.account_id WHERE f.id = ?1",
+                rusqlite::params![
+                    folder_id,
+                    crate::mail::local_store::POP3,
+                    crate::mail::local_store::ARCHIVE
+                ],
+                |r| r.get(0),
+            )
+        })
+        .await
+}
+
 /// Throw away for good all that is in a mailbox's trash. Asked about first,
 /// in the list: there is no way back.
 #[tauri::command]

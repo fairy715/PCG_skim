@@ -269,8 +269,9 @@
     const folder = trash;
     if (!folder) return;
     if (emptying?.folderId !== folder.id) {
-      const count = await api.folderMessageCount(folder.id).catch(() => 0);
-      if (count > 0) emptying = { folderId: folder.id, count };
+      const count = await api.trashCount(folder.id).catch(() => 0);
+      if (count === null) mail.noteError(t("list.empty_trash_wait"));
+      else if (count > 0) emptying = { folderId: folder.id, count };
       return;
     }
     emptying = null;

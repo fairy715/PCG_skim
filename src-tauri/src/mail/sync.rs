@@ -630,9 +630,6 @@ pub(crate) async fn resolve_credentials(
 ) -> Result<imap_client::Credentials> {
     let secret = secrets::get(&secrets::mail_key(&account.id))?
         .ok_or_else(|| SkimError::other("auth", "no stored credentials for this account"))?;
-    if account.auth_kind != "oauth" {
-        sign_in::may_try(&account.id, Way::In)?;
-    }
     if account.auth_kind == "oauth" {
         let now = now_unix();
         if let Some((token, expires_at)) = oauth_cache {
@@ -941,7 +938,12 @@ impl Engine {
             }
         }
         match result {
-            Ok(()) => self.emit_status("idle", None),
+            Ok(()) => {
+                // Mail comes in: whatever another connection was told, it is
+                // not the password.
+                let _ = sign_in::noted(&self.account.id, Way::In, Ok(()));
+                self.emit_status("idle", None);
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "sync failed");
                 self.reset_session();
@@ -1047,7 +1049,10 @@ impl Engine {
             let started = std::time::Instant::now();
             let creds = {
                 let mut cache = cache.lock().await;
-                resolve_credentials(&account, &mut cache).await
+                match sign_in::may_try(&account.id, Way::In) {
+                    Ok(()) => resolve_credentials(&account, &mut cache).await,
+                    Err(e) => Err(e),
+                }
             };
             let cred_ms = started.elapsed().as_millis();
             let session = match creds.and_then(|creds| still_ours(&stopping, creds)) {
@@ -3268,6 +3273,7 @@ async fn idle_session(
     // token on every use and `resolve_credentials` persists the new one, so two
     // connections reconnecting at once (which is exactly what a wake from sleep
     // looks like) must not both spend the same one.
+    sign_in::may_try(&account.id, Way::In)?;
     let creds = {
         let mut cache = oauth_token.lock().await;
         still_ours(stopping, resolve_credentials(account, &mut cache).await?)?

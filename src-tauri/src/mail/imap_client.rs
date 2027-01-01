@@ -139,7 +139,7 @@ pub async fn login(
             Credentials::Password(password) => client
                 .login(user, password)
                 .await
-                .map_err(|(e, _)| password_login_error(e)),
+                .map_err(|(e, _)| not_now(&e).unwrap_or_else(|| password_login_error(e))),
             Credentials::OauthToken(token) => {
                 let auth = Xoauth2 {
                     user,
@@ -149,13 +149,38 @@ pub async fn login(
                 client
                     .authenticate("XOAUTH2", auth)
                     .await
-                    .map_err(|(e, _)| oauth_login_error(e))
+                    .map_err(|(e, _)| not_now(&e).unwrap_or_else(|| oauth_login_error(e)))
             }
         }
     };
     tokio::time::timeout(LOGIN_TIMEOUT, attempt)
         .await
         .map_err(|_| SkimError::other("network", format!("{host} did not answer the sign-in")))?
+}
+
+/// A sign-in that failed over the line or the server, not over who signs in
+/// (RFC 5530 has the codes): too many connections, a server about to restart.
+/// Taken for a refusal, it would have the user change a good password.
+fn not_now(e: &async_imap::error::Error) -> Option<SkimError> {
+    use async_imap::error::Error;
+    let later = match e {
+        Error::No(text) | Error::Bad(text) => {
+            let text = text.to_ascii_uppercase();
+            [
+                "UNAVAILABLE",
+                "INUSE",
+                "SERVERBUG",
+                "LIMIT",
+                "TOO MANY",
+                "TEMPORAR",
+                "TRY AGAIN",
+            ]
+            .iter()
+            .any(|code| text.contains(code))
+        }
+        _ => true,
+    };
+    later.then(|| SkimError::other("network", format!("sign-in did not go through: {e}")))
 }
 
 /// Turn a refused password into a user-facing error. Microsoft 365 refuses
@@ -243,6 +268,21 @@ mod tests {
         );
         assert_eq!(e.code(), "imap_disabled");
         assert!(e.to_string().contains("IMAP"), "{e}");
+    }
+
+    #[test]
+    fn a_busy_server_is_no_wrong_password() {
+        use async_imap::error::Error;
+        for e in [
+            Error::ConnectionLost,
+            Error::Io(std::io::ErrorKind::ConnectionReset.into()),
+            Error::No("code: None, info: Some(\"[UNAVAILABLE] Temporary failure\")".into()),
+            Error::No("Too many simultaneous connections.".into()),
+        ] {
+            assert_eq!(not_now(&e).map(|e| e.code()), Some("network"), "{e}");
+        }
+        assert!(not_now(&Error::No("[AUTHENTICATIONFAILED] LOGIN failed.".into())).is_none());
+        assert!(not_now(&Error::No("LOGIN failed.".into())).is_none());
     }
 
     #[test]

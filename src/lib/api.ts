@@ -224,6 +224,8 @@ export const api = {
   /** Into one folder the user picks; `null` when they picked none. */
   saveAttachments: (attachmentIds: number[]) =>
     invoke<{ folder: string; saved: number; missing: string[] } | null>("save_attachments", { attachmentIds }),
+  /** `null` while older mail is still coming down. */
+  trashCount: (folderId: number) => invoke<number | null>("trash_count", { folderId }),
   /** For good: the caller has asked. */
   emptyTrash: (folderId: number) => invoke<void>("empty_trash", { folderId }),
   openAttachment: (attachmentId: number) => invoke<void>("open_attachment", { attachmentId }),

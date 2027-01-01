@@ -8,7 +8,7 @@
 //! download, so this does too, on every attachment file written for opening
 //! or saved by the user.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Longest attachment file name kept on disk, in UTF-16 units (what Windows
 /// counts). Windows caps a whole path at 260 by default, and the cache
@@ -69,6 +69,78 @@ pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     }
     mark_from_internet(path);
     Ok(())
+}
+
+/// A copy of `original` to open in another program, which cannot be written
+/// to: whatever is done to it there, the mail keeps what came with it. The
+/// program asks for another name instead, as it does for any such file.
+///
+/// The same file opened again is the same copy. One the user has made
+/// writable and changed is theirs, and stays.
+pub fn copy_to_open(original: &Path, opened: &Path, id: i64) -> std::io::Result<PathBuf> {
+    let name = original.file_name().unwrap_or_default();
+    for n in 1.. {
+        let dir = opened.join(if n == 1 {
+            id.to_string()
+        } else {
+            format!("{id}-{n}")
+        });
+        let copy = dir.join(name);
+        if copy.exists() {
+            if same_bytes(original, &copy)? {
+                return Ok(copy);
+            }
+            continue;
+        }
+        std::fs::create_dir_all(&dir)?;
+        if let Err(e) = std::fs::copy(original, &copy) {
+            let _ = std::fs::remove_file(&copy);
+            return Err(e);
+        }
+        mark_from_internet(&copy);
+        let mut rights = std::fs::metadata(&copy)?.permissions();
+        rights.set_readonly(true);
+        std::fs::set_permissions(&copy, rights)?;
+        return Ok(copy);
+    }
+    unreachable!("there is always another number")
+}
+
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    Ok(std::fs::read(a)? == std::fs::read(b)?)
+}
+
+/// Clear away the copies of [`copy_to_open`] made more than `age` ago. Only
+/// what was put there by it: a file saved next to one is the user's, and one
+/// that is still open stays as well.
+pub fn sweep_opened(opened: &Path, age: std::time::Duration) {
+    let Ok(dirs) = std::fs::read_dir(opened) else {
+        return;
+    };
+    for dir in dirs.flatten().map(|d| d.path()) {
+        for file in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let Ok(meta) = file.metadata() else { continue };
+            let made = meta.created().or_else(|_| meta.modified());
+            let old = made.is_ok_and(|at| at.elapsed().is_ok_and(|e| e > age));
+            if !old || !meta.is_file() || !meta.permissions().readonly() {
+                continue;
+            }
+            #[allow(clippy::permissions_set_readonly_false)]
+            let set = |on: bool| {
+                let mut rights = meta.permissions();
+                rights.set_readonly(on);
+                std::fs::set_permissions(file.path(), rights)
+            };
+            if set(false).is_ok() && std::fs::remove_file(file.path()).is_err() {
+                let _ = set(true);
+            }
+        }
+        // Goes only when it is empty.
+        let _ = std::fs::remove_dir(&dir);
+    }
 }
 
 /// The name offered for saving a file: the sender's, without any folder or
@@ -226,6 +298,48 @@ pub fn runs_code(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_opened_is_a_copy_that_cannot_be_written_to() {
+        let dir = std::env::temp_dir().join(format!("skim-opened-{}", uuid::Uuid::new_v4()));
+        let (mail, opened) = (dir.join("mail"), dir.join("opened"));
+        std::fs::create_dir_all(&mail).unwrap();
+        let original = mail.join("報價單.xlsx");
+        write(&original, b"100").unwrap();
+        let copy = copy_to_open(&original, &opened, 7).unwrap();
+        assert_ne!(copy, original);
+        assert_eq!(copy.file_name(), original.file_name());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"100");
+        assert!(std::fs::metadata(&copy).unwrap().permissions().readonly());
+        #[cfg(windows)]
+        {
+            let mut mark = copy.clone().into_os_string();
+            mark.push(":Zone.Identifier");
+            assert!(std::fs::read_to_string(mark).unwrap().contains("ZoneId=3"));
+        }
+        // Opened again it is the same one: Excel takes no two of one name.
+        assert_eq!(copy_to_open(&original, &opened, 7).unwrap(), copy);
+        // The number stands for another file now, or the user changed the copy.
+        write(&original, b"300").unwrap();
+        let other = copy_to_open(&original, &opened, 7).unwrap();
+        assert_ne!(other, copy);
+        assert_eq!(std::fs::read(&other).unwrap(), b"300");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"100");
+
+        // Cleared away later — but for what the user saved next to one.
+        let day = std::time::Duration::from_secs(86_400);
+        sweep_opened(&opened, day);
+        assert!(copy.exists() && other.exists());
+        let own = copy.with_file_name("my copy.xlsx");
+        std::fs::write(&own, b"mine").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sweep_opened(&opened, std::time::Duration::ZERO);
+        assert!(!copy.exists());
+        assert!(!other.exists());
+        assert!(own.exists() && original.exists());
+        sweep_opened(&dir.join("not there"), day);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_name_to_save_says_nothing_about_where() {

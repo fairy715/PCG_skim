@@ -126,6 +126,15 @@ pub fn create(
     get(conn, id).map(|d| d.expect("just inserted"))
 }
 
+/// The copies a new draft is to go to, as part of making it.
+pub fn set_cc(conn: &Connection, draft_id: i64, cc: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE drafts SET cc_addrs = ?1 WHERE id = ?2",
+        params![cc, draft_id],
+    )?;
+    Ok(())
+}
+
 /// Create a local draft that mirrors a message in the IMAP Drafts folder.
 /// Unlike [`create`], it carries the full recipient set plus the link back to
 /// the server copy (`origin_message_id` + the stable `imap_message_id`).

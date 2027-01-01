@@ -1504,8 +1504,25 @@ pub async fn open_attachment(
     }
     // Files cached before the mark was written get it now.
     crate::mail::attachment_files::mark_from_internet(std::path::Path::new(&cache_path));
+    // Not the mail's own: what is changed and saved there would be what this
+    // mail has from then on, and what goes along when it is forwarded.
+    let opened = state.data_dir.join(crate::OPENED_DIR);
+    let original = std::path::PathBuf::from(&cache_path);
+    let copy = tokio::task::spawn_blocking(move || {
+        crate::mail::attachment_files::copy_to_open(&original, &opened, attachment_id)
+    })
+    .await
+    .map_err(|e| SkimError::other("internal", e.to_string()))?;
+    let path = copy.map_or_else(
+        |e| {
+            // No room for it, say: it is to be seen all the same.
+            tracing::warn!(error = %e, "cannot make a copy of an attachment to open");
+            cache_path
+        },
+        |copy| copy.to_string_lossy().into_owned(),
+    );
     app.opener()
-        .open_path(cache_path, None::<&str>)
+        .open_path(path, None::<&str>)
         .map_err(|e| SkimError::other("io", e.to_string()))
 }
 

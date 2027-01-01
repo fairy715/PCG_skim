@@ -424,6 +424,31 @@ pub fn answer_to(from: Option<&str>, reply_to: Option<&str>, own: &str) -> Optio
     asked.or(from).map(str::to_string)
 }
 
+/// Who a reply is addressed to. To mail of one's own — asking again, adding
+/// something — that is whoever it went to, not oneself.
+pub fn answer_goes_to(
+    from: Option<&str>,
+    reply_to: Option<&str>,
+    own: &str,
+    sent_to: &[Address],
+) -> Vec<String> {
+    let answer = answer_to(from, reply_to, own);
+    if answer
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case(own))
+    {
+        let others: Vec<String> = sent_to
+            .iter()
+            .filter(|a| !a.addr.eq_ignore_ascii_case(own))
+            .map(|a| a.addr.clone())
+            .collect();
+        if !others.is_empty() {
+            return others;
+        }
+    }
+    answer.into_iter().collect()
+}
+
 fn row_to_meta(r: &rusqlite::Row) -> rusqlite::Result<MessageMeta> {
     let to_json: Option<String> = r.get(6)?;
     let cc_json: Option<String> = r.get(7)?;
@@ -822,6 +847,15 @@ pub fn waiting_sends(conn: &Connection) -> rusqlite::Result<Waiting> {
         )
         .optional()?;
     Ok(found.unwrap_or_default())
+}
+
+/// How many letters have not gone out yet and will, by themselves.
+pub fn letters_to_send(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.query_row(
+        "SELECT count(*) FROM pending_ops WHERE kind = 'send' AND state = 'pending'",
+        [],
+        |r| r.get(0),
+    )
 }
 
 /// Stop trying to send a letter and offer it as one that was not sent. Only

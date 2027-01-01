@@ -567,7 +567,7 @@
   "settings.update_current": "已是最新版本",
   "settings.update_failed": "无法检查，重试",
   "settings.update_get": "更新到 v{version}",
-  "compose.sent_held": "已发送",
+  "compose.sent_held": "即将发送",
   "compose.undo": "撤销",
   "compose.undo_too_late": "来不及了，邮件已经发出。",
   "compose.unsent_one": "{n} 封邮件没有发出",

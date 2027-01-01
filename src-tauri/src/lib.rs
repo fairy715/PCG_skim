@@ -383,6 +383,12 @@ pub fn run() {
             // paints it after its first inbox sync attempt (cached counts are
             // the fallback when that attempt fails), see `Engine::sync_inbox`.
 
+            // Attachments opened yesterday or before.
+            let opened = data_dir.join(OPENED_DIR);
+            std::thread::spawn(move || {
+                let day = std::time::Duration::from_secs(86_400);
+                mail::attachment_files::sweep_opened(&opened, day);
+            });
             // A successful self-update leaves the installer behind in
             // `%TEMP%\Skim-{version}-updater-{rand}\` — the updater plugin
             // keeps that dir alive across its own process::exit and never
@@ -613,6 +619,75 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
     });
 }
 
+/// Under the data directory: the copies attachments are opened as.
+pub(crate) const OPENED_DIR: &str = "opened";
+
+/// What to say when the app is quit with letters still to go out: the
+/// question, and its two answers.
+fn quit_question(locale: &str, letters: usize) -> (String, &'static str, &'static str) {
+    let (question, stay, quit) = match locale {
+        "zh-TW" => (
+            "還有 {} 封信沒寄出。現在結束的話，要等下次開啟才會寄。",
+            "先不要結束",
+            "仍要結束",
+        ),
+        "zh" => (
+            "还有 {} 封信没发出。现在退出的话，要等下次打开才会发。",
+            "先不要退出",
+            "仍要退出",
+        ),
+        "id" => (
+            "{} email belum terkirim. Jika keluar sekarang, email baru dikirim saat aplikasi dibuka lagi.",
+            "Jangan keluar dulu",
+            "Tetap keluar",
+        ),
+        _ => (
+            "Messages still to be sent: {}. If you quit now, they go out the next time the app is opened.",
+            "Don't quit yet",
+            "Quit anyway",
+        ),
+    };
+    (question.replace("{}", &letters.to_string()), stay, quit)
+}
+
+/// Quit from the tray. A letter that was sent off just now, or that waits for
+/// the server, would stay behind without a word.
+fn ask_to_quit(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let state = app.state::<AppState>();
+    let found = state.db.with(|conn| {
+        let letters = db::bodies::letters_to_send(conn)?;
+        Ok((letters, db::queries::get_setting(conn, "locale")?))
+    });
+    // Not known is no reason to hold on to the user.
+    let (letters, locale) = found.unwrap_or_default();
+    if letters == 0 {
+        app.exit(0);
+        return;
+    }
+    // Asked already.
+    static ASKING: AtomicBool = AtomicBool::new(false);
+    if ASKING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (question, stay, leave) = quit_question(&locale.unwrap_or_default(), letters);
+    // Closing the question is no answer: staying goes where "cancel" does.
+    let buttons = MessageDialogButtons::OkCancelCustom(leave.to_string(), stay.to_string());
+    let handle = app.clone();
+    app.dialog()
+        .message(question)
+        .title(brand::NAME)
+        .kind(MessageDialogKind::Warning)
+        .buttons(buttons)
+        .show(move |leaves| {
+            ASKING.store(false, Ordering::Relaxed);
+            if leaves {
+                handle.exit(0);
+            }
+        });
+}
+
 fn tray_labels(locale: &str) -> (String, &'static str) {
     // `{}` is the app's name; the word order differs by language.
     let (open, quit) = match locale {
@@ -649,7 +724,7 @@ fn setup_tray(app: &tauri::AppHandle, locale: &str) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => show_main_window(app),
-            "quit" => app.exit(0),
+            "quit" => ask_to_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

@@ -385,7 +385,88 @@ pub fn list_threads(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    fill_participants(conn, rows)
+    named(conn, rows, folder_id, true)
+}
+
+/// Whom the letters in a Sent or Drafts folder are to. All of them are from
+/// the user, and naming the user on every row says nothing. `folders` is a
+/// condition on `folder_id`, with `who` for its parameter.
+fn fill_recipients(
+    conn: &Connection,
+    mut rows: Vec<ThreadRow>,
+    folders: &str,
+    who: &dyn rusqlite::ToSql,
+) -> rusqlite::Result<Vec<ThreadRow>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT to_addrs, cc_addrs, bcc_addrs FROM messages
+         WHERE thread_id = ?2 AND (?3 IS NULL OR id = ?3) AND {folders}
+         ORDER BY date DESC, id DESC LIMIT 1"
+    ))?;
+    for row in &mut rows {
+        let lists = stmt
+            .query_row(params![who, row.id, row.message_id], |r| {
+                Ok([r.get(0)?, r.get(1)?, r.get(2)?])
+            })
+            .optional()?;
+        let lists: [Option<String>; 3] = lists.unwrap_or_default();
+        let to = lists
+            .iter()
+            .map(|list| addresses_from_json(list.as_deref()))
+            .find(|list| !list.is_empty())
+            .unwrap_or_default();
+        // A draft to nobody yet keeps what it has.
+        if !to.is_empty() {
+            row.participants = to
+                .into_iter()
+                .take(MAX_PARTICIPANTS)
+                .map(|a| a.name.filter(|n| !n.trim().is_empty()).unwrap_or(a.addr))
+                .collect();
+        }
+    }
+    Ok(rows)
+}
+
+fn is_written_here(role: Option<&str>) -> bool {
+    matches!(role, Some("sent" | "drafts"))
+}
+
+/// The same for the list of one folder, whatever it is.
+fn named(
+    conn: &Connection,
+    rows: Vec<ThreadRow>,
+    folder_id: i64,
+    grouped: bool,
+) -> rusqlite::Result<Vec<ThreadRow>> {
+    let role: Option<String> = conn
+        .query_row("SELECT role FROM folders WHERE id = ?1", [folder_id], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten();
+    if is_written_here(role.as_deref()) {
+        fill_recipients(conn, rows, "folder_id = ?1", &folder_id)
+    } else if grouped {
+        fill_participants(conn, rows)
+    } else {
+        Ok(rows)
+    }
+}
+
+/// And for a folder across all mailboxes.
+fn named_unified(
+    conn: &Connection,
+    rows: Vec<ThreadRow>,
+    role: Option<&str>,
+    grouped: bool,
+) -> rusqlite::Result<Vec<ThreadRow>> {
+    if is_written_here(role) {
+        let folders = "folder_id IN (SELECT id FROM folders WHERE role = ?1)";
+        fill_recipients(conn, rows, folders, &role)
+    } else if grouped {
+        fill_participants(conn, rows)
+    } else {
+        Ok(rows)
+    }
 }
 
 /// Fork: name everyone who wrote in each multi-message conversation, newest
@@ -470,7 +551,7 @@ pub fn list_messages(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    named(conn, rows, folder_id, false)
 }
 
 /// The folders every mailbox has, by the number their view across all of them
@@ -606,7 +687,7 @@ pub fn list_unified_threads(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    fill_participants(conn, rows)
+    named_unified(conn, rows, role, true)
 }
 
 /// Individual messages in a virtual folder (all accounts), newest first — the
@@ -657,7 +738,7 @@ pub fn list_unified_messages(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    named_unified(conn, rows, role, false)
 }
 
 pub fn get_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -999,6 +1080,87 @@ mod tests {
             m2.contains("idx_messages_thread_folder"),
             "m2 must seek the thread index, got: {m2}"
         );
+    }
+
+    #[test]
+    fn sent_mail_is_listed_by_whom_it_went_to() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a', 'me@x.com', 'custom', 'i', 's', 0);
+                 INSERT INTO folders (id, account_id, imap_name, role, display_name)
+                 VALUES (1, 'a', 'INBOX', 'inbox', 'Inbox'), (2, 'a', 'Sent', 'sent', 'Sent'),
+                        (3, 'a', 'Drafts', 'drafts', 'Drafts');",
+            )?;
+            let who = |name: Option<&str>, addr: &str| Address {
+                name: name.map(Into::into),
+                addr: addr.into(),
+            };
+            let mut add = |folder_id, uid, date, to: Vec<Address>, cc: Vec<Address>, re: &str| {
+                let message = NewMessage {
+                    account_id: "a".into(),
+                    folder_id,
+                    uid,
+                    message_id: Some(format!("<{uid}@x.com>")),
+                    in_reply_to: (!re.is_empty()).then(|| re.to_string()),
+                    references: (!re.is_empty())
+                        .then(|| re.to_string())
+                        .into_iter()
+                        .collect(),
+                    subject: Some(format!("PO {}", if uid == 3 || uid == 4 { 1 } else { uid })),
+                    from_name: Some("Me".into()),
+                    from_addr: Some("me@x.com".into()),
+                    to_addrs: to,
+                    cc_addrs: cc,
+                    date,
+                    ..Default::default()
+                };
+                insert_message(conn, &message).unwrap().unwrap()
+            };
+            add(
+                2,
+                1,
+                10,
+                vec![who(Some("Kiya"), "kiya@x.com"), who(None, "b@x.com")],
+                vec![],
+                "",
+            );
+            add(2, 2, 20, vec![], vec![who(Some(" "), "c@x.com")], "");
+            // Another letter in the first conversation, to somebody else, and
+            // an answer in the inbox.
+            add(
+                2,
+                3,
+                30,
+                vec![who(Some("Hans"), "hans@x.com")],
+                vec![],
+                "<1@x.com>",
+            );
+            add(1, 4, 40, vec![who(None, "me@x.com")], vec![], "<1@x.com>");
+            add(3, 5, 50, vec![], vec![], "");
+            let (sort, all) = (ListSort::Newest, ListFilter::All);
+            let names = |rows: Vec<ThreadRow>| -> Vec<String> {
+                rows.iter().map(|r| r.participants.join("; ")).collect()
+            };
+            assert_eq!(
+                names(list_messages(conn, 2, 0, 9, sort, all)?),
+                ["Hans", "c@x.com", "Kiya; b@x.com"]
+            );
+            assert_eq!(
+                names(list_threads(conn, 2, 0, 9, sort, all)?),
+                ["Hans", "c@x.com"]
+            );
+            let unified = list_unified_messages(conn, Some("sent"), None, 0, 9, sort, all)?;
+            assert_eq!(names(unified), ["Hans", "c@x.com", "Kiya; b@x.com"]);
+            let unified = list_unified_threads(conn, Some("sent"), None, 0, 9, sort, all)?;
+            assert_eq!(names(unified), ["Hans", "c@x.com"]);
+            // To nobody yet, and mail that came in: as ever.
+            assert_eq!(names(list_messages(conn, 3, 0, 9, sort, all)?), [""]);
+            assert_eq!(names(list_messages(conn, 1, 0, 9, sort, all)?), [""]);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

@@ -104,6 +104,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // Still starting, or it cannot and is saying why: there is no
+            // window to bring up yet.
+            if app.try_state::<AppState>().is_none() {
+                return;
+            }
             // A protocol-activated toast click relaunches Skim with a
             // `skim://…` argument, forwarded here to the running instance.
             if let Some(uri) = args.iter().find(|a| a.starts_with(brand::URL_PREFIX)) {
@@ -536,11 +541,16 @@ fn open_database(data_dir: &std::path::Path) -> error::Result<db::Db> {
 
 /// The mail database cannot be opened: say so and end. The app used to
 /// vanish at launch without a word. The user's language is in that database,
-/// so the text comes in two.
+/// so the text comes in all those spoken at the factories.
 fn cannot_start(data_dir: &std::path::Path, error: &error::SkimError) -> ! {
     append_log(
         "skim-startup.log",
-        &format!("cannot open the database: {error}"),
+        &format!(
+            "v{} cannot open the database (version {}): {error}",
+            env!("CARGO_PKG_VERSION"),
+            db::version_of(&data_dir.join("skim.db"))
+                .map_or_else(|| "unknown".into(), |v| v.to_string()),
+        ),
     );
     let text = format!(
         "無法開啟這台電腦上的信件資料，所以不能啟動。\n\
@@ -549,20 +559,27 @@ fn cannot_start(data_dir: &std::path::Path, error: &error::SkimError) -> ! {
          The mail stored on this computer cannot be opened. Make sure the disk \
          is not full, restart the computer and try again. If that does not \
          help, show this to IT. Do not delete the folder below: your mail is \
-         in it.\n\n{}\n{error}",
+         in it.\n\n\
+         Email yang tersimpan di komputer ini tidak dapat dibuka. Pastikan disk \
+         tidak penuh, mulai ulang komputer, lalu coba lagi. Jika tetap tidak \
+         bisa, tunjukkan layar ini ke IT. Jangan hapus folder di bawah ini: \
+         semua email Anda ada di dalamnya.\n\n{}\n{error}",
         data_dir.display()
     );
     #[cfg(windows)]
     {
         use windows::core::HSTRING;
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+        };
         // SAFETY: both strings outlive the call; there is no owner window.
         unsafe {
             MessageBoxW(
                 None,
                 &HSTRING::from(text.as_str()),
                 &HSTRING::from(brand::NAME),
-                MB_OK | MB_ICONERROR,
+                // Started with the computer, it would come up behind the rest.
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
             );
         }
     }

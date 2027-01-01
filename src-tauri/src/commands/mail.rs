@@ -1060,6 +1060,8 @@ pub async fn export_mbox(
             "only downloaded and archive accounts can be exported",
         ));
     }
+    // From here on: an update must not restart the app under the folder picker.
+    let _exporting = crate::mail::export::Exporting::start();
     let dialog = app.dialog().file();
     let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_folder())
         .await

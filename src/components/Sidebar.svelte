@@ -163,7 +163,7 @@
   }
 
   const notSent = $derived(mail.unsent.filter((u) => !u.interrupted));
-  const cutShort = $derived(mail.unsent.filter((u) => u.interrupted));
+  const cutShort = $derived(mail.unsent.filter((u) => u.interrupted && !u.open));
 </script>
 
 {#snippet newFolderInput(depth: number)}
@@ -341,6 +341,7 @@
         onclick={() => void mail.openUnsent(true)}
         title={t("compose.interrupted_why") + (cutShort[0].subject ? ` · ${cutShort[0].subject}` : "")}
       >
+        <span class="warn-icon">✎</span>
         <span class="name">{t("compose.interrupted", { n })}</span>
       </button>
     {/if}
@@ -436,7 +437,7 @@
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <path d="M13.5 8a5.5 5.5 0 1 1-1.61-3.89M13.5 2.5V6H10" />
           </svg>
-          <span class="name">{t("update.restart")}</span>
+          <span class="name why">{updater.held ? t("update.after_export") : t("update.restart")}</span>
         </button>
       </div>
     {:else if updater.status === "installing"}

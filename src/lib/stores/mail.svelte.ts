@@ -745,9 +745,11 @@ export const mail = {
   get waitingSends() {
     return state.waitingSends;
   },
-  /** Open the oldest letter that could not be sent, or was cut short. */
+  /** Open the oldest letter that could not be sent, or was cut short — of
+   *  those that are not open already. */
   async openUnsent(interrupted = false) {
-    const first = state.unsent.find((u) => u.interrupted === interrupted);
+    const these = state.unsent.filter((u) => u.interrupted === interrupted);
+    const first = these.find((u) => !u.open) ?? these[0];
     if (first) await api.openComposeWindow(first.draftId).catch(() => {});
   },
   /** Stop trying to send the letter that waits, and open it. */

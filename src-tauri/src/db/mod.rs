@@ -64,6 +64,19 @@ pub struct Db {
     reader: Arc<Mutex<Connection>>,
 }
 
+/// How long a statement waits for another process.
+const BUSY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long opening waits for another process: after an update the Claude
+/// connector may be the one that is bringing a large database up to date.
+const OPENING: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The version of the database at `path`, when it can be read at all.
+pub fn version_of(path: &Path) -> Option<i64> {
+    let conn =
+        Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0)).ok()
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -92,11 +105,13 @@ impl Db {
     fn init(mut conn: Connection) -> Result<Self> {
         // First: it sets how long to wait for the Claude connector's process.
         Self::prepare(&conn)?;
+        conn.busy_timeout(OPENING)?;
         switch_to_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
 
         assert_fts5(&conn)?;
         migrate(&mut conn, MIGRATIONS)?;
+        conn.busy_timeout(BUSY)?;
 
         let conn = Arc::new(Mutex::new(conn));
         Ok(Self {
@@ -108,7 +123,7 @@ impl Db {
     /// The settings every connection to the database needs.
     fn prepare(conn: &Connection) -> Result<()> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY)?;
         Ok(())
     }
 
@@ -172,7 +187,7 @@ impl Db {
 /// passed over), so a second process opening the file just then is waited for
 /// here.
 fn switch_to_wal(conn: &Connection) -> rusqlite::Result<()> {
-    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let give_up = std::time::Instant::now() + OPENING;
     loop {
         match conn.pragma_update(None, "journal_mode", "WAL") {
             Err(e)
@@ -214,7 +229,8 @@ fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
             if now >= target {
                 continue;
             }
-            tx.execute_batch(sql)?;
+            tx.execute_batch(sql)
+                .map_err(|e| SkimError::other("db", format!("database step {target}: {e}")))?;
             tx.pragma_update(None, "user_version", target)?;
             tx.commit()?;
             tracing::info!(migration = target, "applied database migration");

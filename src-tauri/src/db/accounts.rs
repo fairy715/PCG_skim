@@ -110,16 +110,23 @@ pub fn update_servers(conn: &Connection, a: &Account) -> rusqlite::Result<()> {
     if a.provider == crate::mail::local_store::POP3 {
         // Another mailbox numbers its messages its own way: one that happens to
         // have a known id would pass for downloaded, and in time be removed.
-        crate::mail::pop3::ensure_schema(conn)?;
-        for table in ["pop3_seen", "pop3_failed"] {
-            conn.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE account_id = ?1 AND NOT EXISTS
-                       (SELECT 1 FROM accounts WHERE id = ?1 AND imap_host = ?2
-                          AND imap_port = ?3 AND imap_user IS ?4)"
-                ),
-                params![a.id, a.imap_host, a.imap_port, a.imap_user],
-            )?;
+        // The same one under a new address has them all, though, and would be
+        // downloaded again with what the user has deleted since. Which of the
+        // two it is shows when the next pass lists it.
+        if let Some(old) = get(conn, &a.id)? {
+            let name = |a: &Account| {
+                let user = a.login_user().to_lowercase();
+                let user = user.rsplit('\\').next().unwrap_or_default().to_string();
+                user.split('@').next().unwrap_or_default().to_string()
+            };
+            if name(&old) != name(a) {
+                crate::mail::pop3::forget_maildrop(conn, &a.id)?;
+            } else if !old.imap_host.eq_ignore_ascii_case(&a.imap_host)
+                || old.login_user() != a.login_user()
+            {
+                let key = crate::mail::pop3::moved_key(&a.id);
+                crate::db::queries::set_setting(conn, &key, "1")?;
+            }
         }
     }
     conn.execute(

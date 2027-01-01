@@ -9,6 +9,7 @@
 //! sent the message a second time.
 
 use crate::db::{bodies, drafts, follow_ups};
+use crate::error::{Result, SkimError};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -20,16 +21,66 @@ fn folder(data_dir: &Path) -> PathBuf {
     data_dir.join("sent")
 }
 
-/// Put `raw` where it is safe until it has been filed.
-pub fn keep(data_dir: &Path, raw: &[u8]) -> std::io::Result<PathBuf> {
+/// Send `raw` — once. A copy is on the disk before the server gets it, and is
+/// renamed when the server has taken it (which a full disk does not prevent).
+/// Should settling the rest fail then, or the app end, the next try finds it
+/// by `id`, the Message-ID given when the letter was queued, and sends nothing.
+/// Returns that copy; there is none where it could not be written.
+pub async fn once(
+    data_dir: &Path,
+    raw: &[u8],
+    id: Option<&str>,
+    send: impl std::future::Future<Output = Result<()>>,
+) -> Result<Option<PathBuf>> {
+    let name = id.map_or_else(
+        || uuid::Uuid::new_v4().simple().to_string(),
+        |id| {
+            let safe = |c: char| if c.is_ascii_alphanumeric() { c } else { '_' };
+            id.chars().map(safe).take(120).collect()
+        },
+    );
+    let taken = folder(data_dir).join(format!("{name}.sent.eml"));
+    if taken.exists() {
+        return Ok(Some(taken));
+    }
+    let path = folder(data_dir).join(format!("{name}.eml"));
+    let kept = keep(&path, raw);
+    if let Err(e) = &kept {
+        // No room: then there is none to note that it went out either.
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        ) {
+            return Err(SkimError::other("io", e.to_string()));
+        }
+        tracing::warn!(error = %e, "cannot keep a copy of sent mail");
+    }
+    if let Err(e) = send.await {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    if kept.is_err() {
+        return Ok(None);
+    }
+    Ok(Some(match std::fs::rename(&path, &taken) {
+        Ok(()) => taken,
+        Err(_) => path,
+    }))
+}
+
+/// Write `raw` to the disk, all of it or nothing.
+fn keep(path: &Path, raw: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let dir = folder(data_dir);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.eml", uuid::Uuid::new_v4().simple()));
-    let mut file = std::fs::File::create(&path)?;
-    file.write_all(raw)?;
-    file.sync_all()?;
-    Ok(path)
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::File::create(path)?;
+    let written = file.write_all(raw).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// The server took this message: settle everything that hangs on it, all or
@@ -72,16 +123,23 @@ pub struct Copy {
     pub message_id: Option<String>,
 }
 
-/// The copy an op is about; `None` when it is not there any more.
-pub fn copy_of(payload: &Value) -> Option<Copy> {
-    let path = PathBuf::from(payload["path"].as_str()?);
-    let raw = std::fs::read(&path).ok()?;
+/// The copy an op is about; `None` when it is not there any more. One that
+/// only cannot be read now (a virus scanner has it) is an error, to try again.
+pub fn copy_of(payload: &Value) -> Result<Option<Copy>> {
+    let Some(path) = payload["path"].as_str().map(PathBuf::from) else {
+        return Ok(None);
+    };
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     let message_id = payload["messageId"].as_str().map(str::to_string);
-    Some(Copy {
+    Ok(Some(Copy {
         path,
         raw,
         message_id,
-    })
+    }))
 }
 
 impl Copy {
@@ -89,6 +147,10 @@ impl Copy {
         let _ = std::fs::remove_file(self.path);
     }
 }
+
+/// How long a copy no op asks for is left alone: it may be of a letter that is
+/// on its way right now, or that went out and has yet to be settled.
+const LEFT_ALONE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
 
 /// Remove copies no op asks for: those of accounts that are gone.
 pub fn sweep(conn: &Connection, data_dir: &Path) -> rusqlite::Result<()> {
@@ -104,7 +166,11 @@ pub fn sweep(conn: &Connection, data_dir: &Path) -> rusqlite::Result<()> {
         .filter_map(|p| p["path"].as_str().map(PathBuf::from))
         .collect();
     for entry in entries.flatten() {
-        if !wanted.contains(&entry.path()) {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LEFT_ALONE));
+        if old && !wanted.contains(&entry.path()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -129,7 +195,8 @@ mod tests {
             let draft = drafts::create(conn, "a", "new", None, "ann@x.com", "Price", "Hi")?;
             bodies::enqueue_op(conn, "a", "send", &json!({ "draftId": draft.id }))?;
             let raw = b"Message-ID: <1@pci.co.id>\r\nSubject: Price\r\n\r\nHi";
-            let path = keep(&dir, raw).unwrap();
+            let path = folder(&dir).join("1.eml");
+            keep(&path, raw).unwrap();
             went_out(
                 conn,
                 "a",
@@ -140,28 +207,69 @@ mod tests {
             )?;
 
             assert!(drafts::get(conn, draft.id)?.is_none());
-            let (_, kind, payload, _) = bodies::next_op(conn, "a", true)?.expect("the copy");
+            let (_, kind, payload, _) = bodies::next_op(conn, "a", true, false)?.expect("the copy");
             assert_eq!(kind, FILE_SENT, "and the send is not there to go out again");
             assert!(!bodies::is_outgoing(&kind));
             let payload: Value = serde_json::from_str(&payload).unwrap();
             assert_eq!(payload["serverDraft"], "d@skim.local");
-            let copy = copy_of(&payload).expect("the message itself");
+            let copy = copy_of(&payload).unwrap().expect("the message itself");
             assert_eq!(copy.raw, raw);
             assert_eq!(copy.message_id.as_deref(), Some("1@pci.co.id"));
 
             // Only what nobody asks for is swept away.
-            let left_over = keep(&dir, b"x").unwrap();
+            let (new, old) = (folder(&dir).join("new.eml"), folder(&dir).join("old.eml"));
+            let long_ago = std::time::SystemTime::now() - 2 * LEFT_ALONE;
+            for file in [&new, &old] {
+                keep(file, b"x").unwrap();
+            }
+            for file in [&path, &old] {
+                let file = std::fs::File::options().write(true).open(file).unwrap();
+                file.set_modified(long_ago).unwrap();
+            }
             sweep(conn, &dir)?;
-            assert!(path.exists() && !left_over.exists());
+            assert!(path.exists() && new.exists() && !old.exists());
             copy.filed();
-            assert!(!path.exists() && copy_of(&payload).is_none());
+            assert!(!path.exists() && copy_of(&payload).unwrap().is_none());
 
             // An invitation's answer has no draft; a full disk no copy.
             went_out(conn, "b", raw, None, None, None)?;
-            assert!(bodies::next_op(conn, "b", false)?.is_none());
+            assert!(bodies::next_op(conn, "b", false, false)?.is_none());
             Ok(())
         })
         .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn what_the_server_took_is_not_sent_again_whatever_fails_after() {
+        let dir = std::env::temp_dir().join(format!("skim-once-{}", uuid::Uuid::new_v4()));
+        let times = std::cell::Cell::new(0);
+        let send = |works: bool| {
+            let times = &times;
+            async move {
+                times.set(times.get() + 1);
+                match works {
+                    true => Ok(()),
+                    false => Err(SkimError::other("network", "down")),
+                }
+            }
+        };
+        let files = || std::fs::read_dir(folder(&dir)).unwrap().count();
+        let id = Some("a.b@pci.co.id");
+        assert!(once(&dir, b"raw", id, send(false)).await.is_err());
+        assert_eq!((times.get(), files()), (1, 0), "nothing left behind");
+        let first = once(&dir, b"raw", id, send(true)).await.unwrap().unwrap();
+        // Settling failed, or the app ended: the same letter comes up again.
+        let again = once(&dir, b"raw", id, send(true)).await.unwrap().unwrap();
+        assert_eq!((times.get(), &again), (2, &first));
+        assert_eq!(std::fs::read(&first).unwrap(), b"raw");
+        // Another letter is another letter, and so is one without an id.
+        once(&dir, b"raw", Some("c@pci.co.id"), send(true))
+            .await
+            .unwrap();
+        once(&dir, b"raw", None, send(true)).await.unwrap();
+        once(&dir, b"raw", None, send(true)).await.unwrap();
+        assert_eq!(times.get(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

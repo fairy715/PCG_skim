@@ -349,6 +349,8 @@ pub struct Pass {
     pub initial_done: bool,
     /// Messages removed from the server because their kept days were up.
     pub removed: usize,
+    /// Messages dealt with: stored, or recognised as being here already.
+    pub done: usize,
 }
 
 /// A pass that failed part-way. What it stored before the failure is kept.
@@ -456,6 +458,39 @@ struct LocalState {
     /// Entries given up on that the inbox does not mention yet.
     notices: HashSet<String>,
     locale: String,
+    /// The server has a new address: see [`same_maildrop`].
+    moved: bool,
+}
+
+/// Set while an account has a new server address that was not listed yet.
+pub(crate) fn moved_key(account_id: &str) -> String {
+    format!("pop3_moved:{account_id}")
+}
+
+/// Forget what was downloaded from the maildrop and what could not be.
+pub(crate) fn forget_maildrop(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+) -> rusqlite::Result<()> {
+    ensure_schema(conn)?;
+    for table in ["pop3_seen", "pop3_failed"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE account_id = ?1"),
+            [account_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether a maildrop behind a new address is the one these ids are from: it
+/// has most of its mail in common with them. Short ids prove nothing; some
+/// servers just count, and then any two maildrops share them.
+fn same_maildrop(listing: &[pop3_client::Listing], seen: &HashSet<String>) -> bool {
+    let known = listing
+        .iter()
+        .filter(|entry| entry.uidl.len() >= 12 && seen.contains(&entry.uidl))
+        .count();
+    known * 2 >= listing.len()
 }
 
 /// Where the account's mail goes locally, whether its first full download is
@@ -509,6 +544,7 @@ async fn local_state(db: &Db, account_id: &str) -> Result<LocalState> {
             failed,
             notices,
             locale: crate::db::queries::get_setting(conn, "locale")?.unwrap_or_default(),
+            moved: crate::db::queries::get_setting(conn, &moved_key(&account_id))?.is_some(),
         })
     })
     .await
@@ -550,12 +586,13 @@ async fn signed_in_pass<S: pop3_client::Stream>(
     let LocalState {
         inbox,
         initial_done,
-        seen,
-        expired,
+        mut seen,
+        mut expired,
         keep_none,
-        failed,
-        notices,
+        mut failed,
+        mut notices,
         locale,
+        moved,
     } = state;
     let partial = |stored: Vec<i64>, error| PartialPass {
         inbox,
@@ -570,6 +607,27 @@ async fn signed_in_pass<S: pop3_client::Stream>(
             return Err(partial(Vec::new(), e));
         }
     };
+    if moved && !listing.is_empty() {
+        let same = same_maildrop(&listing, &seen);
+        let id = account.id.clone();
+        let settled = db
+            .call(move |conn| {
+                if !same {
+                    forget_maildrop(conn, &id)?;
+                }
+                conn.execute("DELETE FROM settings WHERE key = ?1", [moved_key(&id)])
+                    .map(|_| ())
+            })
+            .await;
+        if let Err(e) = settled {
+            session.quit().await;
+            return Err(partial(Vec::new(), e));
+        }
+        if !same {
+            (seen, expired, notices) = Default::default();
+            failed = Default::default();
+        }
+    }
     let (todo, more) = plan_batch(&listing, &seen, &failed, batch);
     let stale = stale_ids(&listing, &seen);
     let total = todo.len();
@@ -577,6 +635,7 @@ async fn signed_in_pass<S: pop3_client::Stream>(
     let mut stored = Vec::new();
     // Message numbers this pass stored safely here.
     let mut fetched = Vec::new();
+    let mut dealt_with = 0;
     let mut failure = None;
     for (done, entry) in todo.into_iter().enumerate() {
         let raw = match session.retr(entry.number).await {
@@ -625,6 +684,7 @@ async fn signed_in_pass<S: pop3_client::Stream>(
             .await;
         match outcome {
             Ok(Ok((pk, new, incomplete))) => {
+                dealt_with += 1;
                 if new && pk != 0 {
                     stored.push(pk);
                 }
@@ -658,6 +718,7 @@ async fn signed_in_pass<S: pop3_client::Stream>(
                 more: true,
                 initial_done,
                 removed: 0,
+                done: dealt_with,
             });
         }
     }
@@ -754,6 +815,7 @@ async fn signed_in_pass<S: pop3_client::Stream>(
         more,
         initial_done,
         removed,
+        done: dealt_with,
     })
 }
 
@@ -828,9 +890,9 @@ impl Engine {
         let again = match self.download().await {
             Ok(pass) => {
                 self.emit_status("idle", None);
-                // `stored` guards against spinning on a maildrop whose entries
+                // `done` guards against spinning on a maildrop whose entries
                 // can never be stored: no progress, no immediate retry.
-                pass.more && !pass.stored.is_empty()
+                pass.more && pass.done > 0
             }
             Err(e) => {
                 tracing::warn!(error = %e, "POP3 sync failed");
@@ -849,11 +911,14 @@ impl Engine {
         // The server mail goes out through could not be reached: whatever
         // needs it waits for the next drain, and only that.
         let mut held_up = false;
+        // The same for what is about the mailbox: it keeps its order, so none
+        // of it may pass one that failed.
+        let mut stuck = false;
         while !self.stopping.load(Ordering::Relaxed) {
             let account_id = self.account.id.clone();
             let next = match self
                 .db
-                .call(move |conn| bodies::next_op(conn, &account_id, held_up))
+                .call(move |conn| bodies::next_op(conn, &account_id, held_up, stuck))
                 .await
             {
                 Ok(v) => v,
@@ -888,10 +953,8 @@ impl Engine {
                     }
                     let Some(allowed) = bodies::allowed_failures(e.code()) else {
                         // Transient — leave it queued and retry on the next drain.
-                        if outgoing {
-                            continue;
-                        }
-                        break;
+                        stuck |= !outgoing;
+                        continue;
                     };
                     if attempts + 1 >= allowed {
                         let _ = self.finish_op(op_id, Err(e.to_string())).await;
@@ -905,9 +968,10 @@ impl Engine {
                             .call(move |conn| bodies::count_failure(conn, op_id))
                             .await;
                         // Uncounted, it would be tried again without end.
-                        if !outgoing || counted.is_err() {
+                        if counted.is_err() {
                             break;
                         }
+                        stuck |= !outgoing;
                     }
                 }
             }
@@ -955,10 +1019,12 @@ impl Engine {
     }
 
     /// The server took a message: see [`sent`].
-    async fn went_out(&self, raw: Vec<u8>, draft: Option<crate::db::drafts::Draft>) -> Result<()> {
-        let copy = sent::keep(&self.data_dir, &raw)
-            .inspect_err(|e| tracing::warn!(error = %e, "cannot keep a copy of sent mail"))
-            .ok();
+    async fn went_out(
+        &self,
+        raw: Vec<u8>,
+        copy: Option<std::path::PathBuf>,
+        draft: Option<crate::db::drafts::Draft>,
+    ) -> Result<()> {
         let account_id = self.account.id.clone();
         let data_dir = self.data_dir.clone();
         let left = self
@@ -987,7 +1053,7 @@ impl Engine {
 
     /// Put the copy of a sent message in the local Sent folder.
     async fn execute_file_sent(&self, payload: &serde_json::Value) -> Result<()> {
-        let Some(copy) = sent::copy_of(payload) else {
+        let Some(copy) = sent::copy_of(payload)? else {
             return Ok(());
         };
         let account_id = self.account.id.clone();
@@ -1040,8 +1106,9 @@ impl Engine {
             payload["messageId"].as_str(),
             false,
         )?;
-        self.smtp_send(&raw).await?;
-        self.went_out(raw, Some(draft)).await?;
+        let (dir, id) = (self.data_dir.clone(), payload["messageId"].as_str());
+        let copy = sent::once(&dir, &raw, id, self.smtp_send(&raw)).await?;
+        self.went_out(raw, copy, Some(draft)).await?;
         let _ = self.app.emit("drafts:updated", json!({}));
         let _ = self.app.emit("mail:sent", json!({ "draftId": draft_id }));
         Ok(())
@@ -1137,8 +1204,9 @@ impl Engine {
             return Ok(());
         }
         let raw = smtp::build_calendar_reply(&self.account, to, subject, text_body, ics)?;
-        self.smtp_send(&raw).await?;
-        self.went_out(raw, None).await
+        let dir = self.data_dir.clone();
+        let copy = sent::once(&dir, &raw, None, self.smtp_send(&raw)).await?;
+        self.went_out(raw, copy, None).await
     }
 
     async fn execute_unsubscribe(&mut self, payload: &serde_json::Value) -> Result<()> {
@@ -1492,22 +1560,74 @@ mod tests {
         let pass = run(99).await;
         assert_eq!((pass.stored.len(), pass.more), (2, false));
 
-        // The same mailbox behind another name: its ids are forgotten.
+        // Another address, and ids too short to tell by whether the mailbox is
+        // the same: they are forgotten, and the mail is known by itself.
         let renamed = Account {
             imap_host: "mail.example.com".into(),
             ..account.clone()
         };
         db.with(|conn| db_accounts::update_servers(conn, &renamed))
             .unwrap();
-        assert!(local_state(&db, "acc").await.unwrap().seen.is_empty());
+        assert!(local_state(&db, "acc").await.unwrap().moved);
         let pass = run(99).await;
         assert!(pass.stored.is_empty(), "all of it is here");
+        assert_eq!(pass.done, 3, "which is progress");
+        assert!(!local_state(&db, "acc").await.unwrap().moved);
         let state = local_state(&db, "acc").await.unwrap();
         assert_eq!(state.seen.len(), 3);
         // Saving the same settings forgets nothing.
         db.with(|conn| db_accounts::update_servers(conn, &renamed))
             .unwrap();
         assert_eq!(local_state(&db, "acc").await.unwrap().seen.len(), 3);
+        assert!(deleted.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_new_address_does_not_bring_deleted_mail_back() {
+        let (db, account) = mailbox();
+        let dir = std::env::temp_dir().join(format!("skim-moved-{}", uuid::Uuid::new_v4()));
+        let deleted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ids = ["0000000165a1f2c3", "0000000265a1f2c3", "0000000365a1f2c3"];
+        let run = |ids: [&'static str; 3]| {
+            let (db, dir, account) = (db.clone(), dir.clone(), account.clone());
+            let session = session(&ids.map(|id| (id, Drop::Fine)), &deleted);
+            async move {
+                let state = local_state(&db, "acc").await.unwrap();
+                signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| true)
+                    .await
+                    .unwrap()
+                    .stored
+                    .len()
+            }
+        };
+        let change = |port: u16, host: &str, user: &str| {
+            let to = Account {
+                imap_host: host.into(),
+                imap_port: port,
+                imap_user: Some(user.into()),
+                ..account.clone()
+            };
+            db.with(|conn| db_accounts::update_servers(conn, &to))
+                .unwrap();
+        };
+        assert_eq!(run(ids).await, 3);
+        db.with(|conn| conn.execute("DELETE FROM messages", []))
+            .unwrap();
+        for (port, host, user) in [
+            (110, "pop.example.com", "me@example.com"),
+            (995, "mail.example.com", "me@example.com"),
+            (995, "mail.example.com", "me"),
+        ] {
+            change(port, host, user);
+            assert_eq!(run(ids).await, 0, "{host}:{port} {user}");
+        }
+        // Another mailbox there, and another person's.
+        change(995, "other.example.com", "me");
+        let others = ["00000001700000aa", "00000002700000aa", "00000003700000aa"];
+        assert_eq!(run(others).await, 3);
+        change(995, "other.example.com", "ann");
+        assert!(local_state(&db, "acc").await.unwrap().seen.is_empty());
         assert!(deleted.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

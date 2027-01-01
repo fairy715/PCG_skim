@@ -617,7 +617,7 @@ mod tests {
             // could not be sent comes before it.
             super::set_edited(conn, written)?;
             assert_eq!(super::unsent(conn)?.len(), 1);
-            let op = bodies::next_op(conn, "a", false)?.unwrap().0;
+            let op = bodies::next_op(conn, "a", false, false)?.unwrap().0;
             bodies::fail_op(conn, op, "550 no")?;
             let subjects: Vec<_> = super::unsent(conn)?
                 .into_iter()

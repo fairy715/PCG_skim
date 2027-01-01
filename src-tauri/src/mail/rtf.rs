@@ -18,6 +18,11 @@ Times New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \
 const WINDOW: usize = 4096;
 /// More rich text than this is not a letter.
 const MAX_RTF: usize = 32 * 1024 * 1024;
+/// Word goes a few dozen groups deep. Each one is remembered until it ends,
+/// and a document of nothing but `{` would take a gigabyte.
+const MAX_GROUPS: usize = 1_000;
+/// Nor is this much text: a novel has less.
+const MAX_TEXT: usize = 2 * 1024 * 1024;
 
 /// The words of a compressed rich-text body, or `None` when there are none or
 /// it is not one.
@@ -102,7 +107,7 @@ fn to_text(rtf: &[u8]) -> String {
     let mut pages: std::collections::HashMap<i32, u32> = Default::default();
     let mut skip = 0usize;
     let mut i = 0;
-    while i < rtf.len() {
+    while i < rtf.len() && out.len() < MAX_TEXT {
         let byte = rtf[i];
         i += 1;
         let page = |group: &Group, pages: &std::collections::HashMap<i32, u32>, ansi: u32| {
@@ -110,6 +115,9 @@ fn to_text(rtf: &[u8]) -> String {
         };
         match byte {
             b'{' => {
+                if groups.len() >= MAX_GROUPS {
+                    break;
+                }
                 groups.push(here);
                 skip = 0;
             }
@@ -236,6 +244,10 @@ struct Text {
 }
 
 impl Text {
+    /// How long it is so far, nearly.
+    fn len(&self) -> usize {
+        self.done.len() + self.bytes.len() + self.units.len()
+    }
     fn byte(&mut self, byte: u8, page: u32) {
         if !self.units.is_empty() || page != self.page {
             self.settle();
@@ -365,6 +377,8 @@ mod tests {
             data[8..12].copy_from_slice(b"LZFu");
             let _ = text_of_compressed(&data);
         }
+        let long = format!("{{\\rtf1 {}", "x".repeat(MAX_TEXT + 9));
+        assert!(to_text(long.as_bytes()).len() <= MAX_TEXT);
         let deep = "{".repeat(200_000) + r"\bin999999999 \u99999999 \uc-5 \f-1 \'zz \";
         let _ = to_text(deep.as_bytes());
     }

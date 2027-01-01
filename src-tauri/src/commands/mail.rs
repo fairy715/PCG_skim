@@ -555,6 +555,23 @@ pub fn open_thread_in_main(
     Ok(())
 }
 
+/// Deleting what is in the trash is for good. That is only meant when all of
+/// it is there: in a conversation that is being thrown away, what went before
+/// stays where it is.
+fn spare_the_trash(conn: &rusqlite::Connection, ids: Vec<i64>) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
+         WHERE m.id = ?1 AND f.role = 'trash'",
+    )?;
+    let mut others = Vec::new();
+    for id in &ids {
+        if !stmt.exists([id])? {
+            others.push(*id);
+        }
+    }
+    Ok(if others.is_empty() { ids } else { others })
+}
+
 /// Optimistic mutation + queued server op, shared by all flag/move actions.
 /// The database half of [`queue_op`]: apply the change locally and queue it for
 /// the server. Returns the accounts whose op queue now has work. Also used by
@@ -568,6 +585,13 @@ pub(crate) async fn queue_op_in_db(
     extra: serde_json::Value,
     local: impl FnOnce(&mut rusqlite::Connection, &[i64]) -> rusqlite::Result<()> + Send + 'static,
 ) -> Result<Vec<String>> {
+    let message_ids = match kind {
+        "delete" => {
+            db.call(move |conn| spare_the_trash(conn, message_ids))
+                .await?
+        }
+        _ => message_ids,
+    };
     // Local-only accounts (POP3) have no server to move mail on: their messages
     // are relocated right here, and only what is left goes down the IMAP path.
     let message_ids =
@@ -583,6 +607,7 @@ pub(crate) async fn queue_op_in_db(
                     "imapName": g.imap_name,
                     "folderId": g.folder_id,
                     "uids": g.uids,
+                    "uidvalidity": g.uidvalidity,
                 });
                 if let Some(obj) = payload.as_object_mut() {
                     if let Some(extra_obj) = extra.as_object() {

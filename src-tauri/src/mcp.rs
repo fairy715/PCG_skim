@@ -909,7 +909,7 @@ fn off_limits(
             .optional()?;
         let role = known
             .flatten()
-            .or_else(|| crate::mail::sync::detect_role(folder, ""))
+            .or_else(|| crate::mail::sync::detect_role(folder, Some(&delimiter)))
             .or_else(|| crate::mail::sync::localized_role(folder, Some(&delimiter)));
         if let Some(role) = role {
             if matches!(role.as_str(), "trash" | "junk" | "drafts" | "sent") {

@@ -350,15 +350,15 @@ fn excerpt(body: &str, terms: &[Vec<char>]) -> Option<String> {
 /// Message ids of a thread — used by keyboard shortcuts that act on the
 /// selected list row without loading the full thread detail.
 #[tauri::command]
-pub async fn thread_message_ids(state: State<'_, AppState>, thread_id: i64) -> Result<Vec<i64>> {
+pub async fn thread_message_ids(
+    state: State<'_, AppState>,
+    thread_id: i64,
+    in_trash: bool,
+) -> Result<Vec<i64>> {
     state
         .db
         .read("thread_message_ids", move |conn| {
-            let mut stmt = conn.prepare_cached("SELECT id FROM messages WHERE thread_id = ?1")?;
-            let rows = stmt
-                .query_map(rusqlite::params![thread_id], |r| r.get(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            Ok(rows)
+            message_ids_for_threads(conn, &[thread_id], in_trash)
         })
         .await
 }
@@ -370,19 +370,24 @@ pub async fn thread_message_ids(state: State<'_, AppState>, thread_id: i64) -> R
 pub async fn thread_message_ids_bulk(
     state: State<'_, AppState>,
     thread_ids: Vec<i64>,
+    in_trash: bool,
 ) -> Result<Vec<i64>> {
     state
         .db
         .read("thread_message_ids_bulk", move |conn| {
-            message_ids_for_threads(conn, &thread_ids)
+            message_ids_for_threads(conn, &thread_ids, in_trash)
         })
         .await
 }
 
-/// Split out from the command so it can be tested against a seeded database.
+/// The messages a conversation stands for in the list it is shown in. In the
+/// trash that is what is in the trash; everywhere else it is the rest: what
+/// was thrown away earlier is not archived along, nor thrown away twice, which
+/// is for good. (Found by a search, a conversation may have nothing else.)
 fn message_ids_for_threads(
     conn: &rusqlite::Connection,
     thread_ids: &[i64],
+    in_trash: bool,
 ) -> rusqlite::Result<Vec<i64>> {
     if thread_ids.is_empty() {
         return Ok(Vec::new());
@@ -391,12 +396,19 @@ fn message_ids_for_threads(
     // statement cache entry — stays the same whatever the count.
     let ids = serde_json::json!(thread_ids).to_string();
     let mut stmt = conn.prepare_cached(
-        "SELECT m.id FROM messages m JOIN json_each(?1) j ON j.value = m.thread_id",
+        "SELECT m.id, COALESCE(f.role, '') = 'trash'
+         FROM messages m JOIN json_each(?1) j ON j.value = m.thread_id
+         JOIN folders f ON f.id = m.folder_id",
     )?;
-    let rows = stmt
-        .query_map(rusqlite::params![ids], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    let all = stmt
+        .query_map(rusqlite::params![ids], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, bool)>>>()?;
+    let of = |trashed: bool| -> Vec<i64> {
+        let these = all.iter().filter(|(_, t)| *t == trashed);
+        these.map(|(id, _)| *id).collect()
+    };
+    let here = of(in_trash);
+    Ok(if here.is_empty() { of(!in_trash) } else { here })
 }
 
 #[cfg(test)]
@@ -448,7 +460,7 @@ mod thread_id_tests {
                 rusqlite::params![threads[0], ids[1]],
             )?;
 
-            let mut got = message_ids_for_threads(conn, &[threads[0], threads[2]])?;
+            let mut got = message_ids_for_threads(conn, &[threads[0], threads[2]], false)?;
             got.sort_unstable();
             // Both messages of the first thread, plus the single-message one —
             // and nothing from the thread that was never named.
@@ -456,10 +468,23 @@ mod thread_id_tests {
             want.sort_unstable();
             assert_eq!(got, want);
 
+            // One thrown away earlier is not part of the conversation in the
+            // inbox, and is all of it in the trash.
+            conn.execute_batch(
+                "INSERT INTO folders (account_id, imap_name, role, display_name)
+                 VALUES ('a1', 'Trash', 'trash', 'Trash');
+                 UPDATE messages SET folder_id = (SELECT id FROM folders WHERE role = 'trash')
+                  WHERE uid = 2;",
+            )?;
+            assert_eq!(message_ids_for_threads(conn, &[threads[0]], false)?, [ids[0]]);
+            assert_eq!(message_ids_for_threads(conn, &[threads[0]], true)?, [ids[1]]);
+            conn.execute("UPDATE messages SET folder_id = (SELECT id FROM folders WHERE role = 'trash')", [])?;
+            assert_eq!(message_ids_for_threads(conn, &[threads[0]], false)?.len(), 2);
+
             // No threads means no query and no ids — not "everything".
-            assert!(message_ids_for_threads(conn, &[])?.is_empty());
+            assert!(message_ids_for_threads(conn, &[], false)?.is_empty());
             // An id that matches no thread contributes nothing.
-            assert!(message_ids_for_threads(conn, &[999_999])?.is_empty());
+            assert!(message_ids_for_threads(conn, &[999_999], false)?.is_empty());
             Ok(())
         })
         .unwrap();

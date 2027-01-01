@@ -309,6 +309,8 @@ struct Engine {
     data_dir: PathBuf,
     session: Option<imap_client::Session>,
     selected: Option<String>,
+    /// What the server said the numbers in `selected` are good for.
+    validity: Option<i64>,
     // Shared between the sync and body-fetch connections so they never refresh
     // (and, for Microsoft, rotate) the stored OAuth token concurrently.
     oauth_token: Arc<Mutex<Option<(String, i64)>>>,
@@ -433,6 +435,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
             data_dir: data_dir.clone(),
             session: None,
             selected: None,
+            validity: None,
             reconciled: Default::default(),
             oauth_token: oauth.clone(),
             last_ok: std::time::Instant::now(),
@@ -549,6 +552,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
             data_dir,
             session: None,
             selected: None,
+            validity: None,
             reconciled: Default::default(),
             oauth_token: oauth,
             last_ok: std::time::Instant::now(),
@@ -1110,10 +1114,11 @@ impl Engine {
             return Ok(());
         }
         let session = self.session().await?;
-        session
+        let mailbox = session
             .select(imap_name)
             .await
             .map_err(|e| select_err(imap_name, e))?;
+        self.validity = mailbox.uid_validity.map(i64::from);
         self.selected = Some(imap_name.to_string());
         Ok(())
     }
@@ -1556,6 +1561,7 @@ impl Engine {
         self.selected = Some(imap_name.to_string());
 
         let told = mailbox.uid_validity.map(i64::from);
+        self.validity = told;
         let exists = mailbox.exists;
 
         let db = self.db.clone();
@@ -2280,8 +2286,18 @@ impl Engine {
                         }
                         Some(allowed) => {
                             if attempts + 1 >= allowed {
-                                let given_up = self.finish_op(op_id, Err(bodies::last_words(&e)));
-                                if given_up.await.is_err() {
+                                let why = bodies::last_words(&e);
+                                let moving =
+                                    matches!(kind.as_str(), "delete" | "archive" | "junk" | "move");
+                                let given_up = match moving {
+                                    true => {
+                                        self.db
+                                            .call(move |conn| bodies::fail_move(conn, op_id, &why))
+                                            .await
+                                    }
+                                    false => self.finish_op(op_id, Err(why)).await,
+                                };
+                                if given_up.is_err() {
                                     break;
                                 }
                                 crate::append_log(
@@ -2363,9 +2379,6 @@ impl Engine {
                                         .await;
                                     let _ = self.app.emit("folders:updated", json!({}));
                                 }
-                                if matches!(kind.as_str(), "delete" | "archive" | "junk" | "move") {
-                                    self.bring_back(&parsed).await;
-                                }
                                 let _ = self.app.emit(
                                     "ops:failed",
                                     json!({
@@ -2383,7 +2396,12 @@ impl Engine {
                                 if counted.is_err() {
                                     break;
                                 }
-                                stuck |= !outgoing;
+                                // These two wait by themselves, out of the way.
+                                stuck |= !outgoing
+                                    && !matches!(
+                                        kind.as_str(),
+                                        sent::FILE_SENT | bodies::BRING_BACK
+                                    );
                             }
                         }
                     }
@@ -2412,24 +2430,14 @@ impl Engine {
     /// Mail that could not be moved is still where it was on the server, but
     /// its rows here went when the user asked, and a sync only looks for newer
     /// mail. Fetch it again, so that it does not seem lost.
-    async fn bring_back(&mut self, payload: &serde_json::Value) {
-        let (Some(folder_id), Some(imap_name)) =
-            (payload["folderId"].as_i64(), payload["imapName"].as_str())
-        else {
-            return;
-        };
-        let uids = payload_uids(payload);
-        let fetched = async {
-            self.ensure_selected(imap_name).await?;
-            for set in uid_sets(&uids) {
-                self.fetch_headers(folder_id, &set, true, 0).await?;
-            }
-            Ok::<_, SkimError>(())
-        };
-        if let Err(e) = fetched.await {
-            tracing::warn!(error = %e, "cannot show mail again after a failed move");
-            self.reset_session();
+    async fn bring_back(&mut self, folder_id: i64, uids: &[u32]) -> Result<()> {
+        for set in uid_sets(uids) {
+            self.fetch_headers(folder_id, &set, true, 0).await?;
         }
+        let _ = self
+            .app
+            .emit("mail:updated", json!({ "folderId": folder_id }));
+        Ok(())
     }
 
     /// A letter is out, and could not be settled: in a minute, so that those
@@ -2502,10 +2510,26 @@ impl Engine {
             return Ok(Vec::new());
         }
         self.ensure_selected(&imap_name).await?;
+        // The numbers are another mailbox's: the server was changed, or has
+        // built it anew. They would stand for whatever mail has them now.
+        if let (Some(then), Some(now)) = (payload["uidvalidity"].as_i64(), self.validity) {
+            if then != 0 && then != now {
+                crate::append_log(
+                    "skim-ops.log",
+                    &format!("{kind} dropped: the server numbers its mail anew"),
+                );
+                return Ok(folder_id.into_iter().collect());
+            }
+        }
 
         let mut affected: Vec<i64> = folder_id.into_iter().collect();
 
         match kind {
+            bodies::BRING_BACK => {
+                if let Some(folder_id) = folder_id {
+                    self.bring_back(folder_id, &uids).await?;
+                }
+            }
             "set_flag" => {
                 let flag = match payload["flag"].as_str() {
                     Some("flagged") => "\\Flagged",
@@ -3120,7 +3144,8 @@ impl Engine {
             .call(move |conn| {
                 use rusqlite::OptionalExtension;
                 conn.query_row(
-                    "SELECT imap_name FROM folders WHERE account_id = ?1 AND role = ?2",
+                    "SELECT imap_name FROM folders WHERE account_id = ?1 AND role = ?2
+                     ORDER BY id LIMIT 1",
                     rusqlite::params![account_id, role_owned],
                     |r| r.get(0),
                 )
@@ -3502,11 +3527,18 @@ fn roles_of(
         .iter()
         .map(|(imap_name, attrs)| {
             let role = (!is_noselect(attrs))
-                .then(|| detect_role(imap_name, &attrs.join(" ").to_lowercase()))
+                .then(|| marked_role(imap_name, &attrs.join(" ").to_lowercase()))
                 .flatten();
             (imap_name.clone(), role)
         })
         .collect();
+    let marked: Vec<Option<String>> = listed.iter().map(|(_, role)| role.clone()).collect();
+    for (i, (imap_name, role)) in listed.iter_mut().enumerate() {
+        if role.is_none() && !is_noselect(&names[i].1) {
+            *role =
+                english_role(imap_name, delimiter).filter(|r| !marked.contains(&Some(r.clone())));
+        }
+    }
     for i in 0..listed.len() {
         if listed[i].1.is_some() || is_noselect(&names[i].1) {
             continue;
@@ -3524,15 +3556,7 @@ fn roles_of(
 /// right below the inbox: `客戶A/封存` is the user's own, and a folder taken
 /// for the trash is one where deleting is for good.
 pub(crate) fn localized_role(imap_name: &str, delimiter: Option<&str>) -> Option<String> {
-    let inside = delimiter
-        .filter(|d| !d.is_empty())
-        .and_then(|d| imap_name.split_once(d));
-    let name = match inside {
-        Some((top, rest)) if top.eq_ignore_ascii_case("INBOX") => rest,
-        Some(_) => return None,
-        None => imap_name,
-    };
-    let name = decode_imap_utf7(name);
+    let name = decode_imap_utf7(system_name(imap_name, delimiter)?);
     let role = match name.trim().to_lowercase().as_str() {
         "寄件備份" | "寄件匣" | "已傳送" | "已傳送的郵件" | "已寄出" | "已发送" | "已发送邮件"
         | "terkirim" | "item terkirim" | "pesan terkirim" | "email terkirim" | "surat terkirim" => {
@@ -3556,7 +3580,32 @@ pub(crate) fn localized_role(imap_name: &str, delimiter: Option<&str>) -> Option
     Some(role.into())
 }
 
-pub(crate) fn detect_role(imap_name: &str, attrs_lower: &str) -> Option<String> {
+/// The name of a mailbox that stands where a system folder does: at the top,
+/// right below the inbox, or in Gmail's own corner.
+fn system_name<'a>(imap_name: &'a str, delimiter: Option<&str>) -> Option<&'a str> {
+    let inside = delimiter
+        .filter(|d| !d.is_empty())
+        .and_then(|d| imap_name.split_once(d));
+    match inside {
+        Some((top, rest))
+            if ["INBOX", "[Gmail]", "[Google Mail]"]
+                .iter()
+                .any(|known| top.eq_ignore_ascii_case(known)) =>
+        {
+            Some(rest)
+        }
+        Some(_) => None,
+        None => Some(imap_name),
+    }
+}
+
+/// The role a mailbox has by what the server says, or else by its name.
+pub(crate) fn detect_role(imap_name: &str, delimiter: Option<&str>) -> Option<String> {
+    marked_role(imap_name, "").or_else(|| english_role(imap_name, delimiter))
+}
+
+/// The role the server gives a mailbox (RFC 6154).
+fn marked_role(imap_name: &str, attrs_lower: &str) -> Option<String> {
     if imap_name.eq_ignore_ascii_case("INBOX") {
         return Some("inbox".into());
     }
@@ -3581,12 +3630,12 @@ pub(crate) fn detect_role(imap_name: &str, attrs_lower: &str) -> Option<String> 
     } else {
         None
     };
-    if let Some(role) = by_attr {
-        return Some(role.to_string());
-    }
+    by_attr.map(str::to_string)
+}
 
-    let last = imap_name.rsplit(['/', '.']).next().unwrap_or(imap_name);
-    let l = last.to_lowercase();
+/// The role a mailbox has by its English name.
+fn english_role(imap_name: &str, delimiter: Option<&str>) -> Option<String> {
+    let l = system_name(imap_name, delimiter)?.to_lowercase();
     let role = match l.as_str() {
         "sent" | "sent items" | "sent messages" | "sent mail" => "sent",
         "drafts" | "draft" => "drafts",
@@ -4276,7 +4325,7 @@ mod create_mailbox_tests {
 
 #[cfg(test)]
 mod fetch_queue_tests {
-    use super::{encode_imap_utf7, localized_role, roles_of};
+    use super::{detect_role, encode_imap_utf7, localized_role, roles_of};
     use super::{FetchQueue, SyncCommand};
     use tokio::sync::{mpsc, oneshot};
 
@@ -4418,6 +4467,25 @@ mod fetch_queue_tests {
         assert_eq!(role("合約/草稿", Some("/")), None);
         assert_eq!(role("INBOX/草稿", Some("/")).as_deref(), Some("drafts"));
         assert_eq!(role("草稿", None).as_deref(), Some("drafts"));
+        // The same for names in English; and the server knows best.
+        assert_eq!(
+            roles(&[
+                ("2025.Archive", ""),
+                ("Archive", ""),
+                ("INBOX.Trash", ""),
+                ("Clients.Trash", "")
+            ]),
+            ["", "archive", "trash", ""]
+        );
+        assert_eq!(
+            roles(&[("Deleted Items", ""), ("Bin", "\\Trash"), ("Sent", "")]),
+            ["", "trash", "sent"]
+        );
+        assert_eq!(
+            detect_role("[Gmail]/Trash", Some("/")).as_deref(),
+            Some("trash")
+        );
+        assert_eq!(detect_role("PT. Archive", Some("/")), None);
     }
 
     #[test]

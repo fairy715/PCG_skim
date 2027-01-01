@@ -246,19 +246,21 @@
     }
     const thread = mail.selectedThread;
     if (!thread) return;
-    const ids = await api.threadMessageIds(thread.id);
+    const h = mail.highlighted;
+    if (!h) return;
+    const ids = await mail.idsOf(h);
     if (ids.length === 0) return;
     switch (action) {
       case "archive":
-        mail.removeThreadFromList(thread.id);
+        mail.dropHighlighted(h);
         void api.archiveMessages(ids);
         break;
       case "delete":
-        mail.removeThreadFromList(thread.id);
+        mail.dropHighlighted(h);
         void api.deleteMessages(ids);
         break;
       case "spam":
-        mail.removeThreadFromList(thread.id);
+        mail.dropHighlighted(h);
         void api.reportSpam(ids);
         break;
       case "star":
@@ -283,9 +285,11 @@
     }
     const thread = mail.selectedThread;
     if (!thread) return;
-    const ids = await api.threadMessageIds(thread.id);
+    const h = mail.highlighted;
+    if (!h) return;
+    const ids = await mail.idsOf(h);
     if (ids.length === 0) return;
-    ui.openMove({ rowKeys: mail.rowKeysForThread(thread.id), messageIds: ids });
+    ui.openMove({ rowKeys: mail.rowsOf(h), messageIds: ids });
   }
 
   async function replyToSelected(mode: "reply" | "reply_all" | "forward" = "reply") {
@@ -293,7 +297,7 @@
     if (!thread) return;
     const detail = await api.getThread(thread.id);
     const latest = detail.messages[detail.messages.length - 1];
-    const draft = await api.getReplyTemplate(latest.id, mode);
+    const draft = await api.getReplyTemplate(mail.selectedMessageId ?? latest.id, mode);
     await api.openComposeWindow(draft.id);
   }
 

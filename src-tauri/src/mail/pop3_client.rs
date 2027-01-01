@@ -339,7 +339,14 @@ impl<S: Stream> Pop3<S> {
     /// Download one message in full.
     pub async fn retr(&mut self, number: u32) -> Result<Vec<u8>> {
         self.send(&format!("RETR {number}")).await?;
-        self.read_status_within(RETR_REPLY_TIMEOUT).await?;
+        // A plain "no" is not about this message as long as it may be the
+        // server's own trouble.
+        self.read_status_within(RETR_REPLY_TIMEOUT)
+            .await
+            .map_err(|e| match e.code() {
+                "pop3" => SkimError::other("pop3_refused", e.to_string()),
+                _ => e,
+            })?;
         self.read_multiline(MAX_MESSAGE_BYTES, RETR_DEADLINE).await
     }
 

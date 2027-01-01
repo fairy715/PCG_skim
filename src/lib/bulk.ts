@@ -21,7 +21,7 @@ async function messageIdsFor(rows: ThreadRow[]): Promise<number[]> {
   const ids = rows.filter((r) => r.messageId != null).map((r) => r.messageId as number);
   const threadIds = rows.filter((r) => r.messageId == null).map((r) => r.id);
   for (let i = 0; i < threadIds.length; i += CHUNK) {
-    ids.push(...(await api.threadMessageIdsBulk(threadIds.slice(i, i + CHUNK))));
+    ids.push(...(await api.threadMessageIdsBulk(threadIds.slice(i, i + CHUNK), mail.inTrash)));
   }
   return ids;
 }

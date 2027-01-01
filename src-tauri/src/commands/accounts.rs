@@ -611,17 +611,21 @@ pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> R
     secrets::delete(&secrets::mail_key(&account_id))?;
     secrets::delete(&crate::directory::password_key(&account_id))?;
     let id = account_id.clone();
+    let data_dir = state.data_dir.clone();
     state
         .db
         .call(move |conn| {
             let copies = crate::mail::sent::copies_of(conn, &id)?;
-            db_accounts::delete(conn, &id)?;
+            local_store::delete_account(conn, &data_dir, &id)?;
             copies
                 .iter()
                 .for_each(|copy| crate::mail::sent::remove(copy));
             Ok(())
         })
-        .await
+        .await?;
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || local_store::sweep_leftovers(&data_dir));
+    Ok(())
 }
 
 /// How many days a POP3 account keeps downloaded mail on the server; `None`

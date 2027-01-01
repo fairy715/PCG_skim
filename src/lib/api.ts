@@ -232,11 +232,11 @@ export const api = {
   /** Fetch a few results' bodies so their rows get an opening line; resolves when done. */
   prefetchSearchBodies: (messageIds: number[]) =>
     invoke<void>("prefetch_search_bodies", { messageIds }),
-  threadMessageIds: (threadId: number) =>
-    invoke<number[]>("thread_message_ids", { threadId }),
+  threadMessageIds: (threadId: number, inTrash: boolean) =>
+    invoke<number[]>("thread_message_ids", { threadId, inTrash }),
   /** Same, for many threads at once — one round trip for a bulk selection. */
-  threadMessageIdsBulk: (threadIds: number[]) =>
-    invoke<number[]>("thread_message_ids_bulk", { threadIds }),
+  threadMessageIdsBulk: (threadIds: number[], inTrash: boolean) =>
+    invoke<number[]>("thread_message_ids_bulk", { threadIds, inTrash }),
 
   // compose
   createDraft: (accountId?: string) =>

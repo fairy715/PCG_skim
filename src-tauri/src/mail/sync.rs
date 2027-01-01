@@ -118,7 +118,7 @@ impl SyncHandle {
     }
     pub fn stop(&self) {
         self.stopping
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = self.tx.send(SyncCommand::Stop);
         let _ = self.fetch_tx.send(SyncCommand::Stop);
     }
@@ -414,7 +414,7 @@ pub fn spawn(app: AppHandle, db: Db, account: Account, data_dir: PathBuf) -> Syn
     // One OAuth token cache, shared by every connection this account owns.
     let oauth: Arc<Mutex<Option<(String, i64)>>> = Arc::new(Mutex::new(None));
 
-    spawn_idle_watcher(account.clone(), tx.clone(), oauth.clone());
+    spawn_idle_watcher(account.clone(), tx.clone(), oauth.clone(), stopping.clone());
 
     // Dedicated connection for interactive body fetches. It only ever handles
     // FetchBody, on its own IMAP session, so opening a message stays instant
@@ -642,6 +642,18 @@ pub(crate) async fn resolve_credentials(
     } else {
         Ok(imap_client::Credentials::Password(secret))
     }
+}
+
+/// The credentials, unless the engine was told to stop before they were read:
+/// then they may be the ones for the server that takes this one's place.
+fn still_ours(
+    stopping: &std::sync::atomic::AtomicBool,
+    creds: imap_client::Credentials,
+) -> Result<imap_client::Credentials> {
+    if stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(SkimError::other("network", "the sync engine is stopping"));
+    }
+    Ok(creds)
 }
 
 /// Which OAuth issuer backs this account, derived from its provider. `auth_kind`
@@ -996,6 +1008,7 @@ impl Engine {
     {
         let account = self.account.clone();
         let cache = self.oauth_token.clone();
+        let stopping = self.stopping.clone();
         async move {
             // Hold the shared token cache only across the (possibly refreshing)
             // credential resolve, so the connections can't refresh at once.
@@ -1005,7 +1018,7 @@ impl Engine {
                 resolve_credentials(&account, &mut cache).await
             };
             let cred_ms = started.elapsed().as_millis();
-            let session = match creds {
+            let session = match creds.and_then(|creds| still_ours(&stopping, creds)) {
                 Ok(creds) => {
                     imap_client::login(
                         &account.imap_host,
@@ -2163,14 +2176,23 @@ impl Engine {
             let parsed: serde_json::Value = match serde_json::from_str(&payload) {
                 Ok(v) => v,
                 Err(_) => {
-                    let _ = self.finish_op(op_id, Err("unreadable".into())).await;
+                    if self
+                        .finish_op(op_id, Err("unreadable".into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                     continue;
                 }
             };
             match self.execute_op(&kind, &parsed).await {
                 Ok(folder_ids) => {
                     affected.extend(folder_ids);
-                    let _ = self.finish_op(op_id, Ok(())).await;
+                    // Still in the queue, it would come up again without end.
+                    if self.finish_op(op_id, Ok(())).await.is_err() {
+                        break;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(op = %kind, error = %e, "op failed");
@@ -2183,13 +2205,21 @@ impl Engine {
                             .db
                             .call(move |conn| bodies::note_held_up(conn, op_id, &e))
                             .await;
+                        let _ = self.app.emit("drafts:updated", json!({}));
                     }
-                    match bodies::allowed_failures(e.code()) {
+                    match bodies::allowed_failures(&kind, e.code()) {
                         // Transient — retry on the next drain.
                         None => stuck |= !outgoing,
                         Some(allowed) => {
                             if attempts + 1 >= allowed {
-                                let _ = self.finish_op(op_id, Err(e.to_string())).await;
+                                let given_up = self.finish_op(op_id, Err(bodies::last_words(&e)));
+                                if given_up.await.is_err() {
+                                    break;
+                                }
+                                crate::append_log(
+                                    "skim-ops.log",
+                                    &format!("{kind} given up on ({}): {e}", e.code()),
+                                );
                                 // A permanently failed RSVP must not keep showing
                                 // the optimistic "accepted" pill: drop the stored
                                 // answer so the card reverts on the next render.
@@ -2270,7 +2300,11 @@ impl Engine {
                                 }
                                 let _ = self.app.emit(
                                     "ops:failed",
-                                    json!({ "kind": kind, "message": e.to_string() }),
+                                    json!({
+                                    "kind": kind,
+                                    "message": e.to_string(),
+                                    "subject": parsed["subject"],
+                                    }),
                                 );
                             } else {
                                 let counted = self
@@ -2645,22 +2679,23 @@ impl Engine {
         let account_id = self.account.id.clone();
         self.db
             .call(move |conn| {
-                let to_file = copy.as_deref().filter(|_| !gmail);
                 let server_draft = server_draft.as_deref();
                 sent::went_out(
                     conn,
                     &account_id,
                     &raw,
-                    to_file,
+                    copy.as_deref(),
+                    gmail,
                     draft.as_ref(),
                     server_draft,
                 )?;
                 if let (true, Some(copy)) = (gmail, &copy) {
-                    let _ = std::fs::remove_file(copy);
+                    sent::remove(copy);
                 }
                 Ok(())
             })
             .await
+            .map_err(|e| SkimError::other(sent::SETTLING, e.to_string()))
     }
 
     /// Put the copy of a sent message in the Sent folder, and take its draft
@@ -2829,7 +2864,8 @@ impl Engine {
             return Ok(None);
         }
 
-        let raw = smtp::build_calendar_reply(&self.account, &to, &subject, &text_body, &ics)?;
+        let id = payload["messageId"].as_str();
+        let raw = smtp::build_calendar_reply(&self.account, &to, &subject, &text_body, &ics, id)?;
 
         let creds = {
             let cache = self.oauth_token.clone();
@@ -2837,7 +2873,7 @@ impl Engine {
             resolve_credentials(&self.account, &mut cache).await?
         };
         let send = smtp::send(&self.account, &creds, &raw);
-        let copy = sent::once(&self.data_dir, &raw, None, send).await?;
+        let copy = sent::once(&self.data_dir, &raw, id, send).await?;
 
         self.went_out(raw, copy, None, None).await?;
         Ok(self.gmail_sent().await)
@@ -3047,14 +3083,15 @@ fn spawn_idle_watcher(
     account: Account,
     tx: mpsc::UnboundedSender<SyncCommand>,
     oauth_token: Arc<Mutex<Option<(String, i64)>>>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
 ) {
     tauri::async_runtime::spawn(async move {
         let mut backoff = 5u64;
         loop {
-            if tx.is_closed() {
+            if tx.is_closed() || stopping.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
-            match idle_session(&account, &tx, &oauth_token).await {
+            match idle_session(&account, &tx, &oauth_token, &stopping).await {
                 Ok(()) => backoff = 5,
                 Err(e) => {
                     tracing::debug!(error = %e, "IDLE connection ended");
@@ -3070,6 +3107,7 @@ async fn idle_session(
     account: &Account,
     tx: &mpsc::UnboundedSender<SyncCommand>,
     oauth_token: &Arc<Mutex<Option<(String, i64)>>>,
+    stopping: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     // Same lock discipline as `Engine::session`: Microsoft rotates the refresh
     // token on every use and `resolve_credentials` persists the new one, so two
@@ -3077,7 +3115,7 @@ async fn idle_session(
     // looks like) must not both spend the same one.
     let creds = {
         let mut cache = oauth_token.lock().await;
-        resolve_credentials(account, &mut cache).await?
+        still_ours(stopping, resolve_credentials(account, &mut cache).await?)?
     };
     let mut session = imap_client::login(
         &account.imap_host,

@@ -43,9 +43,20 @@ pub fn draft_reminder(conn: &Connection, draft_id: i64) -> rusqlite::Result<Opti
     .optional()
 }
 
+/// The header block of a message: up to the first empty line, however its
+/// lines end, and never more than a server lets through.
+pub fn headers_of(raw: &[u8]) -> &[u8] {
+    let raw = &raw[..raw.len().min(256 * 1024)];
+    let end = raw
+        .iter()
+        .enumerate()
+        .position(|(i, b)| *b == b'\n' && matches!(raw[i + 1..], [b'\n', ..] | [b'\r', b'\n', ..]));
+    &raw[..end.map_or(raw.len(), |end| end + 1)]
+}
+
 /// The Message-ID of a built message, bare, from its header block.
 pub fn message_id_of(raw: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(raw);
+    let text = String::from_utf8_lossy(headers_of(raw));
     let mut lines = text.split("\r\n").flat_map(|l| l.split('\n'));
     let mut found: Option<String> = None;
     for line in lines.by_ref() {

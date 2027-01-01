@@ -406,9 +406,10 @@ fn is_about_the_computer(e: &SkimError) -> bool {
 /// Of messages just stored, `(number on the server, row)`, the numbers of
 /// those that would survive a power cut now. Only these may be removed from
 /// the server at once: Windows and the database both write to the disk later.
-/// The others go with the next pass.
-async fn on_disk(db: &Db, fetched: Vec<(u32, i64)>) -> Vec<u32> {
-    if fetched.is_empty() {
+/// The others go with a later pass, as does all of `old` — mail stored a good
+/// while ago — when the database itself cannot be brought to the disk.
+async fn on_disk(db: &Db, old: Vec<u32>, fetched: Vec<(u32, i64)>) -> Vec<u32> {
+    if old.is_empty() && fetched.is_empty() {
         return Vec::new();
     }
     db.call(move |conn| {
@@ -416,7 +417,7 @@ async fn on_disk(db: &Db, fetched: Vec<(u32, i64)>) -> Vec<u32> {
             "SELECT cache_path FROM attachments
              WHERE message_id = ?1 AND cache_path IS NOT NULL",
         )?;
-        let mut safe = Vec::new();
+        let mut safe = old;
         for (number, pk) in fetched {
             let paths: Vec<String> = files
                 .query_map([pk], |r| r.get(0))?
@@ -482,15 +483,18 @@ pub(crate) fn forget_maildrop(
     Ok(())
 }
 
-/// Whether a maildrop behind a new address is the one these ids are from: it
-/// has most of its mail in common with them. Short ids prove nothing; some
+/// Whether a maildrop behind a new address is the one these ids are from. A
+/// long id with letters in it is one of a kind, so one in common will do. Of
+/// plain numbers it takes half the mail, and short ids prove nothing: some
 /// servers just count, and then any two maildrops share them.
 fn same_maildrop(listing: &[pop3_client::Listing], seen: &HashSet<String>) -> bool {
-    let known = listing
-        .iter()
-        .filter(|entry| entry.uidl.len() >= 12 && seen.contains(&entry.uidl))
-        .count();
-    known * 2 >= listing.len()
+    let known = || {
+        listing
+            .iter()
+            .filter(|entry| entry.uidl.len() >= 12 && seen.contains(&entry.uidl))
+    };
+    known().any(|entry| entry.uidl.bytes().any(|b| b.is_ascii_alphabetic()))
+        || known().count() * 2 >= listing.len()
 }
 
 /// Where the account's mail goes locally, whether its first full download is
@@ -528,7 +532,9 @@ async fn local_state(db: &Db, account_id: &str) -> Result<LocalState> {
             .query_map(rusqlite::params![account_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let days = keep_days(conn, &account_id)?;
-        let cutoff = days.map(|d| now_unix() - i64::from(d) * 86_400);
+        // What the last pass could not vouch for (see [`on_disk`]) is given
+        // ten minutes to get there by itself.
+        let cutoff = days.map(|d| now_unix() - (i64::from(d) * 86_400).max(600));
         let expired = rows
             .iter()
             .filter(|(_, at, given_up)| !given_up && cutoff.is_some_and(|c| *at <= c))
@@ -659,7 +665,8 @@ async fn signed_in_pass<S: pop3_client::Stream>(
                     Some(pk) => Ok((pk, false)),
                     None => {
                         local_store::store_raw(conn, &data_dir, &account_id, inbox, &raw, false)
-                            .map(|pk| (pk.unwrap_or(0), true))
+                            .and_then(|pk| pk.ok_or_else(|| SkimError::other("db", "not stored")))
+                            .map(|pk| (pk, true))
                     }
                 };
                 let (pk, new) = match pk {
@@ -685,7 +692,7 @@ async fn signed_in_pass<S: pop3_client::Stream>(
         match outcome {
             Ok(Ok((pk, new, incomplete))) => {
                 dealt_with += 1;
-                if new && pk != 0 {
+                if new {
                     stored.push(pk);
                 }
                 if !incomplete {
@@ -769,11 +776,11 @@ async fn signed_in_pass<S: pop3_client::Stream>(
     // The server removes it at QUIT, and the next pass forgets its id as stale.
     let mut removed = 0;
     if in_step {
-        let mut due = expired_numbers(&listing, &expired);
-        if keep_none {
-            due.extend(on_disk(db, fetched).await);
+        if !keep_none {
+            fetched.clear();
         }
-        for number in due {
+        let old = expired_numbers(&listing, &expired);
+        for number in on_disk(db, old, fetched).await {
             if let Err(e) = session.dele(number).await {
                 tracing::warn!(error = %e, "POP3 server refused to delete a message");
                 break;
@@ -817,6 +824,13 @@ async fn signed_in_pass<S: pop3_client::Stream>(
         removed,
         done: dealt_with,
     })
+}
+
+/// Done once the engine is told to stop.
+async fn raised(stopping: &std::sync::atomic::AtomicBool) {
+    while !stopping.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
 }
 
 impl Engine {
@@ -887,7 +901,17 @@ impl Engine {
             return false;
         }
         self.emit_status("syncing", None);
-        let again = match self.download().await {
+        // The server may be a slow one, and be just what the user is changing.
+        let stopping = self.stopping.clone();
+        let pass = tokio::select! {
+            pass = self.download() => Some(pass),
+            () = raised(&stopping) => None,
+        };
+        let Some(pass) = pass else {
+            let _ = self.app.emit("mail:updated", json!({}));
+            return false;
+        };
+        let again = match pass {
             Ok(pass) => {
                 self.emit_status("idle", None);
                 // `done` guards against spinning on a maildrop whose entries
@@ -932,13 +956,22 @@ impl Engine {
             let parsed: serde_json::Value = match serde_json::from_str(&payload) {
                 Ok(v) => v,
                 Err(_) => {
-                    let _ = self.finish_op(op_id, Err("unreadable".into())).await;
+                    if self
+                        .finish_op(op_id, Err("unreadable".into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                     continue;
                 }
             };
             match self.execute_op(&kind, &parsed).await {
                 Ok(()) => {
-                    let _ = self.finish_op(op_id, Ok(())).await;
+                    // Still in the queue, it would come up again without end.
+                    if self.finish_op(op_id, Ok(())).await.is_err() {
+                        break;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(op = %kind, error = %e, "op failed");
@@ -950,17 +983,29 @@ impl Engine {
                             .db
                             .call(move |conn| bodies::note_held_up(conn, op_id, &e))
                             .await;
+                        let _ = self.app.emit("drafts:updated", json!({}));
                     }
-                    let Some(allowed) = bodies::allowed_failures(e.code()) else {
+                    let Some(allowed) = bodies::allowed_failures(&kind, e.code()) else {
                         // Transient — leave it queued and retry on the next drain.
                         stuck |= !outgoing;
                         continue;
                     };
                     if attempts + 1 >= allowed {
-                        let _ = self.finish_op(op_id, Err(e.to_string())).await;
+                        let given_up = self.finish_op(op_id, Err(bodies::last_words(&e)));
+                        if given_up.await.is_err() {
+                            break;
+                        }
+                        crate::append_log(
+                            "skim-ops.log",
+                            &format!("{kind} given up on ({}): {e}", e.code()),
+                        );
                         let _ = self.app.emit(
                             "ops:failed",
-                            json!({ "kind": kind, "message": e.to_string() }),
+                            json!({
+                            "kind": kind,
+                            "message": e.to_string(),
+                            "subject": parsed["subject"],
+                            }),
                         );
                     } else {
                         let counted = self
@@ -971,7 +1016,8 @@ impl Engine {
                         if counted.is_err() {
                             break;
                         }
-                        stuck |= !outgoing;
+                        // A copy to file waits by itself, and out of the way.
+                        stuck |= !outgoing && kind != sent::FILE_SENT;
                     }
                 }
             }
@@ -1039,12 +1085,14 @@ impl Engine {
                     &account_id,
                     &raw,
                     copy.as_deref(),
+                    false,
                     draft.as_ref(),
                     None,
                 )?;
                 Ok(left)
             })
-            .await?;
+            .await
+            .map_err(|e| SkimError::other(sent::SETTLING, e.to_string()))?;
         if let Some(folder) = left {
             let _ = self.app.emit("mail:updated", json!({ "folderId": folder }));
         }
@@ -1067,10 +1115,18 @@ impl Engine {
                 };
                 let stored =
                     local_store::store_raw(conn, &data_dir, &account_id, folder, &copy.raw, true);
-                Ok(stored.map(|_| {
+                let stored = match stored {
+                    Ok(pk) => pk,
+                    Err(e) => return Ok(Err(e)),
+                };
+                // A file a virus scanner will not have: what was sent stays
+                // in the `sent` folder for as long as [`sent::sweep`] lets it.
+                if stored.is_some_and(|pk| bodies::has_unwritten_files(conn, pk).unwrap_or(true)) {
+                    crate::append_log("skim-ops.log", "a sent file could not be written");
+                } else {
                     copy.filed();
-                    Some(folder)
-                }))
+                }
+                Ok(Ok(Some(folder)))
             })
             .await??;
         if let Some(folder) = folder {
@@ -1203,9 +1259,10 @@ impl Engine {
         if to.is_empty() || ics.is_empty() {
             return Ok(());
         }
-        let raw = smtp::build_calendar_reply(&self.account, to, subject, text_body, ics)?;
+        let id = payload["messageId"].as_str();
+        let raw = smtp::build_calendar_reply(&self.account, to, subject, text_body, ics, id)?;
         let dir = self.data_dir.clone();
-        let copy = sent::once(&dir, &raw, None, self.smtp_send(&raw)).await?;
+        let copy = sent::once(&dir, &raw, id, self.smtp_send(&raw)).await?;
         self.went_out(raw, copy, None).await
     }
 
@@ -1622,6 +1679,12 @@ mod tests {
             change(port, host, user);
             assert_eq!(run(ids).await, 0, "{host}:{port} {user}");
         }
+        // Most of what it lists is new, and only one is known.
+        change(995, "pop2.example.com", "me");
+        assert_eq!(
+            run([ids[0], "0000000465a1f2c3", "0000000565a1f2c3"]).await,
+            2
+        );
         // Another mailbox there, and another person's.
         change(995, "other.example.com", "me");
         let others = ["00000001700000aa", "00000002700000aa", "00000003700000aa"];
@@ -1739,6 +1802,11 @@ mod tests {
         })
         .unwrap();
 
+        // What those passes could not see safely to the disk stays a while.
+        let state = local_state(&db, "acc").await.unwrap();
+        assert!(state.expired.is_empty());
+        db.with(|conn| conn.execute("UPDATE pop3_seen SET seen_at = seen_at - 600", []))
+            .unwrap();
         // Nothing more to say, and "don't keep" never touches either.
         deleted.lock().unwrap().clear();
         let state = local_state(&db, "acc").await.unwrap();
@@ -1786,8 +1854,12 @@ mod tests {
                 .is_empty());
             expired_numbers(&maildrop, &state.expired)
         };
-        // "Don't keep": what is stored here goes at once, the other stays.
+        // "Don't keep": what is stored here goes once it had the time to get to
+        // the disk, the other stays.
         db.with(|conn| set_keep_days(conn, "acc", Some(0))).unwrap();
+        assert!(due(&db).is_empty());
+        db.with(|conn| conn.execute("UPDATE pop3_seen SET seen_at = seen_at - 600", []))
+            .unwrap();
         assert_eq!(due(&db), [1]);
         // Kept for 14 days, and a month has gone by: still only the stored one.
         db.with(|conn| {

@@ -473,14 +473,30 @@ pub async fn update_account_server(
     if let Some(handle) = state.engines.lock().await.remove(&account_id) {
         handle.stop();
     }
-    if let Some(p) = &new_password {
-        secrets::set(&secrets::mail_key(&account_id), p)?;
+    // What the old engine still writes down is about the old server. It lets
+    // go at once, unless a letter is going out right now.
+    let turn = crate::mail::turn(&account_id);
+    let turn = tokio::time::timeout(std::time::Duration::from_secs(5), turn).await;
+    let key = secrets::mail_key(&account_id);
+    let old_password = secrets::get(&key).ok().flatten();
+    let saved = match new_password
+        .as_ref()
+        .map_or(Ok(()), |p| secrets::set(&key, p))
+    {
+        Ok(()) => {
+            let row = updated.clone();
+            state
+                .db
+                .call(move |conn| db_accounts::update_servers(conn, &row))
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    // The new password is not for the old server.
+    if let (Err(_), Some(_), Some(old)) = (&saved, &new_password, &old_password) {
+        let _ = secrets::set(&key, old);
     }
-    let row = updated.clone();
-    let saved = state
-        .db
-        .call(move |conn| db_accounts::update_servers(conn, &row))
-        .await;
+    drop(turn);
     // A failed write leaves the old row, so the engine comes back on it.
     let running = if saved.is_ok() {
         updated.clone()
@@ -597,7 +613,14 @@ pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> R
     let id = account_id.clone();
     state
         .db
-        .call(move |conn| db_accounts::delete(conn, &id))
+        .call(move |conn| {
+            let copies = crate::mail::sent::copies_of(conn, &id)?;
+            db_accounts::delete(conn, &id)?;
+            copies
+                .iter()
+                .for_each(|copy| crate::mail::sent::remove(copy));
+            Ok(())
+        })
         .await
 }
 

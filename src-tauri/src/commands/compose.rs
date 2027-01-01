@@ -1226,6 +1226,43 @@ pub async fn unsent_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::Uns
         .await
 }
 
+/// Have back a letter that is still trying to go out: from now on it is one
+/// that was not sent, to be changed, sent again or thrown away. Returns its
+/// draft.
+#[tauri::command]
+pub async fn stop_waiting(app: AppHandle, state: State<'_, AppState>, op_id: i64) -> Result<i64> {
+    use rusqlite::OptionalExtension;
+    let too_late = || SkimError::other("too_late", "the message is being sent");
+    let found: Option<(String, Option<String>)> = state
+        .db
+        .call(move |conn| {
+            conn.query_row(
+                "SELECT account_id, json_extract(payload, '$.messageId') FROM pending_ops
+                 WHERE id = ?1 AND kind = 'send' AND json_valid(payload)",
+                [op_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })
+        .await?;
+    let (account_id, message_id) = found.ok_or_else(too_late)?;
+    // Not while the engine is at it, nor once the server has taken it.
+    let turn = crate::mail::turn(&account_id);
+    let _turn = tokio::time::timeout(std::time::Duration::from_secs(3), turn)
+        .await
+        .map_err(|_| too_late())?;
+    if message_id.is_some_and(|id| crate::mail::sent::is_out(&state.data_dir, &id)) {
+        return Err(too_late());
+    }
+    let draft_id = state
+        .db
+        .call(move |conn| bodies::stop_waiting(conn, op_id))
+        .await?
+        .ok_or_else(too_late)?;
+    let _ = app.emit("drafts:updated", json!({}));
+    Ok(draft_id)
+}
+
 /// How many letters have been trying to go out for a while, and why they have
 /// not, for the sidebar to say (fork addition).
 #[tauri::command]

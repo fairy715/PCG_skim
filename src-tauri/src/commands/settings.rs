@@ -167,6 +167,14 @@ pub async fn prepare_update(state: State<'_, AppState>, show: Option<bool>) -> R
     for handle in state.engines.lock().await.values() {
         handle.stop();
     }
+    // One that is at it gets a moment: a letter cut off halfway is sent again.
+    let ids: Vec<String> = state.engines.lock().await.keys().cloned().collect();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for id in &ids {
+            drop(crate::mail::turn(id).await);
+        }
+    })
+    .await;
     let parked_ms = started.elapsed().as_millis();
 
     // One-shot flag `run()` consumes on the next boot: the installer relaunches
@@ -275,7 +283,12 @@ pub async fn update_moment(app: AppHandle, state: State<'_, AppState>) -> Result
         .db
         .read("update_moment", |conn| {
             conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pending_ops WHERE kind = 'send' AND state = 'pending')",
+                // One that has been waiting for long goes on waiting after the
+                // restart, and the update may be what it needs.
+                "SELECT EXISTS(SELECT 1 FROM pending_ops
+                               WHERE kind = 'send' AND state = 'pending' AND json_valid(payload)
+                                 AND json_extract(payload, '$.heldBy') IS NULL
+                                 AND created_at > unixepoch() - 900)",
                 [],
                 |r| r.get::<_, bool>(0),
             )

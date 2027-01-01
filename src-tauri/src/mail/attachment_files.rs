@@ -61,9 +61,12 @@ pub fn safe_file_name(name: &str) -> String {
 }
 
 /// Write an attachment's bytes and mark the file as downloaded from the
-/// internet.
+/// internet. All of it or nothing: half a file only takes up room.
 pub fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, data)?;
+    if let Err(e) = std::fs::write(path, data) {
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
     mark_from_internet(path);
     Ok(())
 }

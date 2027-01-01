@@ -683,10 +683,14 @@ pub fn next_op(
 /// for one that says nothing about the op: there is no connection, or the
 /// account cannot sign in. Given up on, mail archived or written before the
 /// user got to typing the new password would be lost to it.
-pub fn allowed_failures(code: &str) -> Option<i64> {
+pub fn allowed_failures(kind: &str, code: &str) -> Option<i64> {
     match code {
         "network" | "tls" | "oauth" => None,
         "auth" | "oauth_expired" | "basic_auth_disabled" | "imap_disabled" => None,
+        // The letter is out. Given up on, it would be offered as not sent.
+        crate::mail::sent::SETTLING => None,
+        // Nothing but making room helps, and only the user can do that.
+        "disk_full" => Some(1),
         // The server may have taken the message before the line broke, so
         // each further try may be one more copy for everybody in it.
         "send_interrupted" => Some(3),
@@ -695,6 +699,8 @@ pub fn allowed_failures(code: &str) -> Option<i64> {
         "send_later" => Some(20),
         // The server will not have the folder; it says the same every time.
         "no_folder" => Some(1),
+        // The only record of a letter that went out: most of four hours.
+        _ if kind == crate::mail::sent::FILE_SENT => Some(20),
         _ => Some(5),
     }
 }
@@ -703,38 +709,77 @@ pub fn allowed_failures(code: &str) -> Option<i64> {
 /// others would fail the same way — and a wrong password tried once for each
 /// letter in the queue is how an account gets locked.
 pub fn is_about_the_server(code: &str) -> bool {
-    allowed_failures(code).is_none() || code == "send_sign_in"
+    allowed_failures("send", code).is_none() || code == "send_sign_in"
+}
+
+/// What to keep of the error an op is given up on with. `held:` and a reason
+/// is one the composer has words of its own for.
+pub fn last_words(e: &SkimError) -> String {
+    match e.code() {
+        "disk_full" => "held:disk_full".into(),
+        "send_sign_in" => "held:sign_in".into(),
+        _ => e.to_string(),
+    }
 }
 
 /// Letters that have been trying to go out for longer than anyone would
-/// expect, and still are.
+/// expect, and still are — or for any time at all, when waiting is no use.
 #[derive(Debug, Default, PartialEq, serde::Serialize)]
 pub struct Waiting {
     pub count: i64,
+    /// The first of them, as [`stop_waiting`] takes it.
+    pub op: Option<i64>,
     /// What holds them up, when it is something other than the connection:
     /// `certificate` or `sign_in`. Neither goes away by waiting.
     pub reason: Option<String>,
 }
 
 pub fn waiting_sends(conn: &Connection) -> rusqlite::Result<Waiting> {
+    // One reason at a time, with the letters it is true of.
+    let found = conn
+        .query_row(
+            "SELECT count(*), min(id), json_extract(payload, '$.heldBy') AS reason
+             FROM pending_ops
+             WHERE kind = 'send' AND state = 'pending' AND json_valid(payload)
+               AND (json_extract(payload, '$.heldBy') IS NOT NULL
+                    OR created_at <= unixepoch() - 600)
+             GROUP BY reason ORDER BY reason IS NULL, min(id) LIMIT 1",
+            [],
+            |r| {
+                Ok(Waiting {
+                    count: r.get(0)?,
+                    op: r.get(1)?,
+                    reason: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(found.unwrap_or_default())
+}
+
+/// Stop trying to send a letter and offer it as one that was not sent. Only
+/// while the engine is not at it: see `commands::compose::stop_waiting`.
+/// Returns its draft.
+pub fn stop_waiting(conn: &Connection, op_id: i64) -> rusqlite::Result<Option<i64>> {
     conn.query_row(
-        "SELECT count(*), max(json_extract(payload, '$.heldBy')) FROM pending_ops
-         WHERE kind = 'send' AND state = 'pending' AND created_at <= unixepoch() - 600
-           AND json_valid(payload)",
-        [],
-        |r| {
-            Ok(Waiting {
-                count: r.get(0)?,
-                reason: r.get(1)?,
-            })
-        },
+        "UPDATE pending_ops
+         SET state = 'failed',
+             payload = json_set(payload, '$.error',
+                                COALESCE('held:' || json_extract(payload, '$.heldBy'), ''))
+         WHERE id = ?1 AND kind = 'send' AND state = 'pending' AND json_valid(payload)
+         RETURNING json_extract(payload, '$.draftId')",
+        [op_id],
+        |r| r.get(0),
     )
+    .optional()
 }
 
 /// Note why an op that will be tried again did not get through this time.
 pub fn note_held_up(conn: &Connection, op_id: i64, e: &SkimError) -> rusqlite::Result<()> {
     let by = match e.code() {
-        "auth" | "oauth_expired" | "basic_auth_disabled" | "send_sign_in" => Some("sign_in"),
+        "auth" | "oauth" | "oauth_expired" | "basic_auth_disabled" | "send_sign_in" => {
+            Some("sign_in")
+        }
         _ if e.to_string().to_ascii_lowercase().contains("certificate") => Some("certificate"),
         _ => None,
     };
@@ -748,13 +793,16 @@ pub fn note_held_up(conn: &Connection, op_id: i64, e: &SkimError) -> rusqlite::R
 }
 
 /// Count a failure of an op. An outgoing one is then left alone for a minute,
-/// so that what is queued behind it gets its turn. The others keep their
-/// place: "read" and "unread" for one message must not swap.
+/// so that what is queued behind it gets its turn, and a copy for the Sent
+/// folder for longer each time. The others keep their place: "read" and
+/// "unread" for one message must not swap.
 pub fn count_failure(conn: &Connection, op_id: i64) -> rusqlite::Result<()> {
     conn.execute(
         &format!(
             "UPDATE pending_ops SET attempts = attempts + 1,
                not_before = CASE WHEN kind IN {OUTGOING} THEN unixepoch() + 60
+                                 WHEN kind = 'file_sent'
+                                 THEN unixepoch() + 60 * (attempts + 1)
                                  ELSE not_before END
              WHERE id = ?1"
         ),
@@ -1014,11 +1062,14 @@ mod held_op_tests {
             assert!(!is_outgoing(kind));
         }
         for code in ["network", "auth", "oauth_expired", "imap_disabled"] {
-            assert_eq!(allowed_failures(code), None, "{code}");
+            assert_eq!(allowed_failures("send", code), None, "{code}");
         }
-        assert_eq!(allowed_failures("send_interrupted"), Some(3));
-        assert_eq!(allowed_failures("send"), Some(5));
-        assert_eq!(allowed_failures("no_folder"), Some(1));
+        assert_eq!(allowed_failures("send", "send_interrupted"), Some(3));
+        assert_eq!(allowed_failures("send", "send"), Some(5));
+        assert_eq!(allowed_failures("file_sent", "no_folder"), Some(1));
+        assert_eq!(allowed_failures("file_sent", "db"), Some(20));
+        assert_eq!(allowed_failures("send", "settling"), None);
+        assert_eq!(allowed_failures("send", "disk_full"), Some(1));
         // The next letter is only spared what it would run into as well.
         for (code, all) in [
             ("network", true),
@@ -1055,7 +1106,10 @@ mod held_op_tests {
                 ("network", "timed out", None),
             ] {
                 note_held_up(conn, op, &SkimError::other(code, text))?;
-                assert_eq!(waiting_sends(conn)?.reason.as_deref(), reason);
+                let waiting = waiting_sends(conn)?;
+                assert_eq!(waiting.reason.as_deref(), reason);
+                let n = if reason.is_some() { 1 } else { 2 };
+                assert_eq!((waiting.count, waiting.op), (n, Some(op)), "{reason:?}");
             }
             fail_op(conn, op, "550")?;
             assert_eq!(
@@ -1063,6 +1117,19 @@ mod held_op_tests {
                 1,
                 "that one is reported as not sent"
             );
+            // One that waiting is no use to is said at once, and can be had back.
+            let payload = serde_json::json!({ "draftId": 7 });
+            let new = enqueue_held_op(conn, "a1", "send", &payload, 0)?;
+            note_held_up(conn, new, &SkimError::other("send_sign_in", "535"))?;
+            assert_eq!(waiting_sends(conn)?.op, Some(new));
+            assert_eq!(stop_waiting(conn, new)?, Some(7));
+            assert_eq!(stop_waiting(conn, new)?, None, "no longer waiting");
+            let error: String = conn.query_row(
+                "SELECT json_extract(payload, '$.error') FROM pending_ops WHERE id = ?1",
+                [new],
+                |r| r.get(0),
+            )?;
+            assert_eq!(error, "held:sign_in");
             Ok(())
         })
         .unwrap();

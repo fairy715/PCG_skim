@@ -424,12 +424,7 @@ struct State {
 /// sender can write the same names below, and a message must not be able to
 /// keep itself out of the import.
 fn state_of(raw: &[u8]) -> State {
-    let head_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
-        .unwrap_or(raw.len().min(64 * 1024));
-    let head = String::from_utf8_lossy(&raw[..head_end]);
+    let head = String::from_utf8_lossy(crate::db::follow_ups::headers_of(raw));
     let (mut mozilla, mut status, mut flagged) = (None, None, false);
     for line in head.lines() {
         let Some((name, value)) = line.split_once(':') else {
@@ -534,7 +529,8 @@ impl Importer<'_> {
         progress: &mut Progress,
     ) -> Result<()> {
         let state = state_of(raw);
-        if state.deleted {
+        // Only a folder file keeps what was deleted from it.
+        if state.deleted && item.kind != Kind::Eml {
             return Ok(());
         }
         let account_id = self.account_id;
@@ -724,7 +720,8 @@ pub fn run_with(
                         Some(id) => format!("{}#{id}#{}", item.rel, raw.len()),
                         None => place,
                     };
-                    if known
+                    // By now another message may stand in that place.
+                    if (known && id.is_none())
                         || importer.already.contains(&key)
                         || (by_place && importer.has(item, &id, raw.len())?)
                     {
@@ -831,6 +828,9 @@ mod tests {
         ] {
             assert_eq!(state(raw.as_bytes()), expected, "{raw}");
         }
+        // The text is the sender's, whatever its lines end with.
+        let text = "Subject: a\n\nX-Mozilla-Status: 0008\r\n\r\nb";
+        assert_eq!(state(text.as_bytes()), (true, false, false));
     }
 
     #[test]
@@ -1032,6 +1032,9 @@ mod tests {
         .unwrap();
         write(&["one", "two", "ten", "new"]);
         assert_eq!(run(), 1, "only the new one");
+        // Now a new letter stands where one from back then stood.
+        write(&["top", "two"]);
+        assert_eq!(run(), 1, "it is not the one that was there");
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&data_dir);
     }

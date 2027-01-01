@@ -190,15 +190,28 @@ fn is_stored_as(
     head: &crate::db::models::NewMessage,
     body: &parse::ParsedBody,
 ) -> rusqlite::Result<bool> {
-    let (from, subject): (Option<String>, Option<String>) = conn.query_row(
-        "SELECT from_addr, subject FROM messages WHERE id = ?1",
-        [pk],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+    // Everything that says who it is from, whom it is for and where an answer
+    // goes. (A message without a date is stored with that of its arrival.)
+    let same: bool = conn.query_row(
+        "SELECT from_addr IS ?2 AND subject IS ?3 AND from_name IS ?4 AND reply_to_addr IS ?5
+                AND to_addrs IS ?6 AND cc_addrs IS ?7 AND (?8 <= 0 OR date = ?8)
+                AND list_unsubscribe IS ?9
+         FROM messages WHERE id = ?1",
+        params![
+            pk,
+            head.from_addr,
+            head.subject,
+            head.from_name,
+            head.reply_to_addr,
+            queries::addresses_to_json(&head.to_addrs),
+            queries::addresses_to_json(&head.cc_addrs),
+            head.date,
+            head.list_unsubscribe,
+        ],
+        |r| r.get(0),
     )?;
     let stored = bodies::get_body(conn, pk)?.unwrap_or_default();
-    if (from, subject) != (head.from_addr.clone(), head.subject.clone())
-        || stored != (body.html.clone(), body.text.clone())
-    {
+    if !same || stored != (body.html.clone(), body.text.clone()) {
         return Ok(false);
     }
     let files: Vec<(Option<String>, Option<String>)> = conn
@@ -253,12 +266,20 @@ pub fn store_message(
     parsed: parse::ParsedBody,
 ) -> Result<Option<i64>> {
     let folder_id = msg.folder_id;
-    msg.uid = next_uid(conn, folder_id)?;
     if msg.date <= 0 {
         // No usable date: arrival time is the best remaining answer.
         msg.date = now_unix();
     }
-    let Some((message_pk, thread)) = queries::insert_message(conn, &msg)? else {
+    // The Claude connector may take a number first, moving mail in here.
+    let mut inserted = None;
+    for _ in 0..5 {
+        msg.uid = next_uid(conn, folder_id)?;
+        inserted = queries::insert_message(conn, &msg)?;
+        if inserted.is_some() {
+            break;
+        }
+    }
+    let Some((message_pk, thread)) = inserted else {
         return Ok(None);
     };
     let dir = data_dir.join("attachments").join(message_pk.to_string());
@@ -414,9 +435,16 @@ fn write_body(
         // often — costs that file, not the message: refusing the whole
         // message would, after a few retries, leave it on the server unseen.
         // It is still listed, so that its absence can be seen and asked about.
-        let written = write(&path, &a.data)
-            .inspect_err(|e| tracing::warn!(message_pk, error = %e, "cannot write an attachment"))
-            .is_ok();
+        // A full disk is no fault of the file's: once there is room again, the
+        // message can be had whole.
+        let written = match write(&path, &a.data) {
+            Ok(()) => true,
+            Err(e) if crate::mail::sent::is_full(&e) => return Err(e.into()),
+            Err(e) => {
+                tracing::warn!(message_pk, error = %e, "cannot write an attachment");
+                false
+            }
+        };
         stored.push(bodies::StoredAttachment {
             filename: a.filename.clone(),
             mime_type: a.mime_type.clone(),
@@ -1179,6 +1207,11 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
             let path = |i: usize| bodies::get_attachment(conn, listed[i].id).unwrap().unwrap();
             assert!(Path::new(&path(0).cache_path.unwrap()).exists());
             assert_eq!(path(1).cache_path, None, "and one known to be missing");
+            // A full disk is not the message's fault: it is to come again.
+            let full = write_body(conn, &files, pk, &parse::parse_body(raw), |_, _| {
+                Err(std::io::ErrorKind::StorageFull.into())
+            });
+            assert!(full.is_err());
             Ok(())
         })
         .unwrap();
@@ -1202,6 +1235,16 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
             let real = letter("JVBERi0xLjQK");
             let stored = store_raw(conn, &dir, "acc", inbox, real.as_bytes(), false).unwrap();
             assert_eq!(same_message(conn, "acc", real.as_bytes())?, stored);
+            // The sender's other headers count as well, where an answer goes
+            // above all.
+            let plain = real.replacen("See file", "See", 1);
+            let fake = plain.replacen("Subject: Bank", "Reply-To: x@y\r\nSubject: Bank", 1);
+            let stored = store_raw(conn, &dir, "acc", inbox, plain.as_bytes(), false).unwrap();
+            conn.execute("UPDATE messages SET size = ?1", [fake.len() as i64])?;
+            let padded = plain.replacen("MIME", "X-Padding: 12\r\nMIME", 1);
+            assert_eq!(padded.len(), fake.len());
+            assert_eq!(same_message(conn, "acc", padded.as_bytes())?, stored);
+            assert_eq!(same_message(conn, "acc", fake.as_bytes())?, None);
             let fake = letter("JVBERi0xLjUK");
             assert_eq!(same_message(conn, "acc", fake.as_bytes())?, None);
             Ok(())

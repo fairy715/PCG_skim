@@ -109,6 +109,8 @@ pub async fn rsvp_invite(
             // Carried so a permanently failed send can revert the optimistic
             // invite_rsvps row (see drain_ops in mail/sync.rs).
             "eventUid": uid.clone(),
+            // The same for every try: see `mail::sent::once`.
+            "messageId": crate::mail::smtp::new_message_id(&account.email),
         });
         state
             .db

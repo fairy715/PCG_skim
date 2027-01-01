@@ -271,6 +271,8 @@ export const api = {
   /** Letters that could not be sent and are waiting for the user. */
   unsentDrafts: () => invoke<UnsentDraft[]>("unsent_drafts"),
   waitingSends: () => invoke<WaitingSends>("waiting_sends"),
+  /** Take a letter that waits out of the queue; returns its draft. */
+  stopWaiting: (opId: number) => invoke<number>("stop_waiting", { opId }),
   // Fork addition: "remind me if there's no reply".
   setDraftReminder: (draftId: number, days: number | null) =>
     invoke<void>("set_draft_reminder", { draftId, days }),
@@ -394,6 +396,8 @@ export interface UnsentDraft {
  *  just the connection. */
 export interface WaitingSends {
   count: number;
+  /** The first of them, for `stopWaiting`. */
+  op: number | null;
   reason: "certificate" | "sign_in" | null;
 }
 

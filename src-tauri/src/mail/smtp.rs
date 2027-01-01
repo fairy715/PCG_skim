@@ -434,13 +434,15 @@ pub fn build_calendar_reply(
     subject: &str,
     text_body: &str,
     ics: &str,
+    message_id: Option<&str>,
 ) -> Result<Vec<u8>> {
     let from = from_mailbox(account)?;
+    let id = message_id.map_or_else(|| new_message_id(&account.email), str::to_string);
 
     let calendar_type = ContentType::parse("text/calendar; charset=utf-8; method=REPLY")
         .map_err(|e| SkimError::other("send", format!("cannot build message: {e}")))?;
     let message = Message::builder()
-        .message_id(Some(format!("<{}>", new_message_id(&account.email))))
+        .message_id(Some(format!("<{id}>")))
         .from(from)
         .to(to
             .parse()
@@ -961,7 +963,8 @@ mod tests {
             text.contains("Content-Type: multipart/report; report-type=disposition-notification"),
             "{text}"
         );
-        let answer = build_calendar_reply(&account(), "a@x.com", "Accepted", "Yes", "ICS").unwrap();
+        let answer =
+            build_calendar_reply(&account(), "a@x.com", "Accepted", "Yes", "ICS", None).unwrap();
         let goodbye = build_unsubscribe_mail(&account(), "a@x.com", "unsubscribe").unwrap();
         for raw in [text.into_bytes(), answer, goodbye] {
             let id = crate::db::follow_ups::message_id_of(&raw).expect("an id");

@@ -360,7 +360,10 @@ pub fn run() {
                 let data_dir = state.data_dir.clone();
                 let _ = state
                     .db
-                    .call(move |conn| mail::sent::sweep(conn, &data_dir))
+                    .call(move |conn| {
+                        mail::sent::retry(conn)?;
+                        mail::sent::sweep(conn, &data_dir)
+                    })
                     .await;
                 if let Err(e) = mail::spawn_all(&handle).await {
                     tracing::error!(error = %e, "cannot list accounts on startup");
@@ -466,6 +469,7 @@ pub fn run() {
             commands::compose::undo_send,
             commands::compose::unsent_drafts,
             commands::compose::waiting_sends,
+            commands::compose::stop_waiting,
             commands::compose::set_draft_reminder,
             commands::compose::draft_reminder,
             commands::compose::set_draft_receipt,

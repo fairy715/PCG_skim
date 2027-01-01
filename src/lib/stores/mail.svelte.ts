@@ -54,7 +54,7 @@ const state = $state({
    *  they are still here after a restart. */
   unsent: [] as UnsentDraft[],
   /** Letters still trying to go out after ten minutes. */
-  waitingSends: { count: 0, reason: null } as WaitingSends,
+  waitingSends: { count: 0, op: null, reason: null } as WaitingSends,
   // The last attempt to read folders or mail out of the cache failed. Without
   // this an empty list is ambiguous, and the app answers "nothing to skim" to
   // a mailbox full of mail — the one thing it must never do.
@@ -131,10 +131,13 @@ function applyAggregateSyncState() {
   if (state.syncState !== "syncing") state.syncProgress = null;
 }
 
-/** Show a self-clearing failure notice (a queued op gave up after retries). */
-function showOpError(message: string) {
+/** Show a failure notice (a queued op gave up after retries). It clears itself,
+ *  unless it is one the user must not miss: then a click takes it away. */
+function showOpError(message: string, stays = false) {
   state.opError = message;
   if (opErrorTimer) clearTimeout(opErrorTimer);
+  opErrorTimer = null;
+  if (stays) return;
   opErrorTimer = setTimeout(() => {
     state.opError = null;
     opErrorTimer = null;
@@ -232,7 +235,7 @@ async function attachListeners() {
   });
   // A queued mutation gave up after retries. Tell the user, and refresh so any
   // optimistic state the backend rolled back (e.g. a reverted RSVP) reappears.
-  await listen<{ kind?: string; message?: string }>("ops:failed", (e) => {
+  await listen<{ kind?: string; message?: string; subject?: string }>("ops:failed", (e) => {
     const kind = e.payload?.kind;
     // A letter is not a notice that clears itself: it stays offered in the
     // sidebar until it is sent or thrown away.
@@ -250,7 +253,8 @@ async function attachListeners() {
             : kind === "file_sent"
               ? "ops.sent_copy_failed"
               : "ops.failed";
-    showOpError(t(key));
+    const subject = e.payload?.subject;
+    showOpError(t(key) + (subject ? ` · ${subject}` : ""), kind === "file_sent");
     void refreshThreads();
     void refreshFolders();
   });
@@ -745,6 +749,18 @@ export const mail = {
   async openUnsent(interrupted = false) {
     const first = state.unsent.find((u) => u.interrupted === interrupted);
     if (first) await api.openComposeWindow(first.draftId).catch(() => {});
+  },
+  /** Stop trying to send the letter that waits, and open it. */
+  async openWaiting() {
+    const op = state.waitingSends.op;
+    if (op === null) return;
+    try {
+      await api.openComposeWindow(await api.stopWaiting(op));
+    } catch (e) {
+      showOpError(
+        errorCode(e) === "too_late" ? t("compose.undo_too_late") : t("ops.failed"),
+      );
+    }
   },
   /** Take the held send back and reopen it in a compose window. */
   async undoSend() {

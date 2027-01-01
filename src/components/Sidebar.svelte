@@ -347,12 +347,17 @@
     {#if mail.waitingSends.count > 0}
       {@const { count: n, reason } = mail.waitingSends}
       {@const why = t(reason ? `compose.waiting_${reason}` : "compose.waiting_why")}
-      <div class="sync microlabel" class:error={reason} role="status" title={why}>
+      <button
+        class="sync microlabel update-go"
+        class:error={reason}
+        onclick={() => void mail.openWaiting()}
+        title={`${why} ${t("compose.waiting_open")}`}
+      >
         {#if reason}<span class="warn-icon">⚠</span>{/if}
         <span class="name why">
           {t("compose.waiting", { n })}{#if reason}<br />{why}{/if}
         </span>
-      </div>
+      </button>
     {/if}
     {#if mail.opError}
       <button
@@ -361,7 +366,7 @@
         title={mail.opError}
       >
         <span class="warn-icon">⚠</span>
-        <span class="name">{mail.opError}</span>
+        <span class="name why">{mail.opError}</span>
       </button>
     {/if}
     {#if mail.syncState === "syncing" || mail.syncRequested}

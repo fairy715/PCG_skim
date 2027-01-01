@@ -1220,6 +1220,33 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
         // All of it is in the trash: now it is meant.
         delete(vec![old, new]).await;
         assert_eq!((folder_of(&db, old), folder_of(&db, new)), (None, None));
+        // A letter that waits to go out, thrown away in Drafts: it stays here.
+        let draft = db
+            .with(|conn| crate::db::drafts::create(conn, "acc", "new", None, "a@x.com", "", ""))
+            .unwrap()
+            .id;
+        put_away(&db, &dir, draft);
+        let saved = db
+            .with(|conn| {
+                let payload = serde_json::json!({ "draftId": draft });
+                bodies::enqueue_op(conn, "acc", "send", &payload)?;
+                let saved = draft_copy(conn, draft)?.unwrap().0;
+                assert!(crate::db::drafts::is_going_out(conn, saved)?);
+                Ok(saved)
+            })
+            .unwrap();
+        delete(vec![saved]).await;
+        let left: i64 = db
+            .with(|conn| {
+                conn.query_row(
+                    "SELECT count(*) FROM pending_ops WHERE kind = 'send'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(folder_of(&db, saved), Some(trash));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

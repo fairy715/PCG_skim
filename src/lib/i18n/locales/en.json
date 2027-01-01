@@ -609,6 +609,7 @@
   "compose.interrupted_one": "{n} unfinished message",
   "compose.interrupted_other": "{n} unfinished messages",
   "compose.interrupted_why": "The app closed while this message was being written.",
+  "compose.stopped_why": "This message was waiting to go out. It is held back now that you have opened it: press Send when it is ready.",
   "compose.not_saved_why": "Could not be saved to Drafts. Save it again, or send it.",
   "compose.waiting_busy": "It is being sent right now. Try again in a moment.",
   "compose.waiting_certificate": "The mail server's certificate is not trusted, so nothing is sent. Ask IT about it.",

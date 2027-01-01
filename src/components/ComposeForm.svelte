@@ -159,8 +159,9 @@
   /** Files still being read and stored. Send waits for them: the window goes
    *  with the letter, and what had not been attached by then was lost. */
   let filing: Promise<void> = Promise.resolve();
+  const notFiled = (e: unknown) => void (error = errorMessage(e));
   function attachAll(files: File[]): Promise<void> {
-    return (filing = filing.then(() => attachNow(files)));
+    return (filing = filing.then(() => attachNow(files)).catch(notFiled));
   }
 
   async function attachNow(files: File[]) {
@@ -326,7 +327,7 @@
   /** Pasted or dropped onto the body: pictures go into the text at the caret,
    *  anything else is attached as it always was. */
   function placeFiles(files: File[]): Promise<void> {
-    return (filing = filing.then(() => placeNow(files)));
+    return (filing = filing.then(() => placeNow(files)).catch(notFiled));
   }
 
   async function placeNow(files: File[]) {
@@ -730,7 +731,8 @@
     if (!draft || sending) return;
     sending = true;
     error = "";
-    await filing;
+    // More may be added while the first are read.
+    for (let all; all !== filing; ) await (all = filing);
     sending = false;
     // One that could not be attached is not to be missing without a word.
     if (error) return;
@@ -1088,6 +1090,10 @@
     {:else if unsent !== null && unsent !== "undone"}
       <div class="error">
         {t("compose.unsent_why")}{#if unsent}<br />{sendError(unsent)}{/if}
+      </div>
+    {:else if unsent === "undone" && !chrome}
+      <div class="nudge" role="status">
+        <span class="nudge-text">{t("compose.stopped_why")}</span>
       </div>
     {:else if interrupted}
       <div class="nudge" role="status">

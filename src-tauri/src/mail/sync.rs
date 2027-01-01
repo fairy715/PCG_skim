@@ -2503,9 +2503,23 @@ impl Engine {
         if kind == "create_folder" {
             return self.execute_create_folder(payload).await;
         }
-        let imap_name = payload["imapName"].as_str().unwrap_or_default().to_string();
+        let mut imap_name = payload["imapName"].as_str().unwrap_or_default().to_string();
         let folder_id = payload["folderId"].as_i64();
         let uids = payload_uids(payload);
+        if let (bodies::BRING_BACK, Some(id)) = (kind, folder_id) {
+            // Renamed since, perhaps. One that is gone has nothing to show.
+            use rusqlite::OptionalExtension;
+            imap_name = self
+                .db
+                .call(move |conn| {
+                    conn.query_row("SELECT imap_name FROM folders WHERE id = ?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                })
+                .await?
+                .unwrap_or_default();
+        }
         if imap_name.is_empty() || uids.is_empty() {
             return Ok(Vec::new());
         }
@@ -3535,8 +3549,9 @@ fn roles_of(
     let marked: Vec<Option<String>> = listed.iter().map(|(_, role)| role.clone()).collect();
     for (i, (imap_name, role)) in listed.iter_mut().enumerate() {
         if role.is_none() && !is_noselect(&names[i].1) {
-            *role =
-                english_role(imap_name, delimiter).filter(|r| !marked.contains(&Some(r.clone())));
+            // "Important" goes with the starred ones, next to a marked "Starred".
+            *role = english_role(imap_name, delimiter)
+                .filter(|r| r == "starred" || !marked.contains(&Some(r.clone())));
         }
     }
     for i in 0..listed.len() {
@@ -4428,6 +4443,20 @@ mod fetch_queue_tests {
             let listed = roles_of(&names, Some("."));
             listed.into_iter().map(|(_, role)| role).collect()
         };
+        // Gmail marks one of the two; neither is a folder of the user's.
+        let gmail = [
+            ("[Gmail]/Starred", "\\Flagged"),
+            ("[Gmail]/Important", ""),
+            ("[Gmail]/Bin", "\\Trash"),
+            ("Trash", ""),
+        ]
+        .map(|(name, attr)| (name.to_string(), vec![attr.to_string()]));
+        let gmail = roles_of(&gmail, Some("/"));
+        let gmail: Vec<_> = gmail.iter().map(|(_, role)| role.as_deref()).collect();
+        assert_eq!(
+            gmail,
+            [Some("starred"), Some("starred"), Some("trash"), None]
+        );
         let roles = |names: &[(&str, &str)]| -> Vec<String> {
             list(names)
                 .into_iter()

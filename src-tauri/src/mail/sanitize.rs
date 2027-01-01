@@ -1184,7 +1184,12 @@ pub fn outgoing_html_quoting(
 
 /// Render a plain-text body as safe HTML: escape, linkify, preserve wrapping.
 pub fn text_to_html(text: &str) -> String {
-    let escaped = text
+    // A browser reads some of these as other characters.
+    let plain = text.replace(
+        |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t'),
+        "",
+    );
+    let escaped = plain
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
@@ -1211,7 +1216,12 @@ fn linkify(text: &str) -> String {
                 .min()
                 .unwrap_or(end);
             let (url, after) = tail.split_at(end);
-            let trimmed = url.trim_end_matches(['.', ',', ')', ']', ';']);
+            let mut trimmed = url;
+            // The `;` of an `&amp;` is not punctuation: without it the address
+            // is read one way here and another in the window.
+            while trimmed.ends_with(['.', ',', ')', ']', ';']) && !trimmed.ends_with("&amp;") {
+                trimmed = &trimmed[..trimmed.len() - 1];
+            }
             let extra = &url[trimmed.len()..];
             out.push_str(&format!(
                 "<a href=\"{trimmed}\" rel=\"noopener noreferrer\">{trimmed}</a>{extra}"

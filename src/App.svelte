@@ -102,11 +102,13 @@
   let draftOrigin = $state<number | null>(null);
   let draftResolveToken = 0;
 
+  // By itself: the folders are read again with every new mail, and opening the
+  // draft anew each time would stop a letter that has just been sent off.
+  const inDrafts = $derived(mail.selectedFolder?.role === "drafts");
   $effect(() => {
-    const folder = mail.selectedFolder;
     const threadId = mail.selectedThreadId;
     const messageId = mail.selectedMessageId;
-    if (folder?.role !== "drafts" || threadId === null) {
+    if (!inDrafts || threadId === null) {
       draftEditorId = null;
       draftOrigin = null;
       return;
@@ -244,35 +246,17 @@
       void bulkAct(action === "unread" ? "read" : action);
       return;
     }
-    const thread = mail.selectedThread;
-    if (!thread) return;
-    const h = mail.highlighted;
-    if (!h) return;
-    const ids = await mail.idsOf(h);
-    if (ids.length === 0) return;
     switch (action) {
       case "archive":
-        mail.dropHighlighted(h);
-        void api.archiveMessages(ids);
-        break;
+        return mail.fileHighlighted(api.archiveMessages);
       case "delete":
-        mail.dropHighlighted(h);
-        void api.deleteMessages(ids);
-        break;
+        return mail.fileHighlighted(api.deleteMessages);
       case "spam":
-        mail.dropHighlighted(h);
-        void api.reportSpam(ids);
-        break;
+        return mail.fileHighlighted(api.reportSpam);
       case "star":
-        mail.patchThreadRow(thread.id, { isStarred: !thread.isStarred });
-        void api.setStarred(ids, !thread.isStarred);
-        break;
-      case "unread": {
-        const next = !thread.isRead;
-        mail.patchThreadRow(thread.id, { isRead: next });
-        void api.markRead(ids, next);
-        break;
-      }
+        return mail.toggleHighlighted("isStarred");
+      case "unread":
+        return mail.toggleHighlighted("isRead");
     }
   }
 

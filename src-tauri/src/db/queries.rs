@@ -473,21 +473,26 @@ pub fn list_messages(
     Ok(rows)
 }
 
+/// The folders every mailbox has, by the number their view across all of them
+/// goes by: -1 for the first, and so on.
+const VIRTUAL_ROLES: [&str; 8] = [
+    "inbox", "starred", "sent", "drafts", "archive", "trash", "junk", "all",
+];
+
+/// What the view across all mailboxes with this number shows.
+pub fn virtual_folder_role(id: i64) -> Option<&'static str> {
+    let at = usize::try_from(id.checked_neg()? - 1).ok()?;
+    VIRTUAL_ROLES.get(at).copied()
+}
+
 /// Stable synthetic id for a virtual (cross-account) folder. Negative so it can
 /// never collide with a real `folders.id`; deterministic so the frontend's
 /// selection survives refreshes. Known roles get fixed small ids, user labels
 /// (and any future role) hash their lowercased name.
 pub fn virtual_folder_id(role: Option<&str>, display_name: &str) -> i64 {
-    match role {
-        Some("inbox") => -1,
-        Some("starred") => -2,
-        Some("sent") => -3,
-        Some("drafts") => -4,
-        Some("archive") => -5,
-        Some("trash") => -6,
-        Some("junk") => -7,
-        Some("all") => -8,
-        _ => {
+    match VIRTUAL_ROLES.iter().position(|r| role == Some(*r)) {
+        Some(at) => -1 - at as i64,
+        None => {
             let key = match role {
                 Some(r) => format!("r:{r}"),
                 None => format!("l:{}", display_name.to_lowercase()),
@@ -994,6 +999,18 @@ mod tests {
             m2.contains("idx_messages_thread_folder"),
             "m2 must seek the thread index, got: {m2}"
         );
+    }
+
+    #[test]
+    fn a_view_across_mailboxes_says_what_it_shows() {
+        for role in VIRTUAL_ROLES {
+            let id = virtual_folder_id(Some(role), "x");
+            assert_eq!(virtual_folder_role(id), Some(role));
+        }
+        assert_eq!(virtual_folder_id(Some("trash"), ""), -6);
+        for id in [0, 5, -9, i64::MIN, virtual_folder_id(None, "Orders")] {
+            assert_eq!(virtual_folder_role(id), None);
+        }
     }
 
     #[test]

@@ -273,6 +273,8 @@
       const d = await api.getThread(threadId);
       if (mail.selectedThreadId !== threadId) return;
       detail = d;
+      // Opened is read, as is done further down.
+      mail.opened = d.messages.map((m) => ({ ...m, isRead: true }));
       // Focus the latest-in-folder message (the one just opened). Newer messages
       // collapse above it, older ones below; a side's accordion opens by default
       // only when it hides unread mail. Body loading follows `focused`/`shown`.
@@ -400,19 +402,13 @@
   // The row's isStarred is max(is_starred) over the thread, i.e. the same "any
   // message starred". Opening a thread auto-marks it read, so isRead is normally
   // true while the pane is shown.
-  const anyStarred = $derived(mail.selectedThread?.isStarred ?? false);
-  const isRead = $derived(mail.selectedThread?.isRead ?? true);
+  const anyStarred = $derived(mail.highlightedFlags?.isStarred ?? false);
+  const isRead = $derived(mail.highlightedFlags?.isRead ?? true);
 
   /** What the buttons are about is what the pane shows: one message, or the
    *  conversation as it stands in this list (see `mail.highlighted`). */
   async function file(action: (ids: number[]) => Promise<unknown>) {
-    if (!detail) return;
-    const h = mail.highlighted;
-    if (!h) return;
-    const ids = await mail.idsOf(h);
-    if (ids.length === 0) return;
-    mail.dropHighlighted(h);
-    void action(ids);
+    if (detail) await mail.fileHighlighted(action);
   }
   const archive = () => void file(api.archiveMessages);
   const remove = () => void file(api.deleteMessages);
@@ -437,19 +433,11 @@
   }
 
   async function toggleStar() {
-    if (!detail) return;
-    const on = !anyStarred;
-    const h = mail.highlighted;
-    mail.patchThreadRow(detail.id, { isStarred: on });
-    if (h) void api.setStarred(await mail.idsOf(h), on);
+    if (detail) await mail.toggleHighlighted("isStarred");
   }
 
   async function toggleRead() {
-    if (!detail) return;
-    const next = !isRead;
-    const h = mail.highlighted;
-    mail.patchThreadRow(detail.id, { isRead: next });
-    if (h) void api.markRead(await mail.idsOf(h), next);
+    if (detail) await mail.toggleHighlighted("isRead");
   }
 
   // Fork addition: answer a sender who asked for a read receipt. The bar

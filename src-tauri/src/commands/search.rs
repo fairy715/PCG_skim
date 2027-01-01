@@ -353,12 +353,12 @@ fn excerpt(body: &str, terms: &[Vec<char>]) -> Option<String> {
 pub async fn thread_message_ids(
     state: State<'_, AppState>,
     thread_id: i64,
-    in_trash: bool,
+    role: Option<String>,
 ) -> Result<Vec<i64>> {
     state
         .db
         .read("thread_message_ids", move |conn| {
-            message_ids_for_threads(conn, &[thread_id], in_trash)
+            message_ids_for_threads(conn, &[thread_id], role.as_deref())
         })
         .await
 }
@@ -370,24 +370,26 @@ pub async fn thread_message_ids(
 pub async fn thread_message_ids_bulk(
     state: State<'_, AppState>,
     thread_ids: Vec<i64>,
-    in_trash: bool,
+    role: Option<String>,
 ) -> Result<Vec<i64>> {
     state
         .db
         .read("thread_message_ids_bulk", move |conn| {
-            message_ids_for_threads(conn, &thread_ids, in_trash)
+            message_ids_for_threads(conn, &thread_ids, role.as_deref())
         })
         .await
 }
 
-/// The messages a conversation stands for in the list it is shown in. In the
-/// trash that is what is in the trash; everywhere else it is the rest: what
-/// was thrown away earlier is not archived along, nor thrown away twice, which
-/// is for good. (Found by a search, a conversation may have nothing else.)
+/// The messages a conversation stands for in the list it is shown in, by the
+/// role of that list's folder. In the trash that is what is in the trash, and
+/// in Drafts the drafts. Everywhere else it is the rest: what was thrown away
+/// earlier is not archived along, nor thrown away twice, which is for good; and
+/// an answer on its way out still goes out. (Found by a search, a conversation
+/// may have nothing else.)
 fn message_ids_for_threads(
     conn: &rusqlite::Connection,
     thread_ids: &[i64],
-    in_trash: bool,
+    role: Option<&str>,
 ) -> rusqlite::Result<Vec<i64>> {
     if thread_ids.is_empty() {
         return Ok(Vec::new());
@@ -396,19 +398,29 @@ fn message_ids_for_threads(
     // statement cache entry — stays the same whatever the count.
     let ids = serde_json::json!(thread_ids).to_string();
     let mut stmt = conn.prepare_cached(
-        "SELECT m.id, COALESCE(f.role, '') = 'trash'
+        "SELECT m.id, COALESCE(f.role, '')
          FROM messages m JOIN json_each(?1) j ON j.value = m.thread_id
          JOIN folders f ON f.id = m.folder_id",
     )?;
-    let all = stmt
+    let mut all = stmt
         .query_map(rusqlite::params![ids], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<(i64, bool)>>>()?;
-    let of = |trashed: bool| -> Vec<i64> {
-        let these = all.iter().filter(|(_, t)| *t == trashed);
-        these.map(|(id, _)| *id).collect()
-    };
-    let here = of(in_trash);
-    Ok(if here.is_empty() { of(!in_trash) } else { here })
+        .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+    let own = role.filter(|r| matches!(*r, "trash" | "drafts"));
+    if own != Some("drafts") {
+        let mut kept = Vec::new();
+        for (id, role) in all {
+            if role != "drafts" || !crate::db::drafts::is_going_out(conn, id)? {
+                kept.push((id, role));
+            }
+        }
+        all = kept;
+    }
+    let (here, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, role)| match own {
+        Some(own) => role == own,
+        None => role != "trash",
+    });
+    let these = if here.is_empty() { rest } else { here };
+    Ok(these.into_iter().map(|(id, _)| id).collect())
 }
 
 #[cfg(test)]
@@ -460,7 +472,7 @@ mod thread_id_tests {
                 rusqlite::params![threads[0], ids[1]],
             )?;
 
-            let mut got = message_ids_for_threads(conn, &[threads[0], threads[2]], false)?;
+            let mut got = message_ids_for_threads(conn, &[threads[0], threads[2]], None)?;
             got.sort_unstable();
             // Both messages of the first thread, plus the single-message one —
             // and nothing from the thread that was never named.
@@ -476,15 +488,37 @@ mod thread_id_tests {
                  UPDATE messages SET folder_id = (SELECT id FROM folders WHERE role = 'trash')
                   WHERE uid = 2;",
             )?;
-            assert_eq!(message_ids_for_threads(conn, &[threads[0]], false)?, [ids[0]]);
-            assert_eq!(message_ids_for_threads(conn, &[threads[0]], true)?, [ids[1]]);
+            assert_eq!(message_ids_for_threads(conn, &[threads[0]], Some("inbox"))?, [ids[0]]);
+            assert_eq!(message_ids_for_threads(conn, &[threads[0]], Some("trash"))?, [ids[1]]);
+            // An answer in Drafts goes along with its conversation, unless it
+            // is on its way out. In Drafts it is the answer alone.
+            conn.execute_batch(
+                "INSERT INTO folders (account_id, imap_name, role, display_name)
+                 VALUES ('a1', 'Drafts', 'drafts', 'Drafts');
+                 UPDATE messages SET folder_id = (SELECT id FROM folders WHERE role = 'drafts')
+                  WHERE uid = 2;",
+            )?;
+            let of = |role| {
+                let mut ids = message_ids_for_threads(conn, &[threads[0]], Some(role)).unwrap();
+                ids.sort_unstable();
+                ids
+            };
+            assert_eq!(of("drafts"), [ids[1]]);
+            assert_eq!(of("inbox"), [ids[0], ids[1]]);
+            let draft = crate::db::drafts::create(conn, "a1", "reply", None, "x@x.com", "", "")?;
+            crate::db::drafts::relink_origin(conn, draft.id, ids[1])?;
+            let payload = serde_json::json!({ "draftId": draft.id });
+            crate::db::bodies::enqueue_op(conn, "a1", "send", &payload)?;
+            let of = |role| message_ids_for_threads(conn, &[threads[0]], Some(role)).unwrap();
+            assert_eq!(of("drafts"), [ids[1]]);
+            assert_eq!(of("inbox"), [ids[0]]);
             conn.execute("UPDATE messages SET folder_id = (SELECT id FROM folders WHERE role = 'trash')", [])?;
-            assert_eq!(message_ids_for_threads(conn, &[threads[0]], false)?.len(), 2);
+            assert_eq!(message_ids_for_threads(conn, &[threads[0]], Some("inbox"))?.len(), 2);
 
             // No threads means no query and no ids — not "everything".
-            assert!(message_ids_for_threads(conn, &[], false)?.is_empty());
+            assert!(message_ids_for_threads(conn, &[], None)?.is_empty());
             // An id that matches no thread contributes nothing.
-            assert!(message_ids_for_threads(conn, &[999_999], false)?.is_empty());
+            assert!(message_ids_for_threads(conn, &[999_999], None)?.is_empty());
             Ok(())
         })
         .unwrap();

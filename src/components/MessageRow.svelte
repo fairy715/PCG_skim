@@ -113,6 +113,7 @@
         <bdi class="names">{thread.participants?.length ? thread.participants.join("; ") : thread.fromName}</bdi>
         {#if thread.messageCount > 1}<span class="mcount">{thread.messageCount}</span>{/if}
       </span>
+      {#if thread.hasAttachments}<span class="clip" role="img" aria-label={t("list.filter_attachments")}>📎</span>{/if}
       <span class="date">{formatDate(thread.date)}</span>
     </div>
     <div class="subject">
@@ -271,6 +272,11 @@
     font-weight: 600;
     line-height: 1;
     color: var(--surface);
+    flex-shrink: 0;
+  }
+  .clip {
+    margin-left: auto;
+    font-size: 10px;
     flex-shrink: 0;
   }
   .date {

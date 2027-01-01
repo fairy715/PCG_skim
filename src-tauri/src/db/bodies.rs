@@ -691,7 +691,8 @@ pub fn enqueue_held_op(
 
 /// Take back a letter that has not come due. The engine only starts an op
 /// whose hold has run out, and this only takes one whose hold has not, so the
-/// two can never both have it. The op stays, as one that was not sent: until
+/// two can never both have it. One that was tried and waits for its next turn
+/// is not for this: it may be out (see [`stop_waiting`]). The op stays, as one that was not sent: until
 /// its draft is sent or thrown away, the letter must not go with its window.
 /// Returns the op's payload when it was still held, `None` when it is already
 /// the engine's (or gone).
@@ -701,7 +702,8 @@ pub fn take_back(conn: &Connection, op_id: i64) -> rusqlite::Result<Option<serde
             "UPDATE pending_ops SET state = 'failed',
                     payload = json_set(payload, '$.error', 'undone')
              WHERE id = ?1 AND kind = 'send' AND state = 'pending'
-               AND not_before > unixepoch() AND json_valid(payload)
+               AND attempts = 0 AND not_before > unixepoch() AND json_valid(payload)
+               AND json_extract(payload, '$.maybeOut') IS NULL
              RETURNING payload",
             [op_id],
             |r| r.get(0),
@@ -1279,6 +1281,16 @@ mod held_op_tests {
             assert_eq!(due(conn), Some(op));
             assert_eq!(take_back(conn, op)?, None);
             assert_eq!(due(conn), Some(op), "still queued for the engine");
+            // Tried, and waiting for its next turn: it may be out already, and
+            // is not simply "undone".
+            note_held_up(conn, op, &SkimError::other("send_interrupted", "x"))?;
+            count_failure(conn, op)?;
+            assert_eq!(due(conn), None);
+            assert_eq!(take_back(conn, op)?, None);
+            assert_eq!(stop_waiting(conn, op)?, Some(7));
+            let payload: String =
+                conn.query_row("SELECT payload FROM pending_ops", [], |r| r.get(0))?;
+            assert!(payload.contains("held:interrupted"), "{payload}");
             Ok(())
         })
         .unwrap();

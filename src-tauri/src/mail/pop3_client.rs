@@ -140,7 +140,11 @@ impl<S: Stream> Pop3<S> {
         } else if let Some(rest) = text.strip_prefix("-ERR") {
             Err(proto(rest.trim().to_string()))
         } else {
-            Err(proto(format!("unexpected reply: {text}")))
+            // Neither yes nor no: what comes next cannot be trusted either.
+            Err(SkimError::other(
+                "pop3_garbled",
+                format!("unexpected reply: {text}"),
+            ))
         }
     }
 

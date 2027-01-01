@@ -584,17 +584,31 @@ pub fn waiting_send(conn: &Connection, draft_id: i64) -> rusqlite::Result<Option
     .optional()
 }
 
+/// The draft a message in the Drafts folder is the saved copy of.
+const DRAFT_OF: &str = "SELECT d.id FROM messages m
+     JOIN folders f ON f.id = m.folder_id AND f.role = 'drafts'
+     JOIN drafts d ON d.account_id = m.account_id
+                  AND (d.origin_message_id = m.id
+                       OR d.imap_message_id = m.message_id COLLATE NOCASE)
+     WHERE m.id = ?1";
+
+/// Whether a message is the saved copy of a letter that waits to go out.
+pub fn is_going_out(conn: &Connection, message_id: i64) -> rusqlite::Result<bool> {
+    for draft in conn
+        .prepare_cached(DRAFT_OF)?
+        .query_map([message_id], |r| r.get(0))?
+    {
+        if waiting_send(conn, draft?)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// These messages are being deleted: those that are saved drafts are not to go
 /// out any more either.
 pub fn do_not_send(conn: &Connection, message_ids: &[i64]) -> rusqlite::Result<()> {
-    let mut drafts = conn.prepare(
-        "SELECT d.id FROM messages m
-         JOIN folders f ON f.id = m.folder_id AND f.role = 'drafts'
-         JOIN drafts d ON d.account_id = m.account_id
-                      AND (d.origin_message_id = m.id
-                           OR d.imap_message_id = m.message_id COLLATE NOCASE)
-         WHERE m.id = ?1",
-    )?;
+    let mut drafts = conn.prepare(DRAFT_OF)?;
     for id in message_ids {
         for draft in drafts.query_map([id], |r| r.get::<_, i64>(0))? {
             conn.execute(
@@ -633,6 +647,19 @@ pub fn forget_failed(conn: &Connection, draft_id: i64, kind: &str) -> rusqlite::
              WHERE kind = ?2 AND state = 'failed' AND {OP_DRAFT} = ?1"
         ),
         params![draft_id, kind],
+    )?;
+    Ok(())
+}
+
+/// The letter was taken back by the user, and is now saved as a draft.
+pub fn forget_undone(conn: &Connection, draft_id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "DELETE FROM pending_ops
+             WHERE kind = 'send' AND state = 'failed' AND {OP_DRAFT} = ?1
+               AND json_extract(payload, '$.error') = 'undone'"
+        ),
+        [draft_id],
     )?;
     Ok(())
 }

@@ -712,7 +712,7 @@ export const mail = {
     try {
       const ids = await mail.idsOf(h);
       if (ids.length === 0) return;
-      mail.removeRowsFromList(mail.rowsOf(h));
+      mail.removeRowsFromList(mail.rowsOf(h), true);
       if (state.selectedThreadId === h.threadId && state.selectedMessageId === h.messageId) {
         state.selectedThreadId = null;
         state.selectedMessageId = null;
@@ -1056,8 +1056,11 @@ export const mail = {
 
   /** Optimistically drop specific rows — the bulk path, which acts on exactly
    *  the rows that were ticked rather than on whole threads. */
-  removeRowsFromList(keys: number[]) {
+  /** With `advance`, the row that comes into the place of the one that was open
+   *  is opened: going through one's mail is one key after another. */
+  removeRowsFromList(keys: number[], advance = false) {
     const dropped = new Set(keys);
+    const at = state.threads.findIndex((t) => dropped.has(rowKey(t)));
     const wasHighlighted = state.threads.some(
       (t) =>
         dropped.has(rowKey(t)) &&
@@ -1067,8 +1070,10 @@ export const mail = {
     );
     state.threads = state.threads.filter((t) => !dropped.has(rowKey(t)));
     if (wasHighlighted) {
-      state.selectedThreadId = null;
-      state.selectedMessageId = null;
+      // At the end of the list it is the one above.
+      const next = advance ? (state.threads[at] ?? state.threads[at - 1]) : undefined;
+      state.selectedThreadId = next?.id ?? null;
+      state.selectedMessageId = next?.messageId ?? null;
     }
     state.selectedKeys = state.selectedKeys.filter((k) => !dropped.has(k));
     if (state.anchorKey !== null && dropped.has(state.anchorKey)) state.anchorKey = null;

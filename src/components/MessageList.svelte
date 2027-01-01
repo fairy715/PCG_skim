@@ -4,6 +4,7 @@
   import { api, type ListFilter, type ListSort } from "../lib/api";
   import type { MessageMeta, ThreadRow } from "../lib/types";
   import { folderLabel } from "../lib/folders";
+  import { dayOf } from "../lib/dates";
   import { groupOf } from "../lib/listGroups";
   import { getLocale, t } from "../lib/i18n/index.svelte";
   import { ai } from "../lib/stores/ai.svelte";
@@ -136,7 +137,7 @@
     const now = new Date();
     return d.toDateString() === now.toDateString()
       ? d.toLocaleTimeString(getLocale(), { hour: "numeric", minute: "2-digit" })
-      : d.toLocaleDateString(getLocale(), { month: "short", day: "numeric" });
+      : dayOf(unix);
   }
 
   // Rows with a heading wherever the group changes. Recomputed against the
@@ -231,6 +232,52 @@
     scrollTop = 0;
   });
 
+  // The keys move through the list: what they come to is to be seen. A click
+  // is on a row that is, and a list that is read again stays where it is.
+  $effect(() => {
+    const threadId = mail.selectedThreadId;
+    const messageId = mail.selectedMessageId;
+    if (threadId === null) return;
+    untrack(() => {
+      const i = items.findIndex(
+        (item) =>
+          item.kind === "row" &&
+          item.thread.id === threadId &&
+          (mail.groupThreads || item.thread.messageId === messageId),
+      );
+      if (i < 0 || !rowsEl) return;
+      // A message picked out of a conversation is not the row above it.
+      if (mail.groupThreads && messageId !== null) return;
+      const [top, bottom] = [tops[i], tops[i + 1]];
+      if (top < rowsEl.scrollTop) rowsEl.scrollTop = Math.max(0, top - HEAD_H);
+      else if (bottom > rowsEl.scrollTop + rowsEl.clientHeight) {
+        // A little further: rows are a fraction higher than they measure.
+        rowsEl.scrollTop = bottom - rowsEl.clientHeight + 8;
+      }
+    });
+  });
+
+  // ---- emptying the trash (fork addition) ---------------------------------
+  // Said twice: what goes from there is gone for good.
+  const trash = $derived(
+    !mail.unified && mail.selectedFolder?.role === "trash" && mail.threads.length > 0 && mail.listFilter === "all"
+      ? mail.selectedFolder
+      : null,
+  );
+  let emptying = $state<{ folderId: number; count: number } | null>(null);
+  async function emptyTrash() {
+    const folder = trash;
+    if (!folder) return;
+    if (emptying?.folderId !== folder.id) {
+      const count = await api.folderMessageCount(folder.id).catch(() => 0);
+      if (count > 0) emptying = { folderId: folder.id, count };
+      return;
+    }
+    emptying = null;
+    mail.removeRowsFromList(mail.threads.map(rowKey));
+    await api.emptyTrash(folder.id).catch(() => mail.noteError(t("ops.delete_failed")));
+  }
+
   function onScroll() {
     if (!rowsEl) return;
     scrollTop = rowsEl.scrollTop;
@@ -265,6 +312,16 @@
         </button>
       {/if}
       <div class="head-right">
+        {#if trash}
+          <button
+            class="empty-trash microlabel"
+            class:sure={emptying?.folderId === trash.id}
+            onclick={() => void emptyTrash()}
+            onblur={() => (emptying = null)}
+          >
+            {emptying?.folderId === trash.id ? t("list.empty_trash_sure", { n: emptying.count }) : t("list.empty_trash")}
+          </button>
+        {/if}
         {#if recapAvailable}
           <button class="recap-chip" onclick={openRecap}>✦ {t("ai.recap")}</button>
         {/if}
@@ -478,6 +535,16 @@
     border-radius: 3px;
     padding: 0 4px;
     flex-shrink: 0;
+  }
+  .empty-trash {
+    color: var(--text-dim);
+    white-space: nowrap;
+  }
+  .empty-trash:hover {
+    color: var(--text);
+  }
+  .empty-trash.sure {
+    color: var(--danger);
   }
   .child-clip {
     font-size: 10px;

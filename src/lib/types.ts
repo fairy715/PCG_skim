@@ -69,6 +69,8 @@ export interface ThreadRow {
   /** Fork: everyone who wrote in the conversation, newest first (grouped rows
    *  of several messages only). */
   participants?: string[];
+  /** Fork: it went to somebody else, with the user in the copies. */
+  isCopy?: boolean;
 }
 
 export interface Address {

@@ -23,6 +23,7 @@
         if (settings.locale) await setLocale(settings.locale as never);
         // Match the stored theme (the main window owns migration write-back).
         ui.hydrate(settings.theme);
+        ui.hydrateZoom(settings.zoom);
       } catch {
         // best effort
       }

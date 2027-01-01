@@ -660,6 +660,7 @@ pub async fn open_ai_window(app: AppHandle, session_id: u64, title: String) -> R
     .title(title)
     .inner_size(640.0, 760.0)
     .min_inner_size(420.0, 420.0)
+    .prevent_overflow()
     .decorations(false)
     .center()
     .build()

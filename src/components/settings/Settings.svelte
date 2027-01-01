@@ -13,7 +13,7 @@
   import { createOllamaDetection, ollamaV1 } from "../../lib/ollama-detect.svelte";
   import { ai } from "../../lib/stores/ai.svelte";
   import { mail } from "../../lib/stores/mail.svelte";
-  import { ui } from "../../lib/stores/ui.svelte";
+  import { ui, ZOOMS } from "../../lib/stores/ui.svelte";
   import { updater } from "../../lib/stores/update.svelte";
   import type { Account, Lightness, Temperature } from "../../lib/types";
   import ConnectForm from "../onboarding/ConnectForm.svelte";
@@ -932,6 +932,7 @@
     ["write", "settings.write_undo", "undo send recall attachment 復原 撤回 附件"],
     ["look", "settings.language", "language bahasa 語言 中文 english"],
     ["look", "settings.theme", "theme dark light color 主題 深色 淺色"],
+    ["look", "settings.zoom", "font text size zoom larger 字 大小 放大"],
     ["look", "settings.group_threads", "thread conversation group 對話"],
     ["look", "settings.images", "images remote tracking pictures 圖片"],
     ["look", "settings.autostart", "startup autostart windows boot 開機"],
@@ -1554,6 +1555,19 @@
                           <span class="theme-name">{t(`theme.${light}`)} · {t(`theme.${temp}`)}</span>
                         </div>
                       {/each}
+                    {/each}
+                  </div>
+                </div>
+              </div>
+              <div class="srow">
+                <div class="slabel">
+                  <span class="sname">{t("settings.zoom")}</span>
+                  <span class="shint">{t("settings.zoom_hint")}</span>
+                </div>
+                <div class="sval">
+                  <div class="chips">
+                    {#each ZOOMS as zoom (zoom)}
+                      <button class="chip" class:active={ui.zoom === zoom} onclick={() => ui.setZoom(zoom)}>{zoom}%</button>
                     {/each}
                   </div>
                 </div>

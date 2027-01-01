@@ -382,6 +382,7 @@ pub fn list_threads(
                 has_attachments: r.get::<_, i64>(8)? != 0,
                 message_count: r.get(9)?,
                 participants: Vec::new(),
+                is_copy: false,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -426,6 +427,39 @@ fn fill_recipients(
     Ok(rows)
 }
 
+/// Tell the rows of mail that went to somebody else, with the user in the
+/// copies. Takes what [`fill_recipients`] takes.
+fn mark_copies(
+    conn: &Connection,
+    rows: &mut [ThreadRow],
+    folders: &str,
+    who: &dyn rusqlite::ToSql,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT m.to_addrs, m.cc_addrs, a.email FROM messages m
+         JOIN accounts a ON a.id = m.account_id
+         WHERE m.thread_id = ?2 AND (?3 IS NULL OR m.id = ?3) AND m.{folders}
+         ORDER BY m.date DESC, m.id DESC LIMIT 1"
+    ))?;
+    for row in rows {
+        let found = stmt
+            .query_row(params![who, row.id, row.message_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((to, cc, own)): Option<(Option<String>, Option<String>, String)> = found else {
+            continue;
+        };
+        let names = |list: Option<String>| {
+            addresses_from_json(list.as_deref())
+                .iter()
+                .any(|a| a.addr.eq_ignore_ascii_case(&own))
+        };
+        row.is_copy = names(cc) && !names(to);
+    }
+    Ok(())
+}
+
 fn is_written_here(role: Option<&str>) -> bool {
     matches!(role, Some("sent" | "drafts"))
 }
@@ -433,7 +467,7 @@ fn is_written_here(role: Option<&str>) -> bool {
 /// The same for the list of one folder, whatever it is.
 fn named(
     conn: &Connection,
-    rows: Vec<ThreadRow>,
+    mut rows: Vec<ThreadRow>,
     folder_id: i64,
     grouped: bool,
 ) -> rusqlite::Result<Vec<ThreadRow>> {
@@ -444,8 +478,10 @@ fn named(
         .optional()?
         .flatten();
     if is_written_here(role.as_deref()) {
-        fill_recipients(conn, rows, "folder_id = ?1", &folder_id)
-    } else if grouped {
+        return fill_recipients(conn, rows, "folder_id = ?1", &folder_id);
+    }
+    mark_copies(conn, &mut rows, "folder_id = ?1", &folder_id)?;
+    if grouped {
         fill_participants(conn, rows)
     } else {
         Ok(rows)
@@ -455,14 +491,19 @@ fn named(
 /// And for a folder across all mailboxes.
 fn named_unified(
     conn: &Connection,
-    rows: Vec<ThreadRow>,
+    mut rows: Vec<ThreadRow>,
     role: Option<&str>,
     grouped: bool,
 ) -> rusqlite::Result<Vec<ThreadRow>> {
     if is_written_here(role) {
         let folders = "folder_id IN (SELECT id FROM folders WHERE role = ?1)";
-        fill_recipients(conn, rows, folders, &role)
-    } else if grouped {
+        return fill_recipients(conn, rows, folders, &role);
+    }
+    if role.is_some() {
+        let folders = "folder_id IN (SELECT id FROM folders WHERE role = ?1)";
+        mark_copies(conn, &mut rows, folders, &role)?;
+    }
+    if grouped {
         fill_participants(conn, rows)
     } else {
         Ok(rows)
@@ -548,6 +589,7 @@ pub fn list_messages(
                 has_attachments: r.get::<_, i64>(9)? != 0,
                 message_count: 1,
                 participants: Vec::new(),
+                is_copy: false,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -684,6 +726,7 @@ pub fn list_unified_threads(
                 has_attachments: r.get::<_, i64>(8)? != 0,
                 message_count: r.get(9)?,
                 participants: Vec::new(),
+                is_copy: false,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -735,6 +778,7 @@ pub fn list_unified_messages(
                 has_attachments: r.get::<_, i64>(9)? != 0,
                 message_count: 1,
                 participants: Vec::new(),
+                is_copy: false,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1155,6 +1199,27 @@ mod tests {
             assert_eq!(names(unified), ["Hans", "c@x.com", "Kiya; b@x.com"]);
             let unified = list_unified_threads(conn, Some("sent"), None, 0, 9, sort, all)?;
             assert_eq!(names(unified), ["Hans", "c@x.com"]);
+            // To oneself, as a copy, and to a group one may be in.
+            let copies = |to: &str, cc: &str| {
+                let list = |addr: &str| format!(r#"[{{"name":null,"addr":"{addr}"}}]"#);
+                conn.execute(
+                    "UPDATE messages SET to_addrs = ?1, cc_addrs = ?2 WHERE folder_id = 1",
+                    [list(to), list(cc)],
+                )
+                .unwrap();
+                let grouped = list_threads(conn, 1, 0, 9, sort, all).unwrap()[0].is_copy;
+                assert_eq!(
+                    list_messages(conn, 1, 0, 9, sort, all).unwrap()[0].is_copy,
+                    grouped
+                );
+                let role = Some("inbox");
+                let unified = list_unified_threads(conn, role, None, 0, 9, sort, all).unwrap();
+                assert_eq!(unified[0].is_copy, grouped);
+                grouped
+            };
+            assert!(copies("boss@x.com", "Me@x.com"));
+            assert!(!copies("me@x.com", "me@x.com"));
+            assert!(!copies("all-staff@x.com", "boss@x.com"));
             // To nobody yet, and mail that came in: as ever.
             assert_eq!(names(list_messages(conn, 3, 0, 9, sort, all)?), [""]);
             assert_eq!(names(list_messages(conn, 1, 0, 9, sort, all)?), [""]);

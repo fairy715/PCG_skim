@@ -463,6 +463,8 @@ pub fn run() {
             commands::mail::delete_folder,
             commands::mail::unsubscribe,
             commands::mail::save_attachment,
+            commands::mail::save_attachments,
+            commands::mail::empty_trash,
             commands::mail::open_attachment,
             commands::mail::sync_now,
             commands::mail::take_pending_open,

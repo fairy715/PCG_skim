@@ -203,6 +203,7 @@
           // normalized string back once if migration changed it.
           const normalized = ui.hydrate(settings.theme);
           if (settings.theme !== normalized) void api.setSetting("theme", normalized).catch(() => {});
+          ui.hydrateZoom(settings.zoom);
           if (settings.sidebar_collapsed) ui.setSidebarCollapsed(settings.sidebar_collapsed === "on");
         } catch {
           // settings are best-effort at boot
@@ -385,6 +386,9 @@
     if (
       palette.open ||
       ui.shortcutsOpen ||
+      // Neither is the list: what is highlighted behind them is out of sight.
+      ui.settingsOpen ||
+      ui.contactsOpen ||
       ui.movePicker !== null ||
       ui.folderEditor !== null ||
       // The expanded chat covers the list: don't archive or move what is behind
@@ -399,6 +403,10 @@
     // The in-pane draft editor owns the keyboard — don't let list shortcuts
     // (archive/reply/star…) act on the draft being edited.
     if (mail.selectedFolder?.role === "drafts" && draftEditorId !== null) return;
+
+    // Held down, these would go through the whole list.
+    const files = e.code === "KeyE" || e.key === "Delete" || e.key === "#" || e.key === "!";
+    if (files && e.repeat) return;
 
     switch (e.code) {
       case "KeyJ":
@@ -469,6 +477,13 @@
       case ".":
         e.preventDefault();
         ui.toggleSidebar();
+        break;
+      case "ArrowDown":
+      case "ArrowUp":
+        // With nothing open the keys scroll, as they do everywhere.
+        if (mail.selectedThreadId === null) break;
+        e.preventDefault();
+        moveSelection(e.key === "ArrowDown" ? 1 : -1);
         break;
       case "#":
       case "Delete":

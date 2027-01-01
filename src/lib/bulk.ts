@@ -84,7 +84,7 @@ export async function moveRowsTo(rows: ThreadRow[], folderId: number): Promise<v
   if (rows.some((r) => r.accountId !== rows[0].accountId)) return;
   const ids = await messageIdsFor(rows);
   if (ids.length === 0) return;
-  mail.removeRowsFromList(rows.map(rowKey));
+  mail.removeRowsFromList(rows.map(rowKey), rows.length === 1);
   if (rows.some((r) => mail.isSelected(rowKey(r)))) mail.clearSelection();
   void api.moveMessages(ids, folderId);
 }

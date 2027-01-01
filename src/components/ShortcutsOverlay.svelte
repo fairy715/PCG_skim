@@ -19,8 +19,8 @@
     {
       title: t("shortcuts.nav"),
       rows: [
-        { label: t("shortcuts.next"), keys: ["J"] },
-        { label: t("shortcuts.prev"), keys: ["K"] },
+        { label: t("shortcuts.next"), keys: ["J", "↓"] },
+        { label: t("shortcuts.prev"), keys: ["K", "↑"] },
         { label: t("shortcuts.select"), keys: ["X"] },
         { label: t("shortcuts.select_all"), keys: ["Ctrl A"] },
         { label: t("shortcuts.clear"), keys: ["Esc"] },
@@ -64,6 +64,7 @@
         ...(mail.accounts.length > 1
           ? [{ label: t("accounts.switch"), keys: ["Ctrl 1…9"] }]
           : []),
+        { label: t("settings.zoom"), keys: ["Ctrl +", "Ctrl -"] },
         { label: t("palette.toggle_sidebar"), keys: ["."] },
         { label: t("shortcuts.title"), keys: ["?"] },
       ],

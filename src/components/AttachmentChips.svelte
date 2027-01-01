@@ -10,6 +10,18 @@
   // Likewise for a file that never made it onto this computer.
   let problem = $state("");
 
+  // Fork: several at once, into one folder.
+  let savedAll = $state("");
+  async function saveAll() {
+    savedAll = "";
+    await attempt(async () => {
+      const all = await api.saveAttachments(attachments.map((a) => a.id));
+      if (!all) return;
+      savedAll = t("reading.saved_all", { n: all.saved, folder: all.folder });
+      if (all.missing.length > 0) savedAll += ` ${t("reading.saved_all_missing", { files: all.missing.join(", ") })}`;
+    });
+  }
+
   async function attempt(action: () => Promise<unknown>) {
     problem = "";
     try {
@@ -32,7 +44,12 @@
 </script>
 
 <div class="chips">
-  <div class="microlabel">{t("reading.attachments")}</div>
+  <div class="microlabel head">
+    {t("reading.attachments")}
+    {#if attachments.length > 1}
+      <button class="save-all" onclick={() => void saveAll()}>{t("reading.save_all")}</button>
+    {/if}
+  </div>
   <div class="row">
     {#each attachments as a (a.id)}
       <div class="chip">
@@ -51,6 +68,9 @@
       </div>
     {/each}
   </div>
+  {#if savedAll}
+    <div class="blocked">{savedAll}</div>
+  {/if}
   {#if problem}
     <div class="blocked">{problem}</div>
   {/if}
@@ -59,6 +79,20 @@
 <style>
   .chips {
     margin-top: 16px;
+  }
+  .head {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+  }
+  .save-all {
+    font: inherit;
+    color: var(--text-dim);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .save-all:hover {
+    color: var(--text);
   }
   .blocked {
     margin-top: 8px;

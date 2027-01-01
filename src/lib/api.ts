@@ -218,6 +218,11 @@ export const api = {
     invoke<"submitted" | "opened">("unsubscribe", { messageId }),
   saveAttachment: (attachmentId: number) =>
     invoke<string | null>("save_attachment", { attachmentId }),
+  /** Into one folder the user picks; `null` when they picked none. */
+  saveAttachments: (attachmentIds: number[]) =>
+    invoke<{ folder: string; saved: number; missing: string[] } | null>("save_attachments", { attachmentIds }),
+  /** For good: the caller has asked. */
+  emptyTrash: (folderId: number) => invoke<void>("empty_trash", { folderId }),
   openAttachment: (attachmentId: number) => invoke<void>("open_attachment", { attachmentId }),
   syncNow: (accountId?: string) => invoke<void>("sync_now", { accountId: accountId ?? null }),
   takePendingOpen: () =>

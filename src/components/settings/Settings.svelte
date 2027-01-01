@@ -109,6 +109,12 @@
   let autostart = $state(true);
   // Which account's disconnect button is in its "confirm?" state.
   let confirmingRemoveId = $state<string | null>(null);
+  /** Letters of that account that are in no folder, and in no export. */
+  let lettersLeft = $state(0);
+  async function confirmRemove(id: string) {
+    lettersLeft = await api.lettersInNoFolder(id).catch(() => 0);
+    confirmingRemoveId = id;
+  }
   // Settings-hosted "add another mailbox": swaps the panel body for the
   // connect form.
   let addingAccount = $state(false);
@@ -798,11 +804,15 @@
       }
       exportsState[account.id] = {
         busy: false,
-        line: t("settings.export_done", {
-          count: done.messages.toLocaleString(),
-          folders: done.folders.toLocaleString(),
-          path: done.path,
-        }),
+        line:
+          t("settings.export_done", {
+            count: done.messages.toLocaleString(),
+            folders: done.folders.toLocaleString(),
+            path: done.path,
+          }) +
+          (done.missing > 0
+            ? ` ${t("settings.export_missing", { count: done.missing.toLocaleString() })}`
+            : ""),
         error: false,
       };
     } catch (e) {
@@ -871,7 +881,10 @@
     if (p.phase === "running") {
       return t("settings.import_running", { done: n(p.done), total: n(p.total) });
     }
-    const failed = p.failed > 0 ? ` ${t("settings.import_some_failed", { count: n(p.failed) })}` : "";
+    const files = p.skipped.slice(0, 5).join(", ") + (p.skipped.length > 5 ? " …" : "");
+    const failed =
+      (p.failed > 0 ? ` ${t("settings.import_some_failed", { count: n(p.failed) })}` : "") +
+      (files ? ` ${t("settings.import_skipped", { files })}` : "");
     if (p.phase === "done") {
       const done =
         p.contacts > 0
@@ -1371,6 +1384,7 @@
                         : pop3
                           ? t("settings.remove_pop3_confirm")
                           : t("settings.remove_confirm")}
+                      {#if lettersLeft > 0}<br />{t("settings.remove_letters", { n: lettersLeft })}{/if}
                     </div>
                     {#if pop3 && exporting?.line}
                       <div class="export-line" class:warn={exporting.error} class:dim={!exporting.error}>
@@ -1398,7 +1412,7 @@
                     </div>
                   </div>
                 {:else}
-                  <button class="rare-link" onclick={() => (confirmingRemoveId = account.id)}>
+                  <button class="rare-link" onclick={() => void confirmRemove(account.id)}>
                     {archive
                       ? t("settings.remove_archive")
                       : pop3

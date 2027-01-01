@@ -98,7 +98,7 @@ fn pst_err(e: impl std::fmt::Display) -> SkimError {
 }
 
 /// A state of the import, as shown to the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
     Running,
@@ -108,7 +108,7 @@ pub enum Phase {
 }
 
 /// Running totals of one import.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
     pub account_id: String,
@@ -127,6 +127,15 @@ pub struct Progress {
     pub contacts: u64,
     /// Set when `phase` is `Error`.
     pub message: Option<String>,
+    /// Files and folders that were not read, or not to their end. How many
+    /// messages were in them nobody can say.
+    #[serde(default)]
+    pub skipped: Vec<String>,
+}
+
+/// Write down what an import leaves behind: where it was, never what it said.
+pub(crate) fn note(what: &str) {
+    crate::append_log("skim-import.log", what);
 }
 
 // ---- reading the file ------------------------------------------------------
@@ -878,7 +887,7 @@ impl<'a> Footing<'a> {
             _ => 0,
         };
         if falls >= 2 {
-            tracing::warn!(item, "passing over a PST item that stops the app");
+            note(&format!("passed over, the app closed on it twice: {item}"));
             passed.insert(item.to_string());
             let list = passed.iter().cloned().collect::<Vec<_>>().join("\n");
             self.db
@@ -892,6 +901,29 @@ impl<'a> Footing<'a> {
     }
 }
 
+/// What an earlier import passed over is read again once the file is another:
+/// Outlook's repair tool writes a new one in its place.
+fn another_file(db: &Db, account_id: &str, path: &Path) -> Result<()> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    let changed = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_secs());
+    let now = format!("{}|{changed}", meta.len());
+    let key = format!("pst_import_file:{account_id}");
+    db.with(|conn| {
+        let before = crate::db::queries::get_setting(conn, &key)?;
+        if before.is_some_and(|before| before != now) {
+            delete_setting(conn, &format!("pst_import_passed:{account_id}"))?;
+            delete_setting(conn, &at_key(account_id))?;
+        }
+        crate::db::queries::set_setting(conn, &key, &now)
+    })
+}
+
 fn run_with(
     db: &Db,
     data_dir: &Path,
@@ -901,6 +933,7 @@ fn run_with(
     report_every: u64,
     mut report: impl FnMut(&Progress),
 ) -> Result<Progress> {
+    another_file(db, account_id, path)?;
     let footing = Footing::new(db, account_id);
     if !footing.step("the file itself")? {
         return Err(SkimError::other(
@@ -918,6 +951,7 @@ fn run_with(
         failed: 0,
         contacts: 0,
         message: None,
+        skipped: Vec::new(),
     };
     let Some(Folders {
         mail: folders,
@@ -1015,10 +1049,7 @@ fn run_with(
                 Err(e) => {
                     tracing::warn!(node, error = %e, "cannot read PST message");
                     let folder = pst_folder.path.join("/");
-                    crate::append_log(
-                        "skim-import.log",
-                        &format!("{folder} message {node} could not be read: {e}"),
-                    );
+                    note(&format!("{folder} message {node} could not be read: {e}"));
                     progress.failed += 1;
                     continue;
                 }
@@ -1057,19 +1088,16 @@ fn run_with(
                     progress.imported += 1;
                     progress.failed += u64::from(incomplete);
                     if incomplete {
-                        crate::append_log(
-                            "skim-import.log",
-                            &format!(
-                                "{} message {node}: {} attachments could not be read",
-                                pst_folder.path.join("/"),
-                                opened.lost.max(1),
-                            ),
-                        );
+                        note(&format!(
+                            "{} message {node}: {} attachments could not be read",
+                            pst_folder.path.join("/"),
+                            opened.lost.max(1)
+                        ));
                     }
                     io_failures = 0;
                 }
                 Err(e) => {
-                    tracing::warn!(node, error = %e, "cannot store PST message");
+                    note(&format!("message {node} could not be stored: {e}"));
                     progress.failed += 1;
                     // One message that won't store is that message's problem.
                     // A run of write failures is the disk — full or gone — and
@@ -1153,6 +1181,26 @@ pub fn status() -> Vec<Progress> {
         .lock()
         .map(|r| r.values().filter_map(|run| run.last.clone()).collect())
         .unwrap_or_default()
+}
+
+/// How an account's last import ended. Few people sit in front of Settings
+/// until a large one is done.
+fn result_key(account_id: &str) -> String {
+    format!("import_result:{account_id}")
+}
+
+/// The last import of every account that has had one.
+pub fn results(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Progress>> {
+    let all: Vec<String> = conn
+        .prepare(
+            "SELECT s.value FROM accounts a JOIN settings s ON s.key = 'import_result:' || a.id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(all
+        .iter()
+        .filter_map(|result| serde_json::from_str(result).ok())
+        .collect())
 }
 
 /// Ask a running import to stop. It will not resume by itself afterwards;
@@ -1275,9 +1323,17 @@ pub fn launch(app: &AppHandle, db: &Db, data_dir: &Path, account_id: &str, path:
                     failed: 0,
                     contacts: 0,
                     message: Some(e.to_string()),
+                    skipped: Vec::new(),
                 }
             }
         };
+        if let Some(message) = &last.message {
+            note(&format!("import ended: {message}"));
+        }
+        if let Ok(result) = serde_json::to_string(&last) {
+            let key = result_key(&account_id);
+            let _ = db.with(|conn| crate::db::queries::set_setting(conn, &key, &result));
+        }
         ended(&db, &account_id, last.phase);
         let _ = app.emit("import:progress", &last);
         let _ = app.emit("folders:updated", serde_json::json!({}));

@@ -62,6 +62,8 @@ pub struct ExportAttachment {
 pub struct ExportSummary {
     pub folders: usize,
     pub messages: usize,
+    /// Attachments that are not on this computer any more, or never were.
+    pub missing: usize,
 }
 
 /// Exports being written right now.
@@ -157,6 +159,10 @@ pub async fn export_account(
                     if a.data.is_none() {
                         a.data = a.path.as_deref().and_then(|p| std::fs::read(p).ok());
                     }
+                    if a.data.is_none() && !a.inline {
+                        summary.missing += 1;
+                        stand_in(a);
+                    }
                 }
                 let raw = to_rfc822(&msg);
                 append_mbox(&mut out, msg.date, &raw)?;
@@ -167,6 +173,19 @@ pub async fn export_account(
         summary.folders += 1;
     }
     Ok((root, summary))
+}
+
+/// A note in the place of a file that is not here: with nothing at all, nobody
+/// would ever know that there was one.
+fn stand_in(a: &mut ExportAttachment) {
+    let name = a.filename.take().unwrap_or_else(|| "attachment".into());
+    a.data = Some(
+        format!("\"{name}\" was not on the computer this message was exported from.\r\n")
+            .into_bytes(),
+    );
+    a.filename = Some(format!("{name}.missing.txt"));
+    a.mime_type = Some("text/plain".into());
+    a.content_id = None;
 }
 
 /// Read messages with their bodies and attachment records.

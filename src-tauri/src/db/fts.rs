@@ -124,6 +124,10 @@ pub async fn catch_up(db: Db) {
             }
         }
     }
+    let pictures = move |conn: &mut Connection| super::bodies::file_pictures_some(conn, budget);
+    while let Ok(true) = db.call(pictures).await {
+        tokio::time::sleep(budget * 3).await;
+    }
 }
 
 #[cfg(test)]

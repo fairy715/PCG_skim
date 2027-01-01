@@ -365,7 +365,9 @@ pub async fn get_message_body(
 
     let mut attachments = state
         .db
-        .call(move |conn| bodies::list_attachments(conn, message_id))
+        .read("list_attachments", move |conn| {
+            bodies::list_attachments(conn, message_id)
+        })
         .await?;
 
     let invite = load_invite(&state, message_id).await;
@@ -744,7 +746,10 @@ pub async fn delete_messages(
         message_ids,
         "delete",
         json!({}),
-        bodies::remove_messages_local,
+        |conn, ids| {
+            crate::db::drafts::do_not_send(conn, ids)?;
+            bodies::remove_messages_local(conn, ids)
+        },
     )
     .await
 }
@@ -1028,6 +1033,7 @@ pub struct MboxExport {
     pub path: String,
     pub folders: usize,
     pub messages: usize,
+    pub missing: usize,
 }
 
 /// Write a downloaded (POP3) or archive account's mail out as one mbox file per
@@ -1078,6 +1084,7 @@ pub async fn export_mbox(
         path: root.to_string_lossy().into_owned(),
         folders: summary.folders,
         messages: summary.messages,
+        missing: summary.missing,
     }))
 }
 

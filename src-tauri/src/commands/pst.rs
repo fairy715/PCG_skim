@@ -129,10 +129,19 @@ pub fn cancel_pst_import(account_id: String) {
     pst_import::cancel(&account_id);
 }
 
-/// Imports in progress, for a settings view opened mid-import.
+/// Imports in progress, for a settings view opened mid-import, and how the
+/// last one of every other account ended.
 #[tauri::command]
-pub fn pst_import_status() -> Vec<pst_import::Progress> {
-    pst_import::status()
+pub async fn pst_import_status(state: State<'_, AppState>) -> Result<Vec<pst_import::Progress>> {
+    let mut all = state
+        .db
+        .read("import_results", |conn| pst_import::results(conn))
+        .await?;
+    for running in pst_import::status() {
+        all.retain(|p| p.account_id != running.account_id);
+        all.push(running);
+    }
+    Ok(all)
 }
 
 #[cfg(test)]

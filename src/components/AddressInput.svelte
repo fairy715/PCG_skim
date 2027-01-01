@@ -23,6 +23,8 @@
   ]);
   let open = $state(false);
   let active = $state(0);
+  /** The arrow keys were used: the line that is marked is the one wanted. */
+  let chosen = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let dirTimer: ReturnType<typeof setTimeout> | null = null;
   let seq = 0;
@@ -38,10 +40,11 @@
   }
 
   function onInput() {
-    // A pasted list one-per-line becomes a comma-separated one: a newline is
-    // never part of an address.
-    if (/[\r\n]/.test(value)) value = value.replace(/\s*[\r\n]+\s*/g, ", ");
+    // A pasted list one-per-line goes on one line: a newline is never part of
+    // an address. (Not with commas: a name may have one of its own.)
+    if (/[\r\n]/.test(value)) value = value.replace(/\s*[\r\n]+\s*/g, "; ");
     onchange?.();
+    chosen = false;
     const q = split().tail.trim();
     if (timer) clearTimeout(timer);
     if (dirTimer) clearTimeout(dirTimer);
@@ -89,16 +92,28 @@
       case "ArrowDown":
         e.preventDefault();
         active = (active + 1) % items.length;
+        chosen = true;
         break;
       case "ArrowUp":
         e.preventDefault();
         active = (active - 1 + items.length) % items.length;
+        chosen = true;
         break;
       case "Enter":
-      case "Tab":
+      case "Tab": {
+        // An address written out in full is meant, not one that has it inside:
+        // `colin@x.com` for `lin@x.com`.
+        const typed = split().tail.trim().toLowerCase();
+        const whole = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>.]{2,}$/.test(typed);
+        if (whole && !chosen && !items[active].addr.toLowerCase().startsWith(typed)) {
+          open = false;
+          if (e.key === "Enter") e.preventDefault();
+          break;
+        }
         e.preventDefault();
         pick(items[active]);
         break;
+      }
       case "Escape":
         e.stopPropagation();
         open = false;

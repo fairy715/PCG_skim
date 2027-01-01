@@ -55,6 +55,8 @@ export interface ImportProgress {
   /** People added to or updated in the address book from the file. */
   contacts: number;
   message: string | null;
+  /** Files and folders that were not read, or not to their end. */
+  skipped: string[];
 }
 
 /** An address-book entry (fork addition). `id` 0 means not stored yet. */
@@ -271,6 +273,8 @@ export const api = {
   /** Letters that could not be sent and are waiting for the user. */
   unsentDrafts: () => invoke<UnsentDraft[]>("unsent_drafts"),
   waitingSends: () => invoke<WaitingSends>("waiting_sends"),
+  /** Letters of an account that go with it and are in no export. */
+  lettersInNoFolder: (accountId: string) => invoke<number>("letters_in_no_folder", { accountId }),
   /** Take a letter that waits out of the queue; returns its draft. */
   stopWaiting: (opId: number) => invoke<number>("stop_waiting", { opId }),
   // Fork addition: "remind me if there's no reply".
@@ -315,7 +319,7 @@ export const api = {
   markFolderRead: (folderId: number | null, role: string | null) =>
     invoke<number>("mark_folder_read", { folderId, role }),
   exportMbox: (accountId: string) =>
-    invoke<{ path: string; folders: number; messages: number } | null>("export_mbox", { accountId }),
+    invoke<{ path: string; folders: number; messages: number; missing: number } | null>("export_mbox", { accountId }),
   /** A folder at the top level, or inside `parentId`. "/" in `name` nests further. */
   createFolder: (accountId: string, name: string, parentId: number | null = null) =>
     invoke<number>("create_folder", { accountId, name, parentId }),

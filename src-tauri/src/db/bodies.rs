@@ -231,6 +231,64 @@ const LISTED: &str = "message_id = ?1 AND (is_inline = 0 OR (
                    OR instr(lower(b.body_html),
                             'cid:' || lower(replace(content_id, '@', '%40'))) > 0))))";
 
+/// The id below which [`file_pictures_some`] has yet to look; 0 when done.
+const PICTURES_KEY: &str = "pictures_filed_below";
+
+/// Go through mail stored by earlier versions, newest first, for at most
+/// `budget`: a picture the text does not show is a file, and a file without a
+/// name gets one. Only then do the paperclip, the filter and the search know
+/// of it. Returns whether there is more.
+pub fn file_pictures_some(
+    conn: &mut Connection,
+    budget: std::time::Duration,
+) -> rusqlite::Result<bool> {
+    let started = std::time::Instant::now();
+    let below = super::queries::get_setting(conn, PICTURES_KEY)?.and_then(|v| v.parse().ok());
+    let mut next: i64 = below.unwrap_or(i64::MAX);
+    if next == 0 {
+        return Ok(false);
+    }
+    let tx = conn.transaction()?;
+    while next > 0 && started.elapsed() < budget {
+        next = tx
+            .prepare_cached(
+                "SELECT COALESCE(MAX(a.message_id), 0) FROM attachments a
+                 WHERE a.message_id < ?1
+                   AND (a.is_inline = 1 OR COALESCE(a.filename, '') = '')",
+            )?
+            .query_row([next], |r| r.get(0))?;
+        let filed = tx
+            .prepare_cached(&format!(
+                "UPDATE attachments SET is_inline = 0
+                 WHERE is_inline = 1 AND {LISTED}
+                   AND EXISTS (SELECT 1 FROM message_bodies b WHERE b.message_id = ?1)"
+            ))?
+            .execute([next])?;
+        if filed > 0 {
+            tx.prepare_cached("UPDATE messages SET has_attachments = 1 WHERE id = ?1")?
+                .execute([next])?;
+        }
+        let nameless: Vec<(i64, Option<String>)> = tx
+            .prepare_cached(
+                "SELECT id, mime_type FROM attachments
+                 WHERE message_id = ?1 AND is_inline = 0 AND COALESCE(filename, '') = ''",
+            )?
+            .query_map([next], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, mime) in nameless {
+            if let Some(name) = crate::mail::parse::name_for(mime.as_deref()) {
+                tx.execute(
+                    "UPDATE attachments SET filename = ?2 WHERE id = ?1",
+                    params![id, name],
+                )?;
+            }
+        }
+    }
+    super::queries::set_setting(&tx, PICTURES_KEY, &next.to_string())?;
+    tx.commit()?;
+    Ok(next > 0)
+}
+
 pub fn list_attachments(
     conn: &Connection,
     message_pk: i64,
@@ -611,7 +669,7 @@ pub fn delete_rsvp(conn: &Connection, account_id: &str, event_uid: &str) -> rusq
 }
 
 /// Queue an op the engine leaves alone for `hold_secs` (fork addition), so it
-/// can still be taken back: [`cancel_held_op`] removes it until then. Returns
+/// can still be taken back: [`take_back`] does so until then. Returns
 /// the op's id.
 pub fn enqueue_held_op(
     conn: &Connection,
@@ -628,22 +686,21 @@ pub fn enqueue_held_op(
     Ok(conn.last_insert_rowid())
 }
 
-/// Take back a held op that has not come due. The engine only starts an op
-/// whose hold has run out, and this only removes one whose hold has not, so
-/// the two can never both have it. Returns the op's payload when it was still
-/// held, `None` when it is already the engine's (or gone).
-pub fn cancel_held_op(
-    conn: &Connection,
-    op_id: i64,
-    kind: &str,
-) -> rusqlite::Result<Option<serde_json::Value>> {
-    use rusqlite::OptionalExtension;
+/// Take back a letter that has not come due. The engine only starts an op
+/// whose hold has run out, and this only takes one whose hold has not, so the
+/// two can never both have it. The op stays, as one that was not sent: until
+/// its draft is sent or thrown away, the letter must not go with its window.
+/// Returns the op's payload when it was still held, `None` when it is already
+/// the engine's (or gone).
+pub fn take_back(conn: &Connection, op_id: i64) -> rusqlite::Result<Option<serde_json::Value>> {
     let payload: Option<String> = conn
         .query_row(
-            "DELETE FROM pending_ops
-             WHERE id = ?1 AND kind = ?2 AND state = 'pending' AND not_before > unixepoch()
+            "UPDATE pending_ops SET state = 'failed',
+                    payload = json_set(payload, '$.error', 'undone')
+             WHERE id = ?1 AND kind = 'send' AND state = 'pending'
+               AND not_before > unixepoch() AND json_valid(payload)
              RETURNING payload",
-            params![op_id, kind],
+            [op_id],
             |r| r.get(0),
         )
         .optional()?;
@@ -828,7 +885,10 @@ pub fn fail_op(conn: &Connection, op_id: i64, error: &str) -> rusqlite::Result<(
         "UPDATE pending_ops
          SET state = 'failed',
              payload = CASE WHEN json_valid(payload)
-                            THEN json_set(payload, '$.error', ?2) ELSE payload END
+                            THEN json_set(payload, '$.error',
+                                          CASE WHEN json_extract(payload, '$.maybeOut')
+                                               THEN 'held:interrupted' ELSE ?2 END)
+                            ELSE payload END
          WHERE id = ?1",
         params![op_id, error],
     )?;
@@ -1013,10 +1073,9 @@ mod held_op_tests {
             enqueue_op(conn, "a1", "star", &serde_json::json!({}))?;
             assert!(due(conn).is_some_and(|id| id != held));
             // Only the kind it was queued as can take it back.
-            assert_eq!(cancel_held_op(conn, held, "move")?, None);
-            let payload = cancel_held_op(conn, held, "send")?.expect("still held");
+            let payload = take_back(conn, held)?.expect("still held");
             assert_eq!(payload["draftId"], 7);
-            assert_eq!(cancel_held_op(conn, held, "send")?, None, "gone once taken");
+            assert_eq!(take_back(conn, held)?, None, "only once");
             Ok(())
         })
         .unwrap();
@@ -1153,6 +1212,18 @@ mod held_op_tests {
                 |r| r.get(0),
             )?;
             assert_eq!(error, "held:interrupted");
+            let maybe = enqueue_held_op(conn, "a1", "send", &payload, 0)?;
+            note_held_up(conn, maybe, &SkimError::other("send_interrupted", "reset"))?;
+            fail_op(conn, maybe, "550 no")?;
+            let error: String = conn.query_row(
+                "SELECT json_extract(payload, '$.error') FROM pending_ops WHERE id = ?1",
+                [maybe],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                error, "held:interrupted",
+                "the last answer is not the whole story"
+            );
             Ok(())
         })
         .unwrap();
@@ -1165,7 +1236,7 @@ mod held_op_tests {
             account(conn);
             let op = enqueue_held_op(conn, "a1", "send", &serde_json::json!({ "draftId": 7 }), 0)?;
             assert_eq!(due(conn), Some(op));
-            assert_eq!(cancel_held_op(conn, op, "send")?, None);
+            assert_eq!(take_back(conn, op)?, None);
             assert_eq!(due(conn), Some(op), "still queued for the engine");
             Ok(())
         })

@@ -495,7 +495,7 @@ fn is_machinery(mime_type: Option<&str>) -> bool {
 
 /// A name for a file that came without one, so that Windows knows what opens
 /// it.
-fn name_for(mime_type: Option<&str>) -> Option<String> {
+pub(crate) fn name_for(mime_type: Option<&str>) -> Option<String> {
     let extension = match mime_type?.to_ascii_lowercase().as_str() {
         "application/pdf" => "pdf",
         "image/jpeg" | "image/jpg" => "jpg",

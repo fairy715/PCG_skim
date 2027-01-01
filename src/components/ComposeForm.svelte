@@ -4,7 +4,7 @@
   // its own native window (Composer.svelte, `chrome` on) and inline in the
   // reading pane for editing a draft from the Drafts folder (`chrome` off).
   import { onDestroy } from "svelte";
-  import { aiStream, api, errorMessage } from "../lib/api";
+  import { aiStream, api, errorCode, errorMessage } from "../lib/api";
   import { t } from "../lib/i18n/index.svelte";
   import { createSlowStart } from "../lib/slow-start.svelte";
   import { ai } from "../lib/stores/ai.svelte";
@@ -124,7 +124,11 @@
         draft.body = moved.body;
       }
     } catch (e) {
-      error = errorMessage(e);
+      // It has a place in the Drafts folder of the mailbox it was written in:
+      // the picker goes, as it does once a letter is saved here.
+      const fixed = errorCode(e) === "compose";
+      committed ||= fixed;
+      error = fixed ? t("compose.from_fixed") : errorMessage(e);
     }
   }
 
@@ -150,9 +154,18 @@
 
   /** Read each file's bytes and stage it on the draft. Shared by the paperclip
    *  button and drag & drop. */
-  async function attachFiles(files: FileList | File[] | null) {
-    if (!draft || !files) return;
-    for (const file of Array.from(files)) {
+  const attachFiles = (files: FileList | File[] | null) => attachAll(Array.from(files ?? []));
+
+  /** Files still being read and stored. Send waits for them: the window goes
+   *  with the letter, and what had not been attached by then was lost. */
+  let filing: Promise<void> = Promise.resolve();
+  function attachAll(files: File[]): Promise<void> {
+    return (filing = filing.then(() => attachNow(files)));
+  }
+
+  async function attachNow(files: File[]) {
+    if (!draft) return;
+    for (const file of files) {
       if (file.size > MAX_ATTACHMENT_BYTES) {
         error = t("compose.attach_too_large");
         continue;
@@ -312,7 +325,11 @@
 
   /** Pasted or dropped onto the body: pictures go into the text at the caret,
    *  anything else is attached as it always was. */
-  async function placeFiles(files: File[]) {
+  function placeFiles(files: File[]): Promise<void> {
+    return (filing = filing.then(() => placeNow(files)));
+  }
+
+  async function placeNow(files: File[]) {
     if (!draft) return;
     const others: File[] = [];
     for (const file of files) {
@@ -333,7 +350,7 @@
         error = errorMessage(e);
       }
     }
-    if (others.length > 0) await attachFiles(others);
+    if (others.length > 0) await attachNow(others);
   }
 
   /** A picture is being dragged over the body: it will land in the text, so
@@ -645,7 +662,7 @@
         const d = await api.getDraft(draftId);
         draft = d;
         // Nowhere but here: it can be put in Drafts as it is.
-        if (interrupted) saveState = "dirty";
+        if (interrupted || unsent !== null) saveState = "dirty";
         showCc = d.cc.length > 0 || d.bcc.length > 0;
         quoteHtml = null;
         void loadQuote();
@@ -711,6 +728,12 @@
 
   async function send(anyway = false) {
     if (!draft || sending) return;
+    sending = true;
+    error = "";
+    await filing;
+    sending = false;
+    // One that could not be attached is not to be missing without a word.
+    if (error) return;
     // A picture in the text is not a file attached — but it may well be the
     // thing the words point at, so with one there the question is not asked.
     // A table is neither, nor is the picture under the signature: with only
@@ -856,7 +879,12 @@
           <select
             class="from-select"
             value={draft.accountId}
-            onchange={(e) => void changeFrom(e.currentTarget.value)}
+            onchange={async (e) => {
+              const picker = e.currentTarget;
+              await changeFrom(picker.value);
+              // Refused, it must not go on showing what was picked.
+              if (draft) picker.value = draft.accountId;
+            }}
           >
             {#each accounts as a (a.id)}
               <option value={a.id}>
@@ -1057,7 +1085,7 @@
 
     {#if error}
       <div class="error">{error}</div>
-    {:else if unsent !== null}
+    {:else if unsent !== null && unsent !== "undone"}
       <div class="error">
         {t("compose.unsent_why")}{#if unsent}<br />{sendError(unsent)}{/if}
       </div>

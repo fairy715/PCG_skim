@@ -22,13 +22,17 @@ use lettre::{Address, Executor, Tokio1Executor};
 /// (a Chinese keyboard types `；` and `，`), by `、`, by a line break, or by
 /// nothing but a space. A name may stand in front of an address in angle
 /// brackets, quoted or not; one with a comma of its own (`Lin, Kiya
-/// <kiya@x.com>`, as Outlook lists people) is put back together.
+/// <kiya@x.com>`, as Outlook lists people) is put back together. Nothing else
+/// is: `王小明；林小華 <lin@x.com>` are two people, one without an address.
 pub fn parse_recipients(raw: &str) -> (Vec<Mailbox>, Vec<String>) {
     let (mut found, mut bad) = (Vec::new(), Vec::new());
     // Pieces with no address in them yet: the front of a name with commas in
     // it when an address in brackets follows, not an address at all otherwise.
     let mut names: Vec<String> = Vec::new();
-    for piece in split_recipients(raw) {
+    for (piece, comma) in split_recipients(raw) {
+        if !comma {
+            bad.append(&mut names);
+        }
         if !piece.contains('@') && !piece.contains('<') {
             names.push(piece);
             continue;
@@ -37,8 +41,10 @@ pub fn parse_recipients(raw: &str) -> (Vec<Mailbox>, Vec<String>) {
             names.push(piece);
             let whole = std::mem::take(&mut names).join(", ");
             match bracketed(&whole) {
-                Some(mailbox) => found.push(mailbox),
-                None => bad.push(whole),
+                // An address in front of the name is somebody else, who would
+                // be left out without a word.
+                Some(mailbox) if !names_another(&whole, &mailbox) => found.push(mailbox),
+                _ => bad.push(whole),
             }
             continue;
         }
@@ -60,12 +66,25 @@ pub fn parse_recipients(raw: &str) -> (Vec<Mailbox>, Vec<String>) {
     (found, bad)
 }
 
+/// Whether the unquoted name in front of an address has another address in it.
+fn names_another(piece: &str, mailbox: &Mailbox) -> bool {
+    let name = piece.rsplit_once('<').map_or("", |(name, _)| name).trim();
+    let own = mailbox.email.to_string();
+    !name.starts_with('"')
+        && name.split_whitespace().any(|word| {
+            let word = word.trim_matches(|c: char| "()[]'\",".contains(c));
+            word.parse::<Address>().is_ok() && !word.eq_ignore_ascii_case(&own)
+        })
+}
+
 /// Cut a recipient field at its separators, except inside a quoted name. An
-/// address in angle brackets ends its piece whatever follows it.
-fn split_recipients(raw: &str) -> Vec<String> {
+/// address in angle brackets ends its piece whatever follows it. With each
+/// piece comes whether a comma, and nothing else, parts it from the last one.
+fn split_recipients(raw: &str) -> Vec<(String, bool)> {
     let chars: Vec<char> = raw.chars().collect();
-    let mut pieces = Vec::new();
+    let mut pieces: Vec<(String, bool)> = Vec::new();
     let mut piece = String::new();
+    let mut comma = false;
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {
@@ -78,21 +97,28 @@ fn split_recipients(raw: &str) -> Vec<String> {
             },
             '>' if piece.contains('<') => {
                 piece.push('>');
-                pieces.push(std::mem::take(&mut piece));
+                pieces.push((std::mem::take(&mut piece), comma));
+                comma = false;
             }
-            ',' | ';' | '，' | '；' | '、' | '\r' | '\n' => {
-                pieces.push(std::mem::take(&mut piece));
+            c @ (',' | ';' | '，' | '；' | '、' | '\r' | '\n') => {
+                let only = matches!(c, ',' | '，');
+                if piece.trim().is_empty() {
+                    piece.clear();
+                    comma &= only;
+                } else {
+                    pieces.push((std::mem::take(&mut piece), comma));
+                    comma = only;
+                }
             }
             c => piece.push(c),
         }
         i += 1;
     }
-    pieces.push(piece);
+    pieces.push((piece, comma));
     pieces
         .iter()
-        .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
+        .map(|(piece, comma)| (piece.trim().to_string(), *comma))
+        .filter(|(piece, _)| !piece.is_empty())
         .collect()
 }
 
@@ -1936,6 +1962,27 @@ mod tests {
     }
 
     #[test]
+    fn nobody_disappears_into_the_name_of_the_next_one() {
+        for raw in [
+            "王小明；林小華 <lin@x.com>",
+            "王小明、林小華 <lin@x.com>",
+            "王小明\n林小華 <lin@x.com>",
+            "王小明;, 林小華 <lin@x.com>",
+        ] {
+            let (found, bad) = read(raw);
+            assert_eq!(
+                found,
+                [(Some("林小華".into()), "lin@x.com".into())],
+                "{raw}"
+            );
+            assert_eq!(bad, ["王小明"], "{raw}");
+        }
+        // Some programs put the address in the name's place.
+        let (found, bad) = read("kiya@x.com <Kiya@x.com>, (ann@x.com) <ann@x.com>");
+        assert_eq!((found.len(), bad.len()), (2, 0));
+    }
+
+    #[test]
     fn what_is_not_an_address_is_named_not_dropped() {
         for (raw, wrong) in [
             ("andy, a@x.com", "andy"),
@@ -1944,6 +1991,11 @@ mod tests {
             ("a@x.com, b@y.com.", "b@y.com."),
             ("a@x.com, Bob <bob>", "Bob <bob>"),
             ("a@x.com, \"Bob", "\"Bob"),
+            ("a@x.com; 王小明", "王小明"),
+            (
+                "a@x.com, boss@y.com Amy <amy@x.com>",
+                "boss@y.com Amy <amy@x.com>",
+            ),
         ] {
             let (found, bad) = read(raw);
             assert_eq!(found, [(None, "a@x.com".into())], "{raw}");

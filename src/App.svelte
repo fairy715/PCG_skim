@@ -13,7 +13,7 @@
   import Onboarding from "./components/onboarding/Onboarding.svelte";
   import { untrack } from "svelte";
   import type { ChatSession } from "./lib/ai-chat";
-  import { api, reportError, type Citation } from "./lib/api";
+  import { api, errorCode, reportError, type Citation } from "./lib/api";
   import { bulkAct, bulkMove } from "./lib/bulk";
   import { setLocale, t } from "./lib/i18n/index.svelte";
   import { ai } from "./lib/stores/ai.svelte";
@@ -101,6 +101,7 @@
   let draftEditorId = $state<number | null>(null);
   let draftOrigin = $state<number | null>(null);
   let draftResolveToken = 0;
+  let draftRetry = $state(0);
 
   // By itself: the folders are read again with every new mail, and opening the
   // draft anew each time would stop a letter that has just been sent off.
@@ -108,6 +109,7 @@
   $effect(() => {
     const threadId = mail.selectedThreadId;
     const messageId = mail.selectedMessageId;
+    void draftRetry;
     if (!inDrafts || threadId === null) {
       draftEditorId = null;
       draftOrigin = null;
@@ -128,10 +130,16 @@
         if (token !== draftResolveToken) return; // selection moved on
         draftOrigin = msgId;
         draftEditorId = draft.id;
-      } catch {
-        if (token === draftResolveToken) {
-          draftEditorId = null;
-          draftOrigin = null;
+      } catch (e) {
+        if (token !== draftResolveToken) return;
+        draftEditorId = null;
+        draftOrigin = null;
+        // It is being sent this very moment. Should that not work out, it is
+        // to open after all rather than to sit there and be tried again.
+        if (errorCode(e) === "busy") {
+          setTimeout(() => {
+            if (token === draftResolveToken) draftRetry++;
+          }, 2000);
         }
       }
     })();
@@ -158,9 +166,17 @@
     draftOrigin = null;
   }
 
+  /** Remove the copy in the Drafts folder. Each save puts a new one there, so
+   *  the one this was opened from may have been replaced since. */
+  async function removeDraftCopy(threadId: number | null, origin: number | null) {
+    const there = threadId === null ? [] : await api.threadMessageIds(threadId, "drafts").catch(() => []);
+    const copy = origin !== null && there.includes(origin) ? origin : there.length === 1 ? there[0] : origin;
+    if (copy !== null) await api.deleteMessages([copy]);
+  }
+
   function onDraftDiscarded() {
     // The form deleted the local draft; remove the server copy too.
-    if (draftOrigin !== null) void api.deleteMessages([draftOrigin]);
+    void removeDraftCopy(mail.selectedThreadId, draftOrigin);
     if (mail.selectedThreadId !== null) mail.removeThreadFromList(mail.selectedThreadId);
     draftEditorId = null;
     draftOrigin = null;

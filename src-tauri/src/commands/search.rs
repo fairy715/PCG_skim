@@ -385,7 +385,7 @@ pub async fn thread_message_ids_bulk(
 /// in Drafts the drafts. Everywhere else it is the rest: what was thrown away
 /// earlier is not archived along, nor thrown away twice, which is for good; and
 /// an answer on its way out still goes out. (Found by a search, a conversation
-/// may have nothing else.)
+/// may have nothing but what is in the trash.)
 fn message_ids_for_threads(
     conn: &rusqlite::Connection,
     thread_ids: &[i64],
@@ -419,7 +419,11 @@ fn message_ids_for_threads(
         Some(own) => role == own,
         None => role != "trash",
     });
-    let these = if here.is_empty() { rest } else { here };
+    let these = if here.is_empty() && own.is_none() {
+        rest
+    } else {
+        here
+    };
     Ok(these.into_iter().map(|(id, _)| id).collect())
 }
 
@@ -512,6 +516,9 @@ mod thread_id_tests {
             let of = |role| message_ids_for_threads(conn, &[threads[0]], Some(role)).unwrap();
             assert_eq!(of("drafts"), [ids[1]]);
             assert_eq!(of("inbox"), [ids[0]]);
+            // None there is none, and not the mail it answers.
+            conn.execute("UPDATE messages SET folder_id = ?1", [folder])?;
+            assert!(of("drafts").is_empty() && of("trash").is_empty());
             conn.execute("UPDATE messages SET folder_id = (SELECT id FROM folders WHERE role = 'trash')", [])?;
             assert_eq!(message_ids_for_threads(conn, &[threads[0]], Some("inbox"))?.len(), 2);
 

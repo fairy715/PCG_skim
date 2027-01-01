@@ -763,6 +763,7 @@ async fn signed_in_pass<S: pop3_client::Stream>(
     let mut uidls: HashMap<i64, String> = HashMap::new();
     let mut dealt_with = 0;
     let mut failure = None;
+    let mut refused = false;
     for (done, entry) in todo.into_iter().enumerate() {
         let raw = match session.retr(entry.number).await {
             Ok(raw) => raw,
@@ -770,12 +771,17 @@ async fn signed_in_pass<S: pop3_client::Stream>(
             Err(e) if e.code() == "pop3_refused" => {
                 tracing::warn!(error = %e, "POP3 server would not hand a message over");
                 give_up_later(db, &account.id, &entry.uidl, REFUSED).await;
+                refused = true;
                 continue;
             }
             Err(e) => {
                 // The connection is gone or out of step, so the pass ends
-                // here; the next one tries this message last.
-                give_up_later(db, &account.id, &entry.uidl, weight(&e)).await;
+                // here; the next one tries this message last. Not when the
+                // server hung up over the one it refused before: then this one
+                // is not to blame, and goes first.
+                if !(refused && weight(&e) == DROPPED) {
+                    give_up_later(db, &account.id, &entry.uidl, weight(&e)).await;
+                }
                 failure = Some(e);
                 break;
             }
@@ -1667,6 +1673,8 @@ mod tests {
         HangsUpNoTop,
         /// Says no, and goes on.
         Refused,
+        /// Says no, and hangs up.
+        RefusedForGood,
     }
 
     /// A signed-in session on a maildrop. The ids are the message subjects;
@@ -1708,6 +1716,10 @@ mod tests {
                         format!("+OK\r\n{}Hello\r\n.\r\n", headers(id))
                     }
                     ("RETR", Some((_, Drop::Refused))) => "-ERR infected\r\n".into(),
+                    ("RETR", Some((_, Drop::RefusedForGood))) => {
+                        let _ = io.write_all(b"-ERR infected\r\n").await;
+                        return;
+                    }
                     ("RETR", Some((id, _))) => {
                         let _ = io
                             .write_all(format!("+OK\r\n{}", headers(id)).as_bytes())
@@ -2110,6 +2122,33 @@ mod tests {
             .await
             .is_empty());
         let _ = std::fs::remove_file(here);
+    }
+
+    #[tokio::test]
+    async fn nor_is_another_blamed_for_it() {
+        for refused_first in [true, false] {
+            let (db, account) = mailbox();
+            let dir = std::env::temp_dir().join(format!("skim-blame-{}", uuid::Uuid::new_v4()));
+            let mut maildrop = [("infected", Drop::RefusedForGood), ("fine", Drop::Fine)];
+            if !refused_first {
+                maildrop.reverse();
+            }
+            let mut stored = 0;
+            for _ in 0..2 {
+                let session = session(&maildrop, &Default::default());
+                let state = local_state(&db, "acc").await.unwrap();
+                let pass =
+                    signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| true).await;
+                stored += match pass {
+                    Ok(pass) => pass.stored.len(),
+                    Err(partial) => partial.stored.len(),
+                };
+                let failed = local_state(&db, "acc").await.unwrap().failed;
+                assert!(!failed.contains_key("fine"), "{failed:?}");
+            }
+            assert_eq!(stored, 1);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[tokio::test]

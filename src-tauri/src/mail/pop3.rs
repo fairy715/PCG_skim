@@ -86,6 +86,14 @@ pub fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     if !has_given_up {
         conn.execute_batch("ALTER TABLE pop3_seen ADD COLUMN given_up INTEGER NOT NULL DEFAULT 0")?;
     }
+    // Where the message went, to look at its files once more before the
+    // server's copy goes. Not known of entries from before this column.
+    let has_message = conn
+        .prepare("SELECT 1 FROM pragma_table_info('pop3_seen') WHERE name = 'message'")?
+        .exists([])?;
+    if !has_message {
+        conn.execute_batch("ALTER TABLE pop3_seen ADD COLUMN message INTEGER")?;
+    }
     // Set on an entry given up on until the inbox says so (see
     // `not_received_notice`). Those from before this column existed are not
     // brought up again.
@@ -159,7 +167,7 @@ const PATIENCE: i64 = 6 * 3600;
 /// What an error during a message counts for.
 fn weight(error: &SkimError) -> i64 {
     match error.code() {
-        "network" => DROPPED,
+        "network" | "pop3_garbled" => DROPPED,
         "pop3_refused" => REFUSED,
         _ => FAILURE,
     }
@@ -327,14 +335,81 @@ fn stale_ids(listing: &[pop3_client::Listing], seen: &HashSet<String>) -> Vec<St
         .collect()
 }
 
+/// How a file that was written here fares.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kept {
+    Whole,
+    /// Somebody has it open; a virus scanner may still be looking at it.
+    InUse,
+    Gone,
+}
+
+/// The same of a message: the worst of its files.
+fn files_of(conn: &rusqlite::Connection, message: i64) -> rusqlite::Result<Kept> {
+    let paths: Vec<String> = conn
+        .prepare_cached(
+            "SELECT cache_path FROM attachments
+             WHERE message_id = ?1 AND cache_path IS NOT NULL",
+        )?
+        .query_map([message], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let of = |path: &String| match std::fs::File::open(path) {
+        Ok(_) => Kept::Whole,
+        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) && cfg!(windows) => Kept::InUse,
+        Err(_) => Kept::Gone,
+    };
+    Ok(paths.iter().map(of).max().unwrap_or(Kept::Whole))
+}
+
+/// The server's copy of this one stays for good, whatever the user chose.
+fn keep_on_server(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    uidl: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE pop3_seen SET given_up = 1 WHERE account_id = ?1 AND uidl = ?2",
+        rusqlite::params![account_id, uidl],
+    )?;
+    Ok(())
+}
+
 /// Message numbers to remove from the server this pass: ones downloaded long
-/// enough ago (`expired`, already safely stored here).
-fn expired_numbers(listing: &[pop3_client::Listing], expired: &HashSet<String>) -> Vec<u32> {
-    listing
+/// enough ago (`expired`) whose files are still here. A scanner may have taken
+/// one since; the server's copy is the only whole one then.
+async fn expired_numbers(
+    db: &Db,
+    account_id: &str,
+    listing: &[pop3_client::Listing],
+    expired: &HashSet<String>,
+) -> Vec<u32> {
+    let due: Vec<(u32, String)> = listing
         .iter()
         .filter(|l| expired.contains(&l.uidl))
-        .map(|l| l.number)
-        .collect()
+        .map(|l| (l.number, l.uidl.clone()))
+        .collect();
+    if due.is_empty() {
+        return Vec::new();
+    }
+    let account_id = account_id.to_string();
+    db.call(move |conn| {
+        let mut numbers = Vec::new();
+        for (number, uidl) in due {
+            let message: Option<i64> = conn.query_row(
+                "SELECT message FROM pop3_seen WHERE account_id = ?1 AND uidl = ?2",
+                rusqlite::params![account_id, uidl],
+                |r| r.get(0),
+            )?;
+            match message.map_or(Ok(Kept::Whole), |id| files_of(conn, id))? {
+                Kept::Whole => numbers.push(number),
+                Kept::InUse => {}
+                Kept::Gone => keep_on_server(conn, &account_id, &uidl)?,
+            }
+        }
+        Ok(numbers)
+    })
+    .await
+    .unwrap_or_default()
 }
 
 struct Engine {
@@ -469,25 +544,10 @@ async fn keep_what_was_taken(
     let account_id = account_id.to_string();
     let taken = db
         .call(move |conn| {
-            let mut files = conn.prepare(
-                "SELECT cache_path FROM attachments
-                 WHERE message_id = ?1 AND cache_path IS NOT NULL",
-            )?;
             let mut taken = HashSet::new();
             for (pk, uidl) in uidls {
-                let paths: Vec<String> = files
-                    .query_map([pk], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-                // In use (32, 33 on Windows) is the scanner still looking at it.
-                let missing = |path: &String| {
-                    std::fs::File::open(path)
-                        .is_err_and(|e| !matches!(e.raw_os_error(), Some(32 | 33)))
-                };
-                if paths.iter().any(missing) {
-                    conn.execute(
-                        "UPDATE pop3_seen SET given_up = 1 WHERE account_id = ?1 AND uidl = ?2",
-                        rusqlite::params![account_id, uidl],
-                    )?;
+                if files_of(conn, pk)? == Kept::Gone {
+                    keep_on_server(conn, &account_id, &uidl)?;
                     taken.insert(pk);
                 }
             }
@@ -706,6 +766,12 @@ async fn signed_in_pass<S: pop3_client::Stream>(
     for (done, entry) in todo.into_iter().enumerate() {
         let raw = match session.retr(entry.number).await {
             Ok(raw) => raw,
+            // A plain no: the connection is fine, and so may the others be.
+            Err(e) if e.code() == "pop3_refused" => {
+                tracing::warn!(error = %e, "POP3 server would not hand a message over");
+                give_up_later(db, &account.id, &entry.uidl, REFUSED).await;
+                continue;
+            }
             Err(e) => {
                 // The connection is gone or out of step, so the pass ends
                 // here; the next one tries this message last.
@@ -738,9 +804,10 @@ async fn signed_in_pass<S: pop3_client::Stream>(
                 // The server's copy stays for good when a file is missing here.
                 let incomplete = crate::db::bodies::has_unwritten_files(conn, pk)?;
                 conn.execute(
-                    "INSERT OR IGNORE INTO pop3_seen (account_id, uidl, seen_at, given_up)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![account_id, uidl, now_unix(), incomplete],
+                    "INSERT OR IGNORE INTO pop3_seen
+                            (account_id, uidl, seen_at, given_up, message)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![account_id, uidl, now_unix(), incomplete, pk],
                 )?;
                 conn.execute(
                     "DELETE FROM pop3_failed WHERE account_id = ?1 AND uidl = ?2",
@@ -842,7 +909,7 @@ async fn signed_in_pass<S: pop3_client::Stream>(
         if !keep_none {
             fetched.clear();
         }
-        let old = expired_numbers(&listing, &expired);
+        let old = expired_numbers(db, &account.id, &listing, &expired).await;
         for number in on_disk(db, old, fetched).await {
             if let Err(e) = session.dele(number).await {
                 tracing::warn!(error = %e, "POP3 server refused to delete a message");
@@ -1598,6 +1665,8 @@ mod tests {
         HangsUp,
         /// Hangs up, and does not know TOP.
         HangsUpNoTop,
+        /// Says no, and goes on.
+        Refused,
     }
 
     /// A signed-in session on a maildrop. The ids are the message subjects;
@@ -1638,6 +1707,7 @@ mod tests {
                     ("RETR", Some((id, Drop::Fine))) => {
                         format!("+OK\r\n{}Hello\r\n.\r\n", headers(id))
                     }
+                    ("RETR", Some((_, Drop::Refused))) => "-ERR infected\r\n".into(),
                     ("RETR", Some((id, _))) => {
                         let _ = io
                             .write_all(format!("+OK\r\n{}", headers(id)).as_bytes())
@@ -1973,7 +2043,7 @@ mod tests {
             assert!(plan_batch(&maildrop, &state.seen, &HashMap::new(), 10)
                 .0
                 .is_empty());
-            expired_numbers(&maildrop, &state.expired)
+            rt.block_on(expired_numbers(db, "acc", &maildrop, &state.expired))
         };
         // "Don't keep": what is stored here goes once it had the time to get to
         // the disk, the other stays.
@@ -1992,14 +2062,86 @@ mod tests {
         assert_eq!(due(&db), [1]);
     }
 
-    #[test]
-    fn only_mail_past_its_kept_days_leaves_the_server() {
-        let numbers = expired_numbers(
-            &listing(&[(1, "old"), (2, "new"), (3, "fresh")]),
-            &seen(&["old"]),
+    #[tokio::test]
+    async fn only_mail_past_its_kept_days_and_whole_leaves_the_server() {
+        let (db, _) = mailbox();
+        let here = std::env::temp_dir().join(format!("skim-due-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&here, b"x").unwrap();
+        let (file, gone) = (
+            here.to_string_lossy().into_owned(),
+            here.with_extension("gone").to_string_lossy().into_owned(),
         );
-        assert_eq!(numbers, [1]);
-        assert!(expired_numbers(&listing(&[(1, "a")]), &seen(&[])).is_empty());
+        db.with(move |conn| {
+            local_store::ensure_folders(conn, "acc")?;
+            for (id, uidl, path) in [(1, "old", file), (2, "robbed", gone)] {
+                conn.execute(
+                    "INSERT INTO messages (id, account_id, folder_id, uid, date)
+                     SELECT ?1, 'acc', id, ?1, 0 FROM folders WHERE role = 'inbox'",
+                    [id],
+                )?;
+                conn.execute(
+                    "INSERT INTO attachments (message_id, part_id, filename, cache_path)
+                     VALUES (?1, '1', 'f', ?2)",
+                    rusqlite::params![id, path],
+                )?;
+                conn.execute(
+                    "INSERT INTO pop3_seen (account_id, uidl, seen_at, message)
+                     VALUES ('acc', ?2, 0, ?1)",
+                    rusqlite::params![id, uidl],
+                )?;
+            }
+            // From before the message was written down.
+            conn.execute_batch(
+                "INSERT INTO pop3_seen (account_id, uidl, seen_at) VALUES ('acc', 'older', 0)",
+            )
+        })
+        .unwrap();
+        let maildrop = listing(&[(1, "old"), (2, "robbed"), (3, "fresh"), (4, "older")]);
+        let expired = seen(&["old", "robbed", "older"]);
+        let numbers = expired_numbers(&db, "acc", &maildrop, &expired).await;
+        assert_eq!(numbers, [1, 4]);
+        // The one a scanner took a file of is not asked about again.
+        let state = local_state(&db, "acc").await.unwrap();
+        assert!(state.seen.contains("robbed"));
+        db.with(|conn| set_keep_days(conn, "acc", Some(0))).unwrap();
+        let state = local_state(&db, "acc").await.unwrap();
+        assert!(state.expired.contains("old") && !state.expired.contains("robbed"));
+        assert!(expired_numbers(&db, "acc", &maildrop, &seen(&[]))
+            .await
+            .is_empty());
+        let _ = std::fs::remove_file(here);
+    }
+
+    #[tokio::test]
+    async fn a_message_the_server_refuses_holds_nothing_else_up() {
+        let (db, account) = mailbox();
+        let dir = std::env::temp_dir().join(format!("skim-refused-{}", uuid::Uuid::new_v4()));
+        db.with(|conn| {
+            set_keep_days(conn, "acc", Some(14))?;
+            conn.execute_batch(
+                "INSERT INTO pop3_seen (account_id, uidl, seen_at) VALUES ('acc', 'done', 0)",
+            )
+        })
+        .unwrap();
+        let deleted = Default::default();
+        let maildrop = [
+            ("infected", Drop::Refused),
+            ("infected-too", Drop::Refused),
+            ("fine", Drop::Fine),
+            ("done", Drop::Fine),
+        ];
+        let session = session(&maildrop, &deleted);
+        let state = local_state(&db, "acc").await.unwrap();
+        let pass = signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| true)
+            .await
+            .unwrap();
+        assert_eq!((pass.stored.len(), pass.done, pass.more), (1, 1, false));
+        // What is due on the server still goes.
+        assert_eq!(*deleted.lock().unwrap(), ["done"]);
+        let state = local_state(&db, "acc").await.unwrap();
+        assert!(state.initial_done);
+        assert_eq!(state.failed.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

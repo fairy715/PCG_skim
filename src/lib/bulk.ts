@@ -21,7 +21,7 @@ async function messageIdsFor(rows: ThreadRow[]): Promise<number[]> {
   const ids = rows.filter((r) => r.messageId != null).map((r) => r.messageId as number);
   const threadIds = rows.filter((r) => r.messageId == null).map((r) => r.id);
   for (let i = 0; i < threadIds.length; i += CHUNK) {
-    ids.push(...(await api.threadMessageIdsBulk(threadIds.slice(i, i + CHUNK), mail.inTrash)));
+    ids.push(...(await api.threadMessageIdsBulk(threadIds.slice(i, i + CHUNK), mail.listRole)));
   }
   return ids;
 }
@@ -31,7 +31,19 @@ async function messageIdsFor(rows: ThreadRow[]): Promise<number[]> {
  *  up, with `ops:failed` refreshing the list back if it never lands. */
 export async function bulkAct(action: BulkAction): Promise<void> {
   const rows = mail.selectedRows;
-  if (rows.length === 0) return;
+  // A second press while the first is still looking up the messages would be
+  // for the same ones — and what is thrown away twice is gone for good.
+  if (rows.length === 0 || acting) return;
+  acting = true;
+  try {
+    await act(action, rows);
+  } finally {
+    acting = false;
+  }
+}
+let acting = false;
+
+async function act(action: BulkAction, rows: ThreadRow[]): Promise<void> {
   const keys = rows.map(rowKey);
   // Resolve before the optimistic removal — `selectedRows` reads the live list.
   const ids = await messageIdsFor(rows);

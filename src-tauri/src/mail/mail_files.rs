@@ -55,14 +55,20 @@ struct Item {
     kind: Kind,
 }
 
-/// A PST starts with this; anything else is for this module.
+/// A PST starts with this; anything else is for this module. Outlook keeps the
+/// one it has open to itself: that one goes by its name, and then says why it
+/// cannot be read.
 pub fn is_pst(path: &Path) -> bool {
     let mut magic = [0u8; 4];
-    path.is_file()
-        && std::fs::File::open(path)
-            .and_then(|mut f| f.read_exact(&mut magic))
-            .is_ok()
-        && &magic == b"!BDN"
+    if !path.is_file() {
+        return false;
+    }
+    match std::fs::File::open(path) {
+        Ok(mut f) => f.read_exact(&mut magic).is_ok() && &magic == b"!BDN",
+        Err(_) => path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pst")),
+    }
 }
 
 /// Whether it is an mbox. One that cannot be opened may well be: it is taken
@@ -82,6 +88,8 @@ fn classify(path: &Path) -> Option<Kind> {
         Some("eml") => Some(Kind::Eml),
         // Thunderbird's folder index, and its other bookkeeping.
         Some("msf" | "dat" | "json" | "sqlite" | "html" | "js" | "txt") => None,
+        // Outlook's are imported one by one.
+        Some("pst" | "ost") => None,
         _ => starts_with_from(path).then_some(Kind::Mbox),
     }
 }
@@ -128,6 +136,9 @@ fn collect(
         ));
     }
     if root.is_file() {
+        // In use, perhaps: an error, so that it is tried again later. Of a
+        // folder's files, one that cannot be opened is passed over and named.
+        std::fs::File::open(root)?;
         let kind = classify(root).ok_or_else(not_mail)?;
         let folder = match kind {
             Kind::Eml => "Inbox".to_string(),
@@ -774,6 +785,31 @@ mod tests {
             out.push(m);
         }
         out
+    }
+
+    /// As Outlook does with the file it has open.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_in_use_is_an_error_and_not_an_empty_import() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("skim-in-use-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("other.eml"), b"Subject: x\n\ny").unwrap();
+        for name in ["mail.pst", "mail.mbox"] {
+            let path = dir.join(name);
+            std::fs::write(&path, b"From a@x\n").unwrap();
+            let mut alone = std::fs::OpenOptions::new();
+            let open = alone.read(true).share_mode(0).open(&path).unwrap();
+            assert!(crate::mail::pst_import::identify(&path).is_err(), "{name}");
+            // One of many is named, and the others are read.
+            let mut skipped = Vec::new();
+            let items = collect(&dir, &AtomicBool::new(false), &mut skipped);
+            let found = items.unwrap().unwrap().len();
+            assert_eq!(found, 1 + usize::from(name == "mail.mbox"));
+            drop(open);
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

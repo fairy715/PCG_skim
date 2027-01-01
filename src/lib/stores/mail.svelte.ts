@@ -23,6 +23,7 @@ const state = $state({
   /** The role of the folder a message window was opened from: it has no list
    *  of folders to look it up in. */
   windowRole: null as string | null,
+  opened: [] as { id: number; isStarred: boolean; isRead: boolean }[],
   groupThreads: true,
   listSort: "newest" as ListSort,
   // What the list is narrowed to (fork addition). Never remembered: a filter
@@ -620,6 +621,10 @@ function asListSort(value: string | undefined): ListSort {
   return value === "oldest" || value === "sender" ? value : "newest";
 }
 
+/** What is being archived, deleted… at the moment: see `fileHighlighted`. */
+const filing = new Set<string>();
+const filingKey = (h: Highlighted) => `${h.threadId}/${h.messageId}`;
+
 export const mail = {
   get booted() {
     return state.booted;
@@ -675,9 +680,9 @@ export const mail = {
   get selectedFolder() {
     return state.folders.find((f) => f.id === state.selectedFolderId) ?? null;
   },
-  /** The list shown is the trash's. */
-  get inTrash() {
-    return (mail.selectedFolder?.role ?? state.windowRole) === "trash";
+  /** What the list shown is: the trash, the drafts… (null: one's own folder). */
+  get listRole(): string | null {
+    return mail.selectedFolder?.role ?? state.windowRole;
   },
 
   // What the keys and the buttons act on when nothing is ticked: one message
@@ -690,19 +695,62 @@ export const mail = {
       : { threadId: state.selectedThreadId, messageId: state.selectedMessageId };
   },
   async idsOf(h: Highlighted): Promise<number[]> {
-    return h.messageId !== null ? [h.messageId] : api.threadMessageIds(h.threadId, mail.inTrash);
+    return h.messageId !== null ? [h.messageId] : api.threadMessageIds(h.threadId, mail.listRole);
   },
   /** The rows that go with it. A message out of a conversation has none. */
   rowsOf(h: Highlighted): number[] {
     if (h.messageId === null) return mail.rowKeysForThread(h.threadId);
     return state.groupThreads ? [] : [h.messageId];
   },
-  dropHighlighted(h: Highlighted) {
-    mail.removeRowsFromList(mail.rowsOf(h));
-    if (state.selectedThreadId === h.threadId && state.selectedMessageId === h.messageId) {
-      state.selectedThreadId = null;
-      state.selectedMessageId = null;
+  /** Archive, delete… what is highlighted: it leaves the list at once. */
+  async fileHighlighted(action: (ids: number[]) => Promise<unknown>) {
+    const h = mail.highlighted;
+    // A second press while its messages are looked up is for the same ones —
+    // and what is thrown away twice is gone for good.
+    if (!h || filing.has(filingKey(h))) return;
+    filing.add(filingKey(h));
+    try {
+      const ids = await mail.idsOf(h);
+      if (ids.length === 0) return;
+      mail.removeRowsFromList(mail.rowsOf(h));
+      if (state.selectedThreadId === h.threadId && state.selectedMessageId === h.messageId) {
+        state.selectedThreadId = null;
+        state.selectedMessageId = null;
+      }
+      void action(ids);
+    } finally {
+      filing.delete(filingKey(h));
     }
+  },
+  /** Whether it is starred and read: the one message, when it is about one. A
+   *  row stands for its conversation, in which another may be starred. */
+  get highlightedFlags(): { isStarred: boolean; isRead: boolean } | null {
+    const id = state.selectedMessageId;
+    if (id === null) return mail.selectedThread;
+    return (
+      (state.groupThreads ? null : state.threads.find((t) => t.messageId === id)) ??
+      state.opened.find((m) => m.id === id) ??
+      mail.selectedThread
+    );
+  },
+  /** The messages of the conversation in the reading pane, as last known. */
+  set opened(messages: { id: number; isStarred: boolean; isRead: boolean }[]) {
+    state.opened = messages.map(({ id, isStarred, isRead }) => ({ id, isStarred, isRead }));
+  },
+  async toggleHighlighted(flag: "isStarred" | "isRead") {
+    const h = mail.highlighted;
+    const flags = mail.highlightedFlags;
+    if (!h || !flags) return;
+    const on = !flags[flag];
+    const patch = { [flag]: on };
+    if (h.messageId === null) mail.patchThreadRow(h.threadId, patch);
+    else {
+      state.opened = state.opened.map((m) => (m.id === h.messageId ? { ...m, ...patch } : m));
+      // The row of a conversation follows once the list is read again.
+      if (!state.groupThreads) mail.patchRows([h.messageId], patch);
+    }
+    const ids = await mail.idsOf(h);
+    await (flag === "isStarred" ? api.setStarred(ids, on) : api.markRead(ids, on));
   },
 
   // ── Bulk selection ────────────────────────────────────────────────────────

@@ -233,6 +233,13 @@ pub struct FolderRef {
 /// (from a search hit, toast, or AI citation) onto its virtual counterpart.
 #[tauri::command]
 pub async fn folder_ref(state: State<'_, AppState>, folder_id: i64) -> Result<FolderRef> {
+    // Opened from a list that spans every mailbox.
+    if let Some(role) = queries::virtual_folder_role(folder_id) {
+        return Ok(FolderRef {
+            role: Some(role.to_string()),
+            display_name: String::new(),
+        });
+    }
     state
         .db
         .read("folder_ref", move |conn| {
@@ -587,8 +594,13 @@ pub(crate) async fn queue_op_in_db(
 ) -> Result<Vec<String>> {
     let message_ids = match kind {
         "delete" => {
-            db.call(move |conn| spare_the_trash(conn, message_ids))
-                .await?
+            db.call(move |conn| {
+                let ids = spare_the_trash(conn, message_ids)?;
+                // While they still stand in Drafts, whosever they are.
+                crate::db::drafts::do_not_send(conn, &ids)?;
+                Ok(ids)
+            })
+            .await?
         }
         _ => message_ids,
     };
@@ -771,12 +783,12 @@ pub async fn delete_messages(
         message_ids,
         "delete",
         json!({}),
-        |conn, ids| {
-            crate::db::drafts::do_not_send(conn, ids)?;
-            bodies::remove_messages_local(conn, ids)
-        },
+        bodies::remove_messages_local,
     )
-    .await
+    .await?;
+    // A letter that was not sent may have been among them.
+    let _ = app.emit("drafts:updated", json!({}));
+    Ok(())
 }
 
 #[tauri::command]

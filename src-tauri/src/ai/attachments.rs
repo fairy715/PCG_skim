@@ -363,7 +363,7 @@ mod pdf {
             let text = table
                 .decompressed_content_with_limit(TABLE_LIMIT)
                 .unwrap_or_else(|_| table.content.clone());
-            page.tables = page.tables.saturating_add(written_out(&text));
+            page.tables = page.tables.saturating_add(written_out(&text)?);
             if text.len() > TABLE_LIMIT || page.tables > TABLES_LIMIT {
                 return None;
             }
@@ -372,7 +372,9 @@ mod pdf {
     }
 
     /// The bytes the ranges of a font's table come to, one entry for a code.
-    pub fn written_out(table: &[u8]) -> u64 {
+    /// `None` when something stands among them that does not belong there, such
+    /// as a comment: then they are not what they look like.
+    pub fn written_out(table: &[u8]) -> Option<u64> {
         let mut total = 0u64;
         let after = |rest: &[u8], word: &[u8]| {
             let at = rest.windows(word.len()).position(|w| w == word)?;
@@ -381,9 +383,14 @@ mod pdf {
         let mut rest = table;
         while let Some(at) = after(rest, b"beginbfrange") {
             rest = &rest[at..];
-            let end = after(rest, b"endbfrange").unwrap_or(rest.len());
+            let end = rest.windows(10).position(|w| w == b"endbfrange")?;
             let (section, next) = rest.split_at(end);
             rest = next;
+            let belongs =
+                |b: &u8| b.is_ascii_hexdigit() || b.is_ascii_whitespace() || b"<>[]\0".contains(b);
+            if !section.iter().all(belongs) {
+                return None;
+            }
             // Three to a line: from, to, and what the first stands for — or a
             // list with what each does, in brackets.
             let mut line: Vec<&[u8]> = Vec::new();
@@ -420,7 +427,7 @@ mod pdf {
                 }
             }
         }
-        total
+        Some(total)
     }
 
     fn append_page_text(doc: &Document, page_id: ObjectId, out: &mut String) -> lopdf::Result<()> {
@@ -711,7 +718,7 @@ mod tests {
     fn a_font_table_is_measured_before_it_is_written_out() {
         let table = |lines: &str| {
             let all = format!("1 beginbfrange\n{lines}\nendbfrange\n");
-            pdf::written_out(all.as_bytes())
+            pdf::written_out(all.as_bytes()).unwrap()
         };
         assert_eq!(table("<0003> <0005> <0041>"), 3 * 34);
         assert_eq!(
@@ -719,7 +726,17 @@ mod tests {
             2 * 32 + 36
         );
         assert!(table("<00000000> <ffffffff> <0041>") > 1 << 36);
-        assert_eq!(pdf::written_out(b"1 begincodespacerange <0000> <FFFF>"), 0);
+        let none = b"1 begincodespacerange <0000> <FFFF>";
+        assert_eq!(pdf::written_out(none), Some(0));
+        // Ranges that are not what they look like.
+        for odd in [
+            "% <01>\n<00000000> <FFFFFFFF> <0041>",
+            "% endbfrange\n<00000000> <FFFFFFFF> <0041>",
+            "(1 beginbfrange) <00000000> <FFFFFFFF> <0041>",
+        ] {
+            let all = format!("1 beginbfrange\n{odd}\nendbfrange\n");
+            assert_eq!(pdf::written_out(all.as_bytes()), None, "{odd}");
+        }
         // A table the size of a Chinese font's stays far below the limit.
         let chinese: String = (0..20_000)
             .map(|n| format!("<{n:04X}> <{n:04X}> <{:04X}>\n", 0x4E00 + n % 20_000))
@@ -770,8 +787,14 @@ mod tests {
         assert_eq!(page_of("<0003> <0005> <0041>").as_deref(), Some("HelloAB"));
         // The rest of the page is still read, at once.
         let start = std::time::Instant::now();
-        let text = page_of("<00000000> <FFFFFFFF> <0041>").unwrap();
-        assert!(text.starts_with("Hello"), "{text}");
+        for huge in [
+            "<00000000> <FFFFFFFF> <0041>",
+            "% <01>\n<00000000> <FFFFFFFF> <0041>",
+            "% endbfrange\n<00000000> <FFFFFFFF> <0041>",
+        ] {
+            let text = page_of(huge).unwrap();
+            assert!(text.starts_with("Hello"), "{text}");
+        }
         assert!(start.elapsed().as_secs() < 5);
     }
 

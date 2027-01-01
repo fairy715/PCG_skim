@@ -603,6 +603,7 @@
   "compose.interrupted_one": "{n} 封信還沒寫完",
   "compose.interrupted_other": "{n} 封信還沒寫完",
   "compose.interrupted_why": "這封信還在寫的時候，程式關閉了。",
+  "compose.stopped_why": "這封信原本在等待寄出，打開後就先不寄了。改好後請再按一次傳送。",
   "compose.not_saved_why": "這封信沒有存進草稿匣。可以再存一次，或直接寄出。",
   "compose.waiting_busy": "這封信正在嘗試寄出，請過一會再試。",
   "compose.waiting_certificate": "寄信伺服器的憑證不被信任，所以沒有寄出。請聯絡 IT。",

@@ -579,7 +579,15 @@ pub fn sender_signals(conn: &Connection, message_id: i64) -> rusqlite::Result<Ve
                 continue;
             }
             let (freq_label, freq_suffix) = freq_reg.split_once('.').unwrap_or((freq_reg, ""));
-            if freq_suffix == from_suffix && damerau1(from_label, freq_label) {
+            // Short names are one letter apart by chance: bni.co.id and
+            // bri.co.id are two banks. Only the user's own is not to be
+            // mistaken whatever its length.
+            let telling = from_label.len().min(freq_label.len()) >= 5
+                || own
+                    .iter()
+                    .filter_map(|email| email.split_once('@'))
+                    .any(|(_, domain)| registrable_domain(domain) == freq_reg);
+            if telling && freq_suffix == from_suffix && damerau1(from_label, freq_label) {
                 out.push(reason("lookalike_domain", Some(freq_reg.to_string())));
                 break;
             }
@@ -736,6 +744,26 @@ mod tests {
         let flag = flag.expect("another company's address in the text");
         assert_eq!(flag.reasons[0].code, "mismatch");
         assert!(analyze_link("https://mail.pci.co.id/x", "pci.co.id", false).is_none());
+    }
+
+    #[test]
+    fn so_it_is_for_an_address_in_plain_text() {
+        let text = "See http://192.168.9.9/login&, (http://10.0.0.1/a&b;). \0http://10.0.0.2/x\0y";
+        let links = extract_links(&super::super::sanitize::text_to_html(text));
+        let hrefs: Vec<_> = links.iter().map(|(href, _)| href.as_str()).collect();
+        assert_eq!(
+            hrefs,
+            [
+                "http://192.168.9.9/login&",
+                "http://10.0.0.1/a&b",
+                "http://10.0.0.2/xy"
+            ]
+        );
+        let html = super::super::sanitize::text_to_html("http://192.168.9.9/login&");
+        assert!(
+            html.contains("href=\"http://192.168.9.9/login&amp;\""),
+            "{html}"
+        );
     }
 
     #[test]
@@ -1213,6 +1241,32 @@ mod tests {
             assert_eq!(s.len(), 1);
             assert_eq!(s[0].code, "lookalike_domain");
             assert_eq!(s[0].param.as_deref(), Some("paypal.com"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn two_companies_with_short_names_are_not_lookalikes() {
+        let db = test_db();
+        for (i, from) in ["a@bri.co.id", "b@bri.co.id", "c@bri.co.id"]
+            .into_iter()
+            .chain(["a@pci.co.id", "b@pci.co.id", "c@pci.co.id"])
+            .enumerate()
+        {
+            insert_message(&db, 100 + i as i64, None, from, None, None, None, None);
+        }
+        insert_message(&db, 200, None, "x@bni.co.id", None, None, None, None);
+        insert_message(&db, 201, None, "x@pcl.co.id", None, None, None, None);
+        db.with(|conn| {
+            assert!(sender_signals(conn, 200)?.is_empty());
+            assert!(sender_signals(conn, 201)?.is_empty());
+            // But nobody is to pass for the user's own company.
+            conn.execute("UPDATE accounts SET email = 'me@pci.co.id'", [])?;
+            assert!(sender_signals(conn, 200)?.is_empty());
+            let s = sender_signals(conn, 201)?;
+            assert_eq!(s[0].code, "lookalike_domain");
+            assert_eq!(s[0].param.as_deref(), Some("pci.co.id"));
             Ok(())
         })
         .unwrap();

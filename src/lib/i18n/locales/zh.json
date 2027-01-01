@@ -576,6 +576,7 @@
   "compose.interrupted_one": "{n} 封邮件还没写完",
   "compose.interrupted_other": "{n} 封邮件还没写完",
   "compose.interrupted_why": "这封邮件还在写的时候，程序关闭了。",
+  "compose.stopped_why": "这封邮件原本在等待发出，打开后就先不发了。改好后请再按一次发送。",
   "compose.not_saved_why": "这封邮件没有存进草稿箱。可以再存一次，或直接发出。",
   "compose.waiting_busy": "这封邮件正在尝试发出，请稍后再试。",
   "compose.waiting_certificate": "发信服务器的证书不受信任，所以没有发出。请联系 IT。",

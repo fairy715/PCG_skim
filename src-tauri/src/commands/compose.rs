@@ -356,6 +356,8 @@ pub async fn save_server_draft(
             }
             // What failed before is made good by this one.
             drafts::forget_failed(conn, draft.id, "save_draft")?;
+            // Taken back and put in Drafts: nothing is left to warn about.
+            drafts::forget_undone(conn, draft.id)?;
             bodies::enqueue_op(
                 conn,
                 &draft.account_id,
@@ -875,7 +877,8 @@ pub async fn edit_draft(
         })
         .await?;
     if let Some(d) = existing {
-        if hold_back(&state, d.id).await? {
+        if let Some(op_id) = hold_back(&state, d.id).await? {
+            let _ = app.emit("send:undone", json!({ "opId": op_id, "draftId": d.id }));
             let _ = app.emit("drafts:updated", json!({}));
         }
         return Ok(d);
@@ -1299,13 +1302,14 @@ async fn take_from_queue(state: &AppState, op_id: i64) -> Result<i64> {
 /// A draft is opened from the Drafts folder while it waits to go out: it waits
 /// no longer. What is written in it from here on would otherwise be sent, half
 /// done, the moment the server answers.
-async fn hold_back(state: &AppState, draft_id: i64) -> Result<bool> {
+/// Returns the op that was to send it.
+async fn hold_back(state: &AppState, draft_id: i64) -> Result<Option<i64>> {
     let waiting = state
         .db
         .call(move |conn| drafts::waiting_send(conn, draft_id))
         .await?;
     let Some(op_id) = waiting else {
-        return Ok(false);
+        return Ok(None);
     };
     let undone = state
         .db
@@ -1314,7 +1318,7 @@ async fn hold_back(state: &AppState, draft_id: i64) -> Result<bool> {
     if undone.is_none() {
         take_from_queue(state, op_id).await?;
     }
-    Ok(true)
+    Ok(Some(op_id))
 }
 
 /// How many letters have been trying to go out for a while, and why they have

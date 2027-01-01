@@ -133,6 +133,23 @@ pub struct Progress {
     pub skipped: Vec<String>,
 }
 
+impl Progress {
+    /// One that has nothing to show yet.
+    fn begun(account_id: &str, phase: Phase) -> Self {
+        Progress {
+            account_id: account_id.to_string(),
+            phase,
+            total: 0,
+            done: 0,
+            imported: 0,
+            failed: 0,
+            contacts: 0,
+            message: None,
+            skipped: Vec::new(),
+        }
+    }
+}
+
 /// Write down what an import leaves behind: where it was, never what it said.
 pub(crate) fn note(what: &str) {
     crate::append_log("skim-import.log", what);
@@ -1267,12 +1284,13 @@ pub fn launch(app: &AppHandle, db: &Db, data_dir: &Path, account_id: &str, path:
         if registry.contains_key(account_id) {
             return;
         }
+        // Large files take a while to say anything: it is running all the same.
         registry.insert(
             account_id.to_string(),
             Running {
                 cancel: cancel.clone(),
                 paused: false,
-                last: None,
+                last: Some(Progress::begun(account_id, Phase::Running)),
             },
         );
     }
@@ -1286,7 +1304,20 @@ pub fn launch(app: &AppHandle, db: &Db, data_dir: &Path, account_id: &str, path:
         // Remembered until the import finishes, so a restart can resume it.
         let key = setting_key(&account_id);
         let source = path.to_string_lossy().into_owned();
-        let _ = db.with(|conn| crate::db::queries::set_setting(conn, &key, &source));
+        let result = result_key(&account_id);
+        let before = db
+            .with(|conn| {
+                let before = crate::db::queries::get_setting(conn, &result)?;
+                delete_setting(conn, &result)?;
+                crate::db::queries::set_setting(conn, &key, &source)?;
+                Ok(before)
+            })
+            .ok()
+            .flatten()
+            .and_then(|before| serde_json::from_str::<Progress>(&before).ok())
+            // One that was finished is counted for itself.
+            .filter(|before| before.phase != Phase::Done)
+            .map_or(0, |before| before.imported);
 
         let mut folders_seen = 0u64;
         let tries = tries_key(&account_id);
@@ -1310,29 +1341,28 @@ pub fn launch(app: &AppHandle, db: &Db, data_dir: &Path, account_id: &str, path:
                 let _ = app.emit("mail:updated", serde_json::json!({}));
             }
         });
-        let last = match outcome {
+        let mut last = match outcome {
             Ok(progress) => progress,
             Err(e) => {
                 tracing::warn!(error = %e, "PST import failed");
+                let reached = registry()
+                    .lock()
+                    .ok()
+                    .and_then(|r| r.get(&account_id)?.last.clone());
                 Progress {
-                    account_id: account_id.clone(),
-                    phase: Phase::Error,
-                    total: 0,
-                    done: 0,
-                    imported: 0,
-                    failed: 0,
-                    contacts: 0,
                     message: Some(e.to_string()),
-                    skipped: Vec::new(),
+                    imported: reached.map_or(0, |p| p.imported),
+                    ..Progress::begun(&account_id, Phase::Error)
                 }
             }
         };
+        // What earlier runs of the same import brought in counts as well.
+        last.imported += before;
         if let Some(message) = &last.message {
             note(&format!("import ended: {message}"));
         }
-        if let Ok(result) = serde_json::to_string(&last) {
-            let key = result_key(&account_id);
-            let _ = db.with(|conn| crate::db::queries::set_setting(conn, &key, &result));
+        if let Ok(ended) = serde_json::to_string(&last) {
+            let _ = db.with(|conn| crate::db::queries::set_setting(conn, &result, &ended));
         }
         ended(&db, &account_id, last.phase);
         let _ = app.emit("import:progress", &last);

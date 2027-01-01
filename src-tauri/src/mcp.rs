@@ -850,6 +850,8 @@ async fn create_draft(db: &Db, args: &Value) -> ToolResult {
                 });
             let mode = if reply_to.is_some() { "reply" } else { "new" };
             let draft = drafts::create(conn, &account_id, mode, reply_to, &to, &subject, &body)?;
+            // Somebody wrote this: it is not to be tidied away as untouched.
+            drafts::set_edited(conn, draft.id)?;
             if !cc.is_empty() {
                 conn.execute(
                     "UPDATE drafts SET cc_addrs = ?1 WHERE id = ?2",

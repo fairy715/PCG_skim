@@ -691,7 +691,9 @@ fn attached_letter(letter: &Opened, title: Option<String>) -> ParsedAttachment {
         },
         to: msg.to_addrs,
         cc: msg.cc_addrs,
-        bcc: msg.bcc_addrs,
+        // Forwarded, the file goes along as it is: whom the letter went to
+        // unseen stays out of it.
+        bcc: Vec::new(),
         is_read: true,
         is_starred: false,
         html: body.html,

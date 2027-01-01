@@ -18,6 +18,9 @@ Times New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \
 const WINDOW: usize = 4096;
 /// More rich text than this is not a letter.
 const MAX_RTF: usize = 32 * 1024 * 1024;
+/// Word goes a few dozen groups deep. Each one is remembered until it ends,
+/// and a document of nothing but `{` would take a gigabyte.
+const MAX_GROUPS: usize = 10_000;
 
 /// The words of a compressed rich-text body, or `None` when there are none or
 /// it is not one.
@@ -110,6 +113,9 @@ fn to_text(rtf: &[u8]) -> String {
         };
         match byte {
             b'{' => {
+                if groups.len() >= MAX_GROUPS {
+                    break;
+                }
                 groups.push(here);
                 skip = 0;
             }

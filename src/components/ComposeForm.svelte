@@ -75,9 +75,11 @@
   let unsent = $state<string | null>(null);
   /** The app ended while this one was being written. */
   let interrupted = $state(false);
+  /** Whether it is one of the two has been looked up. */
+  let known = $state(false);
   // Nothing else holds on to either of the two: closing keeps them, and only
   // sending or discarding lets them go.
-  const kept = $derived(unsent !== null || interrupted);
+  const kept = $derived(unsent !== null || interrupted || !known);
 
   // For the From picker (several mailboxes, fresh compose only). Replies keep
   // the account of the message they answer; once a draft is committed to a
@@ -630,14 +632,18 @@
   $effect(() => {
     void (async () => {
       try {
+        // First of all whether it is to be kept: closing the window before
+        // that is known would drop it. Not known at all, it is kept.
+        const listed = await api.unsentDrafts().catch(() => null);
+        const mine = listed?.find((u) => u.draftId === draftId);
+        known = listed !== null;
+        interrupted = mine?.interrupted ?? false;
+        unsent = mine && !interrupted ? mine.error : null;
         const d = await api.getDraft(draftId);
         draft = d;
         showCc = d.cc.length > 0 || d.bcc.length > 0;
         quoteHtml = null;
         void loadQuote();
-        const listed = (await api.unsentDrafts().catch(() => [])).find((u) => u.draftId === draftId);
-        interrupted = listed?.interrupted ?? false;
-        unsent = listed && !interrupted ? listed.error : null;
         attachments = await api.listDraftAttachments(draftId);
         leftOut = await api.draftLeftOut(draftId).catch(() => null);
         remindDays = await api.draftReminder(draftId).catch(() => null);

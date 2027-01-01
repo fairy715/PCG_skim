@@ -660,19 +660,20 @@ pub fn is_outgoing(kind: &str) -> bool {
 
 /// An op due now: `(id, kind, payload, attempts)`, oldest first. With
 /// `held_up`, the server mail goes out through cannot be reached, and ops that
-/// need it are passed over.
+/// need it are passed over; with `stuck`, all the others are.
 pub fn next_op(
     conn: &Connection,
     account_id: &str,
     held_up: bool,
+    stuck: bool,
 ) -> rusqlite::Result<Option<(i64, String, String, i64)>> {
     conn.prepare_cached(&format!(
         "SELECT id, kind, payload, attempts FROM pending_ops
          WHERE account_id = ?1 AND state = 'pending' AND not_before <= unixepoch()
-           AND NOT (?2 AND kind IN {OUTGOING})
+           AND CASE WHEN kind IN {OUTGOING} THEN NOT ?2 ELSE NOT ?3 END
          ORDER BY id LIMIT 1"
     ))?
-    .query_row(params![account_id, held_up], |r| {
+    .query_row(params![account_id, held_up, stuck], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
     })
     .optional()
@@ -974,7 +975,7 @@ mod held_op_tests {
             let kinds = |conn: &Connection, held_up: bool| -> Vec<String> {
                 let tx = conn.unchecked_transaction().unwrap();
                 let mut out = Vec::new();
-                while let Some((id, kind, _, _)) = next_op(&tx, "a1", held_up).unwrap() {
+                while let Some((id, kind, _, _)) = next_op(&tx, "a1", held_up, false).unwrap() {
                     tx.execute("DELETE FROM pending_ops WHERE id = ?1", [id])
                         .unwrap();
                     out.push(kind);
@@ -989,15 +990,19 @@ mod held_op_tests {
             assert_eq!(kinds(conn, true), ["archive", "delete"]);
 
             // One that failed steps aside for the next and keeps its count.
-            let first = next_op(conn, "a1", false)?.unwrap().0;
+            let first = next_op(conn, "a1", false, false)?.unwrap().0;
             count_failure(conn, first)?;
             assert_eq!(kinds(conn, false), ["archive", "receipt", "send", "delete"]);
             conn.execute("UPDATE pending_ops SET not_before = 0", [])?;
-            assert_eq!(next_op(conn, "a1", false)?.unwrap().3, 1);
+            assert_eq!(next_op(conn, "a1", false, false)?.unwrap().3, 1);
+            // While the mailbox cannot be reached, letters do not wait for it.
+            let letter = next_op(conn, "a1", false, true)?.unwrap();
+            assert!(is_outgoing(&letter.1), "{}", letter.1);
+            assert!(next_op(conn, "a1", true, true)?.is_none());
             // What changes the mailbox keeps its place.
-            let archive = next_op(conn, "a1", true)?.unwrap();
+            let archive = next_op(conn, "a1", true, false)?.unwrap();
             count_failure(conn, archive.0)?;
-            let again = next_op(conn, "a1", true)?.unwrap();
+            let again = next_op(conn, "a1", true, false)?.unwrap();
             assert_eq!((again.0, again.3), (archive.0, 1));
             Ok(())
         })
@@ -1038,7 +1043,7 @@ mod held_op_tests {
             assert_eq!(waiting_sends(conn)?.count, 0);
             conn.execute("UPDATE pending_ops SET created_at = created_at - 601", [])?;
             assert_eq!(waiting_sends(conn)?.count, 2);
-            let op = next_op(conn, "a1", false)?.unwrap().0;
+            let op = next_op(conn, "a1", false, false)?.unwrap().0;
             // What does not go away by waiting is named.
             for (code, text, reason) in [
                 (

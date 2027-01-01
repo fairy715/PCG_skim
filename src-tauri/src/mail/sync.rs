@@ -1600,14 +1600,14 @@ impl Engine {
                     });
                 }
             }
-            let (newest, oldest) = self.reconcile_flags(folder_id, None, 500).await?;
+            let (newest, oldest) = self.reconcile_flags(folder_id, exists, None, 500).await?;
             changed |= newest;
             // What was read or deleted elsewhere further back: a stretch of
             // it each time, round and round.
             if let Some(oldest) = oldest {
                 let below = self.reconciled.get(&folder_id).copied().unwrap_or(oldest);
                 let (older, reached) = self
-                    .reconcile_flags(folder_id, Some(below), RECONCILE_OLDER)
+                    .reconcile_flags(folder_id, exists, Some(below), RECONCILE_OLDER)
                     .await?;
                 changed |= older;
                 match reached {
@@ -1838,6 +1838,7 @@ impl Engine {
     async fn reconcile_flags(
         &mut self,
         folder_id: i64,
+        exists: u32,
         below: Option<u32>,
         limit: usize,
     ) -> Result<(bool, Option<u32>)> {
@@ -1890,6 +1891,23 @@ impl Engine {
             }
         }
 
+        // Missing from the answer is not gone yet. A server that refuses the
+        // command, or a line that breaks, reads as an answer that ends early
+        // — and mail taken for deleted here is not fetched again. So they are
+        // asked for once more, with the folder's last message: an answer
+        // without even that one is no answer.
+        let missing = cached
+            .iter()
+            .any(|(_, uid, _, _)| !server.contains_key(uid));
+        let there = match missing {
+            true => session
+                .uid_search(format!("UID {min_uid}:{max_uid},*"))
+                .await
+                .map_err(imap_err)?,
+            false => Default::default(),
+        };
+        let answered = !there.is_empty() || exists == 0;
+
         let mut read_on = Vec::new();
         let mut read_off = Vec::new();
         let mut star_on = Vec::new();
@@ -1897,7 +1915,8 @@ impl Engine {
         let mut gone = Vec::new();
         for (pk, uid, is_read, is_starred) in &cached {
             match server.get(uid) {
-                None => gone.push(*pk),
+                None if answered && !there.contains(uid) => gone.push(*pk),
+                None => {}
                 Some((seen, flagged)) => {
                     if seen != is_read {
                         if *seen {
@@ -2119,11 +2138,14 @@ impl Engine {
         // The server mail goes out through could not be reached: whatever
         // needs it waits for the next drain, and only that.
         let mut held_up = false;
+        // The same for what is about the mailbox: it keeps its order, so none
+        // of it may pass one that failed. Letters do not wait for it.
+        let mut stuck = false;
         while !self.stopping.load(std::sync::atomic::Ordering::Relaxed) {
             let account_id = self.account.id.clone();
             let next = match self
                 .db
-                .call(move |conn| bodies::next_op(conn, &account_id, held_up))
+                .call(move |conn| bodies::next_op(conn, &account_id, held_up, stuck))
                 .await
             {
                 Ok(v) => v,
@@ -2164,8 +2186,7 @@ impl Engine {
                     }
                     match bodies::allowed_failures(e.code()) {
                         // Transient — retry on the next drain.
-                        None if outgoing => {}
-                        None => break,
+                        None => stuck |= !outgoing,
                         Some(allowed) => {
                             if attempts + 1 >= allowed {
                                 let _ = self.finish_op(op_id, Err(e.to_string())).await;
@@ -2257,9 +2278,10 @@ impl Engine {
                                     .call(move |conn| bodies::count_failure(conn, op_id))
                                     .await;
                                 // Uncounted, it would be tried again without end.
-                                if !outgoing || counted.is_err() {
+                                if counted.is_err() {
                                     break;
                                 }
+                                stuck |= !outgoing;
                             }
                         }
                     }
@@ -2584,9 +2606,12 @@ impl Engine {
             let mut cache = cache.lock().await;
             resolve_credentials(&self.account, &mut cache).await?
         };
-        smtp::send(&self.account, &creds, &raw).await?;
+        let send = smtp::send(&self.account, &creds, &raw);
+        let id = payload["messageId"].as_str();
+        let copy = sent::once(&self.data_dir, &raw, id, send).await?;
 
-        self.went_out(raw, Some(draft), imap_message_id).await?;
+        self.went_out(raw, copy, Some(draft), imap_message_id)
+            .await?;
         let _ = self.app.emit("drafts:updated", json!({}));
         let _ = self.app.emit("mail:sent", json!({ "draftId": draft_id }));
         Ok(self.gmail_sent().await)
@@ -2611,22 +2636,29 @@ impl Engine {
     async fn went_out(
         &self,
         raw: Vec<u8>,
+        copy: Option<PathBuf>,
         draft: Option<crate::db::drafts::Draft>,
         server_draft: Option<String>,
     ) -> Result<()> {
         // Gmail files sent mail by itself; a copy of ours would be a second.
-        let copy = if self.account.provider == "gmail" {
-            None
-        } else {
-            sent::keep(&self.data_dir, &raw)
-                .inspect_err(|e| tracing::warn!(error = %e, "cannot keep a copy of sent mail"))
-                .ok()
-        };
+        let gmail = self.account.provider == "gmail";
         let account_id = self.account.id.clone();
         self.db
             .call(move |conn| {
-                let (copy, server_draft) = (copy.as_deref(), server_draft.as_deref());
-                sent::went_out(conn, &account_id, &raw, copy, draft.as_ref(), server_draft)
+                let to_file = copy.as_deref().filter(|_| !gmail);
+                let server_draft = server_draft.as_deref();
+                sent::went_out(
+                    conn,
+                    &account_id,
+                    &raw,
+                    to_file,
+                    draft.as_ref(),
+                    server_draft,
+                )?;
+                if let (true, Some(copy)) = (gmail, &copy) {
+                    let _ = std::fs::remove_file(copy);
+                }
+                Ok(())
             })
             .await
     }
@@ -2640,7 +2672,7 @@ impl Engine {
             self.reset_session();
         }
         let mut folder = None;
-        if let Some(copy) = sent::copy_of(payload) {
+        if let Some(copy) = sent::copy_of(payload)? {
             let dest = self.role_folder("sent", "Sent").await?;
             self.ensure_selected(&dest).await?;
             let there = match &copy.message_id {
@@ -2804,9 +2836,10 @@ impl Engine {
             let mut cache = cache.lock().await;
             resolve_credentials(&self.account, &mut cache).await?
         };
-        smtp::send(&self.account, &creds, &raw).await?;
+        let send = smtp::send(&self.account, &creds, &raw);
+        let copy = sent::once(&self.data_dir, &raw, None, send).await?;
 
-        self.went_out(raw, None, None).await?;
+        self.went_out(raw, copy, None, None).await?;
         Ok(self.gmail_sent().await)
     }
 

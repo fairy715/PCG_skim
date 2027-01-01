@@ -33,6 +33,7 @@
         { label: t("reading.delete"), keys: ["Del"] },
         { label: t("reading.spam"), keys: ["!"] },
         { label: t("reading.move"), keys: ["V"] },
+        { label: t("filed.undo"), keys: ["Ctrl Z"] },
         { label: t("reading.star"), keys: ["S"] },
         { label: t("reading.toggle_read"), keys: ["U"] },
         { label: t("list.mark_all_read"), keys: ["Shift C"] },

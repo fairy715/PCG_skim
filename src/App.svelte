@@ -352,6 +352,13 @@
       }
       return;
     }
+    // Ctrl+Z has the mail back that was filed last. In a field it is that
+    // field's own.
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.code === "KeyZ" && !isTyping() && mail.filed) {
+      e.preventDefault();
+      void mail.undoFiling();
+      return;
+    }
     // Ctrl+A ticks every loaded row. It has to be handled before the guard
     // below (which drops anything with Ctrl held), so it repeats the same
     // conditions: inside the composer or any dialog this must stay the

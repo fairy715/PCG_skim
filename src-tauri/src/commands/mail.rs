@@ -598,6 +598,21 @@ pub(crate) async fn queue_op_in_db(
     extra: serde_json::Value,
     local: impl FnOnce(&mut rusqlite::Connection, &[i64]) -> rusqlite::Result<()> + Send + 'static,
 ) -> Result<Vec<String>> {
+    let ops = queue_held_in_db(db, data_dir, message_ids, kind, extra, 0, local).await?;
+    Ok(ops.into_iter().map(|(account, _)| account).collect())
+}
+
+/// The same for ops the engine is to leave alone for `hold` seconds. Returns
+/// each with its account.
+async fn queue_held_in_db(
+    db: &crate::db::Db,
+    data_dir: &std::path::Path,
+    message_ids: Vec<i64>,
+    kind: &'static str,
+    extra: serde_json::Value,
+    hold: i64,
+    local: impl FnOnce(&mut rusqlite::Connection, &[i64]) -> rusqlite::Result<()> + Send + 'static,
+) -> Result<Vec<(String, i64)>> {
     let message_ids = match kind {
         "delete" => {
             db.call(move |conn| {
@@ -615,11 +630,11 @@ pub(crate) async fn queue_op_in_db(
     let message_ids =
         crate::mail::local_store::intercept(db, data_dir, message_ids, kind, &extra).await?;
     let ids = message_ids.clone();
-    let account_ids: Vec<String> = db
+    let queued: Vec<(String, i64)> = db
         .call(move |conn| {
             // Resolve coordinates BEFORE the optimistic mutation removes rows.
             let groups = bodies::resolve_uids(conn, &ids)?;
-            let mut accounts = Vec::new();
+            let mut queued = Vec::new();
             for g in &groups {
                 let mut payload = json!({
                     "imapName": g.imap_name,
@@ -634,14 +649,14 @@ pub(crate) async fn queue_op_in_db(
                         }
                     }
                 }
-                bodies::enqueue_op(conn, &g.account_id, kind, &payload)?;
-                accounts.push(g.account_id.clone());
+                let op = bodies::enqueue_held_op(conn, &g.account_id, kind, &payload, hold)?;
+                queued.push((g.account_id.clone(), op));
             }
             local(conn, &ids)?;
-            Ok(accounts)
+            Ok(queued)
         })
         .await?;
-    Ok(account_ids)
+    Ok(queued)
 }
 
 async fn queue_op(
@@ -665,6 +680,161 @@ async fn queue_op(
     // Reflect the optimistic read/archive/delete on the taskbar & tray badge
     // right away, without waiting for the next sync.
     crate::badge::refresh(app).await;
+    Ok(())
+}
+
+/// How long archiving, deleting and moving can be taken back.
+const UNDO_FILING_SECS: i64 = 10;
+
+/// Mail that was just filed, and how to put it back where it was.
+pub struct Filing {
+    id: u64,
+    at: std::time::Instant,
+    /// Queued for the server, with the account each is of.
+    ops: Vec<(String, i64)>,
+    /// Filed on this computer, and the folder it was in.
+    moved: Vec<(i64, i64)>,
+}
+
+/// The mail of local accounts among `ids`, and the folder each is in. What is
+/// in the trash already is deleted for good, and is not among them.
+fn whereabouts(conn: &rusqlite::Connection, ids: &[i64]) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.folder_id FROM messages m JOIN accounts a ON a.id = m.account_id
+         WHERE m.id = ?1 AND a.provider IN (?2, ?3)",
+    )?;
+    let mut found = Vec::new();
+    for id in ids {
+        use crate::mail::local_store::{ARCHIVE, POP3};
+        let mut rows = stmt.query(rusqlite::params![id, POP3, ARCHIVE])?;
+        if let Some(row) = rows.next()? {
+            found.push((*id, row.get(0)?));
+        }
+    }
+    Ok(found)
+}
+
+/// Archive, delete, mark as spam or move — and for a moment after, have it
+/// back: on this computer it is put where it was, and the server is not told
+/// before.
+async fn file_messages(
+    app: &AppHandle,
+    state: &AppState,
+    message_ids: Vec<i64>,
+    kind: &'static str,
+    extra: serde_json::Value,
+) -> Result<()> {
+    let ids = message_ids.clone();
+    let before = state.db.call(move |conn| whereabouts(conn, &ids)).await?;
+    let ops = queue_held_in_db(
+        &state.db,
+        &state.data_dir,
+        message_ids.clone(),
+        kind,
+        extra,
+        UNDO_FILING_SECS,
+        bodies::remove_messages_local,
+    )
+    .await?;
+    let moved: Vec<(i64, i64)> = state
+        .db
+        .call(move |conn| {
+            let ids: Vec<i64> = before.iter().map(|(id, _)| *id).collect();
+            let now: std::collections::HashMap<i64, i64> =
+                whereabouts(conn, &ids)?.into_iter().collect();
+            let moved = before
+                .into_iter()
+                .filter(|(id, was)| now.get(id).is_some_and(|folder| folder != was));
+            Ok(moved.collect())
+        })
+        .await?;
+    let _ = app.emit("mail:updated", json!({}));
+    crate::badge::refresh(app).await;
+
+    if !ops.is_empty() || !moved.is_empty() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut last) = state.last_filing.lock() {
+            *last = Some(Filing {
+                id,
+                at: std::time::Instant::now(),
+                ops: ops.clone(),
+                moved,
+            });
+        }
+        let _ = app.emit(
+            "mail:filed",
+            json!({
+                "id": id,
+                "kind": kind,
+                "count": message_ids.len(),
+                "seconds": UNDO_FILING_SECS,
+            }),
+        );
+    }
+    // Wake the engines once it is over. Should the app quit first, the ops are
+    // still queued, and run with the next start.
+    if !ops.is_empty() {
+        let waker = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let hold = std::time::Duration::from_secs(UNDO_FILING_SECS as u64);
+            tokio::time::sleep(hold + std::time::Duration::from_millis(1200)).await;
+            let state = tauri::Manager::state::<AppState>(&waker);
+            let engines = state.engines.lock().await;
+            for (account_id, _) in &ops {
+                if let Some(handle) = engines.get(account_id) {
+                    handle.run_ops();
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Put the mail that was filed last back where it was. `id` is the one the
+/// window offers: another may have been filed since.
+#[tauri::command]
+pub async fn undo_filing(app: AppHandle, state: State<'_, AppState>, id: u64) -> Result<()> {
+    let too_late = || SkimError::other("too_late", "the mail has been filed for good");
+    let filing = {
+        let mut last = state
+            .last_filing
+            .lock()
+            .map_err(|_| SkimError::other("internal", "poisoned"))?;
+        match &*last {
+            Some(f) if f.id == id => last.take(),
+            _ => None,
+        }
+    }
+    .ok_or_else(too_late)?;
+    // On this computer it could be had back for ever; but what is offered for
+    // ten seconds is not to work an hour later for one mailbox only.
+    if filing.at.elapsed().as_secs() > UNDO_FILING_SECS as u64 + 5 {
+        return Err(too_late());
+    }
+    let (ops, moved) = (filing.ops.clone(), filing.moved);
+    let back = state
+        .db
+        .call(move |conn| {
+            let mut back = crate::mail::local_store::put_back(conn, &moved)?;
+            for (_, op) in ops {
+                back |= bodies::undo_filing(conn, op)?;
+            }
+            Ok(back)
+        })
+        .await?;
+    if !back {
+        return Err(too_late());
+    }
+    let engines = state.engines.lock().await;
+    for (account_id, _) in &filing.ops {
+        if let Some(handle) = engines.get(account_id) {
+            handle.run_ops();
+        }
+    }
+    drop(engines);
+    let _ = app.emit("mail:updated", json!({}));
+    crate::badge::refresh(&app).await;
     Ok(())
 }
 
@@ -766,15 +936,7 @@ pub async fn archive_messages(
     state: State<'_, AppState>,
     message_ids: Vec<i64>,
 ) -> Result<()> {
-    queue_op(
-        &app,
-        state.inner(),
-        message_ids,
-        "archive",
-        json!({}),
-        bodies::remove_messages_local,
-    )
-    .await
+    file_messages(&app, state.inner(), message_ids, "archive", json!({})).await
 }
 
 #[tauri::command]
@@ -783,15 +945,7 @@ pub async fn delete_messages(
     state: State<'_, AppState>,
     message_ids: Vec<i64>,
 ) -> Result<()> {
-    queue_op(
-        &app,
-        state.inner(),
-        message_ids,
-        "delete",
-        json!({}),
-        bodies::remove_messages_local,
-    )
-    .await?;
+    file_messages(&app, state.inner(), message_ids, "delete", json!({})).await?;
     // A letter that was not sent may have been among them.
     let _ = app.emit("drafts:updated", json!({}));
     Ok(())
@@ -803,15 +957,7 @@ pub async fn report_spam(
     state: State<'_, AppState>,
     message_ids: Vec<i64>,
 ) -> Result<()> {
-    queue_op(
-        &app,
-        state.inner(),
-        message_ids,
-        "junk",
-        json!({}),
-        bodies::remove_messages_local,
-    )
-    .await
+    file_messages(&app, state.inner(), message_ids, "junk", json!({})).await
 }
 
 /// The accounts these messages belong to — one entry unless a selection somehow
@@ -1327,19 +1473,12 @@ pub async fn move_messages(
         return Ok(());
     }
 
-    queue_op(
-        &app,
-        state.inner(),
-        message_ids,
-        "move",
-        json!({
-            "destFolderId": dest_folder_id,
-            "destImapName": dest_imap_name,
-            "createDest": create_dest,
-        }),
-        bodies::remove_messages_local,
-    )
-    .await
+    let extra = json!({
+        "destFolderId": dest_folder_id,
+        "destImapName": dest_imap_name,
+        "createDest": create_dest,
+    });
+    file_messages(&app, state.inner(), message_ids, "move", extra).await
 }
 
 /// Unsubscribe from a mailing list using the message's `List-Unsubscribe`

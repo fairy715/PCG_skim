@@ -279,6 +279,8 @@ export const api = {
   sendDraft: (draftId: number) => invoke<void>("send_draft", { draftId }),
   /** Take back a send still in its hold; returns the draft to reopen. */
   undoSend: (opId: number) => invoke<number>("undo_send", { opId }),
+  /** Mail back where it was: see `mail:filed`. */
+  undoFiling: (id: number) => invoke<void>("undo_filing", { id }),
   /** Letters that could not be sent and are waiting for the user. */
   unsentDrafts: () => invoke<UnsentDraft[]>("unsent_drafts"),
   waitingSends: () => invoke<WaitingSends>("waiting_sends"),

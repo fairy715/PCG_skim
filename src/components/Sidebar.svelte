@@ -314,6 +314,14 @@
   </div>
 
   <div class="footer">
+    {#if mail.filed}
+      <div class="sync held microlabel" role="status">
+        <span class="name">{t(`filed.${mail.filed.kind}`, { n: mail.filed.count })}</span>
+        <button class="undo" onclick={() => void mail.undoFiling()} title="Ctrl Z">
+          {t("compose.undo")} · {mail.filed.left}
+        </button>
+      </div>
+    {/if}
     {#if mail.heldSend}
       <div class="sync held microlabel" role="status">
         <ShibaSent size={18} />

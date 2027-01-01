@@ -850,7 +850,9 @@ impl Engine {
 
     /// The stored password, or for an OAuth account a fresh access token.
     async fn credentials(&mut self) -> Result<imap_client::Credentials> {
-        crate::mail::sync::resolve_credentials(&self.account, &mut self.oauth_token).await
+        use crate::mail::sync::{resolve_credentials, still_ours};
+        let creds = resolve_credentials(&self.account, &mut self.oauth_token).await?;
+        still_ours(&self.stopping, creds)
     }
 
     async fn download(&mut self) -> Result<Pass> {
@@ -988,6 +990,9 @@ impl Engine {
                     let Some(allowed) = bodies::allowed_failures(&kind, e.code()) else {
                         // Transient — leave it queued and retry on the next drain.
                         stuck |= !outgoing;
+                        if e.code() == sent::SETTLING && !self.settle_later(op_id, &parsed).await {
+                            break;
+                        }
                         continue;
                     };
                     if attempts + 1 >= allowed {
@@ -1022,6 +1027,20 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// A letter is out, and could not be settled: in a minute, so that those
+    /// behind it get their turn. An answer to an invitation from before 1.0.73
+    /// cannot be told from a new one; going out once is enough. Returns whether
+    /// that is written down: without it, it would come up again at once.
+    async fn settle_later(&self, op_id: i64, payload: &serde_json::Value) -> bool {
+        if payload["messageId"].is_null() {
+            return self.finish_op(op_id, Ok(())).await.is_ok();
+        }
+        self.db
+            .call(move |conn| bodies::count_failure(conn, op_id))
+            .await
+            .is_ok()
     }
 
     /// Take an op off the queue, or with `Err` give up on it for good.

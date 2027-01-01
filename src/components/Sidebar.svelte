@@ -339,7 +339,7 @@
       <button
         class="sync microlabel update-go"
         onclick={() => void mail.openUnsent(true)}
-        title={t("compose.interrupted_why") + (cutShort[0].subject ? ` · ${cutShort[0].subject}` : "")}
+        title={t(cutShort[0].error ? "compose.not_saved_why" : "compose.interrupted_why") + (cutShort[0].subject ? ` · ${cutShort[0].subject}` : "")}
       >
         <span class="warn-icon">✎</span>
         <span class="name">{t("compose.interrupted", { n })}</span>

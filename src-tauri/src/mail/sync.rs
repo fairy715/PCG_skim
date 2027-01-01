@@ -652,7 +652,7 @@ pub(crate) async fn resolve_credentials(
 
 /// The credentials, unless the engine was told to stop before they were read:
 /// then they may be the ones for the server that takes this one's place.
-fn still_ours(
+pub(crate) fn still_ours(
     stopping: &std::sync::atomic::AtomicBool,
     creds: imap_client::Credentials,
 ) -> Result<imap_client::Credentials> {
@@ -1596,6 +1596,9 @@ impl Engine {
         let mut changed = false;
 
         if last_seen_uid == 0 {
+            if older {
+                self.seen_all(folder_id).await;
+            }
             if exists > 0 {
                 let window = if is_inbox {
                     INBOX_WINDOW
@@ -2267,7 +2270,14 @@ impl Engine {
                     }
                     match bodies::allowed_failures(&kind, e.code()) {
                         // Transient — retry on the next drain.
-                        None => stuck |= !outgoing,
+                        None => {
+                            stuck |= !outgoing;
+                            if e.code() == sent::SETTLING
+                                && !self.settle_later(op_id, &parsed).await
+                            {
+                                break;
+                            }
+                        }
                         Some(allowed) => {
                             if attempts + 1 >= allowed {
                                 let given_up = self.finish_op(op_id, Err(bodies::last_words(&e)));
@@ -2420,6 +2430,20 @@ impl Engine {
             tracing::warn!(error = %e, "cannot show mail again after a failed move");
             self.reset_session();
         }
+    }
+
+    /// A letter is out, and could not be settled: in a minute, so that those
+    /// behind it get their turn. An answer to an invitation from before 1.0.73
+    /// cannot be told from a new one; going out once is enough. Returns whether
+    /// that is written down: without it, it would come up again at once.
+    async fn settle_later(&self, op_id: i64, payload: &serde_json::Value) -> bool {
+        if payload["messageId"].is_null() {
+            return self.finish_op(op_id, Ok(())).await.is_ok();
+        }
+        self.db
+            .call(move |conn| bodies::count_failure(conn, op_id))
+            .await
+            .is_ok()
     }
 
     /// Take an op off the queue, or with `Err` give up on it for good.
@@ -2696,7 +2720,8 @@ impl Engine {
         let creds = {
             let cache = self.oauth_token.clone();
             let mut cache = cache.lock().await;
-            resolve_credentials(&self.account, &mut cache).await?
+            let creds = resolve_credentials(&self.account, &mut cache).await?;
+            still_ours(&self.stopping, creds)?
         };
         let send = smtp::send(&self.account, &creds, &raw);
         let id = payload["messageId"].as_str();
@@ -2928,7 +2953,8 @@ impl Engine {
         let creds = {
             let cache = self.oauth_token.clone();
             let mut cache = cache.lock().await;
-            resolve_credentials(&self.account, &mut cache).await?
+            let creds = resolve_credentials(&self.account, &mut cache).await?;
+            still_ours(&self.stopping, creds)?
         };
         let send = smtp::send(&self.account, &creds, &raw);
         let copy = sent::once(&self.data_dir, &raw, id, send).await?;
@@ -2947,7 +2973,8 @@ impl Engine {
         let creds = {
             let cache = self.oauth_token.clone();
             let mut cache = cache.lock().await;
-            resolve_credentials(&self.account, &mut cache).await?
+            let creds = resolve_credentials(&self.account, &mut cache).await?;
+            still_ours(&self.stopping, creds)?
         };
         smtp::send(&self.account, &creds, &raw).await
     }
@@ -3003,7 +3030,8 @@ impl Engine {
                 let creds = {
                     let cache = self.oauth_token.clone();
                     let mut cache = cache.lock().await;
-                    resolve_credentials(&self.account, &mut cache).await?
+                    let creds = resolve_credentials(&self.account, &mut cache).await?;
+                    still_ours(&self.stopping, creds)?
                 };
                 smtp::send(&self.account, &creds, &raw).await?;
                 Ok(None)

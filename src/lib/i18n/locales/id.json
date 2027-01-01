@@ -599,6 +599,7 @@
   "compose.interrupted_other": "{n} email belum selesai ditulis",
   "compose.interrupted_why": "Aplikasi tertutup saat email ini sedang ditulis.",
   "compose.not_saved_why": "Email ini tidak tersimpan di Draf. Simpan lagi, atau langsung kirim.",
+  "compose.waiting_busy": "Email ini sedang dicoba dikirim. Coba lagi sebentar.",
   "compose.waiting_certificate": "Sertifikat server email tidak tepercaya, jadi email tidak dikirim. Hubungi IT.",
   "compose.waiting_disk_full": "Ruang disk komputer ini habis, jadi email tidak dikirim. Kosongkan ruang dulu, lalu kirim lagi.",
   "compose.waiting_sign_in": "Server email menolak login. Periksa kata sandi di Pengaturan.",

@@ -167,16 +167,6 @@ pub async fn prepare_update(state: State<'_, AppState>, show: Option<bool>) -> R
     for handle in state.engines.lock().await.values() {
         handle.stop();
     }
-    // One that is at it gets a moment: a letter cut off halfway is sent again.
-    let ids: Vec<String> = state.engines.lock().await.keys().cloned().collect();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        for id in &ids {
-            drop(crate::mail::turn(id).await);
-        }
-    })
-    .await;
-    let parked_ms = started.elapsed().as_millis();
-
     // One-shot flag `run()` consumes on the next boot: the installer relaunches
     // Skim with the old process args (possibly autostart's `--minimized`), but
     // the user clicked "Restart" and expects the window back.
@@ -186,6 +176,16 @@ pub async fn prepare_update(state: State<'_, AppState>, show: Option<bool>) -> R
         .await
         .is_ok();
     let flagged_ms = started.elapsed().as_millis();
+
+    // One that is at it gets a moment: a letter cut off halfway is sent again.
+    let ids: Vec<String> = state.engines.lock().await.keys().cloned().collect();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for id in &ids {
+            drop(crate::mail::turn(id).await);
+        }
+    })
+    .await;
+    let parked_ms = started.elapsed().as_millis();
 
     // Fold the WAL back into the database. Without this the hard exit leaves
     // megabytes of journal for the freshly installed build to recover on its

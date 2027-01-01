@@ -709,7 +709,8 @@ pub fn allowed_failures(kind: &str, code: &str) -> Option<i64> {
 /// others would fail the same way — and a wrong password tried once for each
 /// letter in the queue is how an account gets locked.
 pub fn is_about_the_server(code: &str) -> bool {
-    allowed_failures("send", code).is_none() || code == "send_sign_in"
+    (allowed_failures("send", code).is_none() && code != crate::mail::sent::SETTLING)
+        || code == "send_sign_in"
 }
 
 /// What to keep of the error an op is given up on with. `held:` and a reason
@@ -765,7 +766,10 @@ pub fn stop_waiting(conn: &Connection, op_id: i64) -> rusqlite::Result<Option<i6
         "UPDATE pending_ops
          SET state = 'failed',
              payload = json_set(payload, '$.error',
-                                COALESCE('held:' || json_extract(payload, '$.heldBy'), ''))
+                                CASE WHEN json_extract(payload, '$.maybeOut')
+                                     THEN 'held:interrupted'
+                                     ELSE COALESCE('held:' || json_extract(payload, '$.heldBy'), '')
+                                END)
          WHERE id = ?1 AND kind = 'send' AND state = 'pending' AND json_valid(payload)
          RETURNING json_extract(payload, '$.draftId')",
         [op_id],
@@ -777,9 +781,7 @@ pub fn stop_waiting(conn: &Connection, op_id: i64) -> rusqlite::Result<Option<i6
 /// Note why an op that will be tried again did not get through this time.
 pub fn note_held_up(conn: &Connection, op_id: i64, e: &SkimError) -> rusqlite::Result<()> {
     let by = match e.code() {
-        "auth" | "oauth" | "oauth_expired" | "basic_auth_disabled" | "send_sign_in" => {
-            Some("sign_in")
-        }
+        "auth" | "oauth_expired" | "basic_auth_disabled" | "send_sign_in" => Some("sign_in"),
         _ if e.to_string().to_ascii_lowercase().contains("certificate") => Some("certificate"),
         _ => None,
     };
@@ -789,6 +791,15 @@ pub fn note_held_up(conn: &Connection, op_id: i64, e: &SkimError) -> rusqlite::R
            AND json_extract(payload, '$.heldBy') IS NOT ?2",
         params![op_id, by],
     )?;
+    // The server may have it all the same, and that stays so whatever the next
+    // tries run into: whoever takes the letter back has to know.
+    if e.code() == "send_interrupted" {
+        conn.execute(
+            "UPDATE pending_ops SET payload = json_set(payload, '$.maybeOut', 1)
+             WHERE id = ?1 AND json_valid(payload)",
+            params![op_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -1076,6 +1087,7 @@ mod held_op_tests {
             ("oauth", true),
             ("send_sign_in", true),
             ("send", false),
+            ("settling", false),
             ("send_later", false),
             ("send_interrupted", false),
         ] {
@@ -1130,6 +1142,17 @@ mod held_op_tests {
                 |r| r.get(0),
             )?;
             assert_eq!(error, "held:sign_in");
+            // It may have arrived, whatever went wrong since.
+            let maybe = enqueue_held_op(conn, "a1", "send", &payload, 0)?;
+            note_held_up(conn, maybe, &SkimError::other("send_interrupted", "reset"))?;
+            note_held_up(conn, maybe, &SkimError::other("auth", "no"))?;
+            stop_waiting(conn, maybe)?;
+            let error: String = conn.query_row(
+                "SELECT json_extract(payload, '$.error') FROM pending_ops WHERE id = ?1",
+                [maybe],
+                |r| r.get(0),
+            )?;
+            assert_eq!(error, "held:interrupted");
             Ok(())
         })
         .unwrap();

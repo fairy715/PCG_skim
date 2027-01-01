@@ -14,9 +14,10 @@ const TICK_MS = 60 * 60 * 1000;
 type UpdateStatus = "idle" | "available" | "downloading" | "ready" | "installing" | "error";
 
 /** How long the pre-install cleanup may take before the update goes ahead
- *  regardless. A database busy enough to miss this deadline is exactly the
+ *  regardless: more than the ten seconds a letter that is going out is given
+ *  to finish. A database busy enough to miss this deadline is exactly the
  *  database the user is trying to escape by updating. */
-const PREPARE_BUDGET_MS = 3000;
+const PREPARE_BUDGET_MS = 15_000;
 /** Fork: a downloaded update installs itself — silently, the app restarting
  *  into the new version — once the window is put away in the tray or the
  *  computer has been left alone this long. Looked at this often. */

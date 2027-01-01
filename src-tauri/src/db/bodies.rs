@@ -97,13 +97,23 @@ pub fn patch_local_draft(
     message_id: i64,
     subject: &str,
     body: &str,
+    // To, Cc and Bcc, as far as they are addresses yet.
+    recipients: [&[Address]; 3],
 ) -> rusqlite::Result<()> {
     let snippet: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let snippet: String = snippet.chars().take(200).collect();
     let tx = conn.transaction()?;
     tx.execute(
-        "UPDATE messages SET subject = ?2, snippet = ?3 WHERE id = ?1",
-        params![message_id, subject, snippet],
+        "UPDATE messages SET subject = ?2, snippet = ?3, to_addrs = ?4, cc_addrs = ?5,
+                             bcc_addrs = ?6 WHERE id = ?1",
+        params![
+            message_id,
+            subject,
+            snippet,
+            queries::addresses_to_json(recipients[0]),
+            queries::addresses_to_json(recipients[1]),
+            queries::addresses_to_json(recipients[2])
+        ],
     )?;
     tx.execute(
         "INSERT INTO message_bodies (message_id, body_html, body_text)

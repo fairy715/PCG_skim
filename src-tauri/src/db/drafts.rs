@@ -32,6 +32,10 @@ pub struct Draft {
     /// sends in this place is ignored.
     #[serde(default, skip_deserializing)]
     pub quote: Option<QuoteState>,
+    /// It came with its text, from the Claude connector: closed as it is, it
+    /// is a letter and not an empty one. Told to the composer only.
+    #[serde(default, skip_deserializing)]
+    pub written: bool,
 }
 
 /// What the composer is told about a draft's quoted original: that there is
@@ -89,12 +93,13 @@ fn row_to_draft(r: &rusqlite::Row) -> rusqlite::Result<Draft> {
         } else {
             None
         },
+        written: r.get(14)?,
     })
 }
 
 const COLS: &str = "id, account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs, \
      subject, body_text, origin_message_id, body_html, \
-     quote_html IS NOT NULL, quote_on, quote_head";
+     quote_html IS NOT NULL, quote_on, quote_head, edited IS NULL";
 
 pub fn create(
     conn: &Connection,
@@ -688,6 +693,27 @@ mod tests {
     use crate::db::{bodies, Db};
 
     #[test]
+    fn a_letter_that_came_with_its_text_says_so() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a', 'me@pci.co.id', 'custom', 'h', 'h', 0);",
+            )?;
+            let draft = super::create(conn, "a", "new", None, "b@x.com", "PO", "Dear B")?;
+            assert!(!draft.written);
+            conn.execute("UPDATE drafts SET edited = NULL", [])?;
+            let draft = super::get(conn, draft.id)?.unwrap();
+            assert!(draft.written);
+            // The user goes on with it: theirs from then on.
+            super::set_edited(conn, draft.id)?;
+            assert!(!super::get(conn, draft.id)?.unwrap().written);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn a_letter_the_app_ended_on_is_offered_again() {
         let db = Db::open_in_memory().unwrap();
         db.with(|conn| {
@@ -1124,6 +1150,7 @@ mod tests {
     #[test]
     fn the_composer_is_told_of_a_quote_and_cannot_tell_one_back() {
         let told = super::Draft {
+            written: false,
             id: 1,
             account_id: "acc1".into(),
             reply_to_message_id: Some(3),

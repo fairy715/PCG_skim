@@ -352,7 +352,17 @@ pub async fn save_server_draft(
             drafts::ensure_imap_message_id(conn, draft.id, &candidate)?;
             if let Some(msg_id) = drafts::live_copy(conn, draft.id)? {
                 drafts::relink_origin(conn, draft.id, msg_id)?;
-                bodies::patch_local_draft(conn, msg_id, &draft.subject, &draft.body)?;
+                let [to, cc, bcc] = [&draft.to, &draft.cc, &draft.bcc].map(|field| {
+                    let (found, _) = crate::mail::smtp::parse_recipients(field);
+                    let found = found.into_iter().map(|m| crate::db::models::Address {
+                        name: m.name,
+                        addr: m.email.to_string(),
+                    });
+                    found.collect::<Vec<_>>()
+                });
+                let recipients = [&to[..], &cc[..], &bcc[..]];
+                let (subject, body) = (&draft.subject, &draft.body);
+                bodies::patch_local_draft(conn, msg_id, subject, body, recipients)?;
             }
             // What failed before is made good by this one.
             drafts::forget_failed(conn, draft.id, "save_draft")?;

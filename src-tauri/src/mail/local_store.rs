@@ -730,6 +730,7 @@ Date: Tue, 03 Mar 2026 10:00:00 +0000\r\n\r\nFirst line of the body.\r\n";
         let ours = crate::mail::smtp::build_message(
             &account(),
             &crate::db::drafts::Draft {
+                written: false,
                 id: 1,
                 account_id: "acc".into(),
                 reply_to_message_id: None,

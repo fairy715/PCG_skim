@@ -843,6 +843,7 @@ mod tests {
 
     fn draft() -> Draft {
         Draft {
+            written: false,
             id: 1,
             account_id: "acct".into(),
             reply_to_message_id: None,

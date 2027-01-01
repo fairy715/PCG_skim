@@ -69,10 +69,11 @@
   // Set once the draft has been committed to the Drafts folder, so closing the
   // window keeps it instead of dropping the (now real) draft.
   let committed = $state(false);
-  /** What it said before the user wrote anything, and whether files came or
-   *  went: closing keeps a letter somebody worked on, not an empty one. */
+  /** What it said before the user wrote anything, and whether there is more to
+   *  it than that, such as files: closing keeps a letter somebody worked on,
+   *  not an empty one. */
   let pristine = "";
-  let filesTouched = false;
+  let worked = false;
   const wording = (d: Draft) => JSON.stringify([d.to, d.cc, d.bcc, d.subject, d.body, d.bodyHtml]);
   // This letter was sent before and could not be delivered to the server
   // (fork addition): why, and it is not dropped by closing the window — only
@@ -188,7 +189,7 @@
           bytes,
         );
         attachments.push(meta);
-        filesTouched = true;
+        worked = true;
         markDirty();
       } catch (e) {
         error = errorMessage(e);
@@ -206,7 +207,7 @@
     try {
       await api.removeDraftAttachment(id);
       attachments = attachments.filter((a) => a.id !== id);
-      filesTouched = true;
+      worked = true;
       markDirty();
     } catch (e) {
       error = errorMessage(e);
@@ -548,11 +549,21 @@
     runCompose(instr, fromInput);
   }
 
+  /** What the letter said before the AI began to write it anew, until it has. */
+  let beforeAi: Pick<Draft, "subject" | "body" | "bodyHtml"> | null = null;
+  let aiWrote = false;
+  function takeBackAi() {
+    if (draft && beforeAi) Object.assign(draft, beforeAi);
+    beforeAi = null;
+  }
+
   function runCompose(instr: string, fromInput: boolean) {
     if (!draft) return;
     cancelAi?.();
     aiBusy = true;
     error = "";
+    beforeAi = { subject: draft.subject, body: draft.body, bodyHtml: draft.bodyHtml };
+    aiWrote = false;
     setBody("", quotedTail);
     slowStart.arm();
     let streamed = "";
@@ -576,6 +587,7 @@
         delta: (text) => {
           slowStart.clear();
           streamed += text;
+          aiWrote ||= text.trim() !== "";
           if (!draft) return;
           // Replies stream straight into the body; new mail has its subject
           // parsed off the first line so the field fills before the body does.
@@ -600,8 +612,9 @@
             // Nothing usable came back — leave the instruction sitting in the
             // input (never committed, never cleared) and just say so.
             error = t("ai.empty_response");
-            if (draft && quotedTail.length > 0 && !draft.body) setBody("", quotedTail);
+            takeBackAi();
           }
+          beforeAi = null;
           aiBusy = false;
           scheduleSave();
         },
@@ -610,8 +623,9 @@
           aiBusy = false;
           error = message;
           // The instruction was never committed or cleared, so it's still in
-          // the input for the user to retry or fix — nothing to roll back.
-          if (draft && quotedTail.length > 0 && !draft.body) setBody("", quotedTail);
+          // the input for the user to retry or fix. What the letter said before
+          // it was to be written anew is the user's, and comes back.
+          takeBackAi();
         },
       },
     );
@@ -655,6 +669,12 @@
     cancelAi?.();
     aiBusy = false;
     slowStart.clear();
+    // What there is of the new text stays, as the user stopped it at that.
+    // Before the first word there is none: then it is the old one.
+    if (aiWrote) {
+      beforeAi = null;
+      scheduleSave();
+    } else takeBackAi();
     // The pending instruction was never committed to the session, so it stays
     // put in the input — nothing to roll back.
   }
@@ -673,6 +693,11 @@
         const d = await api.getDraft(draftId);
         pristine = wording(d);
         draft = d;
+        // Written by somebody already, such as Claude: it is a letter as it is.
+        if (d.written && d.originMessageId === null) {
+          worked = true;
+          saveState = "dirty";
+        }
         // Nowhere but here: it can be put in Drafts as it is.
         if (interrupted || unsent !== null) saveState = "dirty";
         showCc = d.cc.length > 0 || d.bcc.length > 0;
@@ -799,8 +824,9 @@
   /** Explicit save from the compose window: commit the draft to the Drafts
    *  folder so it becomes a real, reopenable message. Optimistic — if offline
    *  the queued op drains later. */
-  async function save() {
-    if (!draft || saveState !== "dirty") return;
+  async function save(): Promise<boolean> {
+    if (!draft) return false;
+    if (saveState === "saved") return true;
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
@@ -813,8 +839,10 @@
       committed = true;
       saveState = "saved";
       interrupted = false;
+      return true;
     } catch (e) {
       error = errorMessage(e);
+      return false;
     }
   }
 
@@ -827,18 +855,29 @@
     // editor lives under App.svelte's global shortcuts).
     if (chrome && (e.ctrlKey || e.metaKey) && e.code === "KeyS") {
       e.preventDefault();
-      void save();
+      if (saveState === "dirty") void save();
     }
   }
 
   /** The window's ✕: what was written goes to Drafts, by itself. A letter
-   *  nobody wrote anything in is dropped, so that it doesn't linger there. */
-  async function putAway() {
-    if (!draft) return;
-    if (kept) return flushLocal();
-    const written = filesTouched || wording($state.snapshot(draft) as Draft) !== pristine;
-    if (saveState === "dirty" && (written || committed)) return save();
-    if (!committed) await api.deleteDraft(draft.id).catch(() => {});
+   *  nobody wrote anything in is dropped, so that it doesn't linger there.
+   *  False when it was to be saved and could not be. */
+  async function putAway(): Promise<boolean> {
+    if (!draft) return true;
+    // Half a letter of the AI's is not to take the place of the user's own.
+    if (aiBusy) {
+      cancelAi?.();
+      aiBusy = false;
+      takeBackAi();
+    }
+    if (kept) {
+      await flushLocal();
+      return true;
+    }
+    const written = worked || wording($state.snapshot(draft) as Draft) !== pristine;
+    if (written || committed) return save();
+    await api.deleteDraft(draft.id).catch(() => {});
+    return true;
   }
 
   /** It could not be saved: said once, and the next ✕ closes all the same.
@@ -850,8 +889,7 @@
       // A file just dropped on the letter belongs to it. One that does not
       // come, off a drive that is gone, does not keep the window open.
       await Promise.race([filing, new Promise((done) => setTimeout(done, 3000))]);
-      await putAway();
-      if (!kept && saveState === "dirty" && error && !closing) {
+      if (!(await putAway()) && !closing) {
         closing = true;
         settled = false;
         return;

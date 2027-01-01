@@ -149,12 +149,22 @@
     return (body.split(/\r?\n/).find((l) => l.trim()) ?? "").slice(0, 200);
   }
 
+  /** Whom an address field names, near enough for a list row: the list says it
+   *  properly once it is read again. */
+  function namesIn(field: string): string[] {
+    return field
+      .split(/[,;\n]/)
+      .map((one) => one.replace(/<[^>]*>?/, "").replaceAll('"', "").trim() || one.replace(/[<>]/g, "").trim())
+      .filter(Boolean);
+  }
+
   /** Reflect a live autosave in the Drafts list row. */
   function onDraftLocalSave(d: Draft) {
     if (mail.selectedThreadId !== null) {
       mail.patchThreadRow(mail.selectedThreadId, {
         subject: d.subject,
         snippet: draftPreview(d.body),
+        participants: [d.to, d.cc, d.bcc].map(namesIn).find((names) => names.length > 0) ?? [],
       });
     }
   }

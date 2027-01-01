@@ -44,6 +44,15 @@
       ],
     },
     {
+      title: t("nav.compose"),
+      rows: [
+        { label: t("compose.look_bold"), keys: ["Ctrl B"] },
+        { label: t("compose.look_italic"), keys: ["Ctrl I"] },
+        { label: t("compose.look_underline"), keys: ["Ctrl U"] },
+        { label: t("compose.look_red"), keys: ["Ctrl Shift H"] },
+      ],
+    },
+    {
       // Brand name, matching the AI action in ReadingPane — not localized.
       title: t("settings.ai"),
       rows: [

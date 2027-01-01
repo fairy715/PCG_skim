@@ -1,5 +1,5 @@
-// Tables pasted into a message body (fork addition — see
-// pcg/寫信格式設計.md, stage 2).
+// Tables and formatted text pasted into a message body (fork addition — see
+// pcg/寫信格式設計.md, stages 2 and 5).
 //
 // A table copied from a spreadsheet, a word processor or a web page arrives
 // as HTML nobody here wrote. None of that markup is ever put on the page or
@@ -36,8 +36,8 @@ const PADDING = "3px 6px";
 
 type Decl = [property: string, value: string];
 
-/** How a stretch of text inside a cell looks. */
-interface Fmt {
+/** How a stretch of text looks, in a cell or in the body itself. */
+export interface Fmt {
   bold: boolean;
   italic: boolean;
   underline: boolean;
@@ -49,6 +49,16 @@ interface Fmt {
 interface Run extends Fmt {
   text: string;
 }
+/** Text as typed, with nothing said about it. */
+export const UNSTYLED: Fmt = {
+  bold: false,
+  italic: false,
+  underline: false,
+  strike: false,
+  color: null,
+  back: null,
+  href: null,
+};
 interface Cell {
   head: boolean;
   colspan: number;
@@ -82,7 +92,7 @@ interface Env {
 
 /** The only properties ever read out of a rule or a `style` attribute. */
 const RELEVANT =
-  /border|background|color|font-weight|font-style|text-decoration|text-align|vertical-align|width|display/i;
+  /border|background|color|font-weight|font-style|text-decoration|text-align|vertical-align|width|display|white-space/i;
 
 /** Office writes a few border styles CSS does not have; left as they are the
  *  whole declaration is invalid and the line is lost. */
@@ -231,6 +241,12 @@ interface Look {
   align: string | null;
   valign: string | null;
   width: string | null;
+  /** Its spaces and line ends are shown as they are. */
+  pre: boolean | null;
+  /** It stands on a line of its own, whatever element it is — or not. */
+  block: boolean | null;
+  /** What is in it stands apart from one another. */
+  flex: boolean;
 }
 
 const PLAIN: Look = {
@@ -245,6 +261,9 @@ const PLAIN: Look = {
   align: null,
   valign: null,
   width: null,
+  pre: null,
+  block: null,
+  flex: false,
 };
 
 const SIDES = ["top", "right", "bottom", "left"] as const;
@@ -320,8 +339,10 @@ function lookOf(el: Element, env: Env): Look {
   const deco = get("text-decoration-line") || get("text-decoration");
   const align = get("text-align");
   const valign = get("vertical-align");
+  const display = get("display");
+  const space = get("white-space") || get("white-space-collapse");
   return {
-    hidden: get("display") === "none",
+    hidden: display === "none",
     sides,
     back: colourOf(get("background-color")),
     color: colourOf(get("color")),
@@ -332,6 +353,9 @@ function lookOf(el: Element, env: Env): Look {
     align: /^(left|right|center|justify)$/.test(align) ? align : null,
     valign: /^(top|middle|bottom|baseline)$/.test(valign) ? valign : null,
     width: lengthOf(get("width")),
+    pre: !space ? null : /^(pre|preserve|break-spaces)/.test(space) && !space.startsWith("pre-line"),
+    block: !display ? null : /^(block|flex|grid|list-item|flow-root|table)$/.test(display),
+    flex: /^(inline-)?(flex|grid)$/.test(display),
   };
 }
 
@@ -345,7 +369,7 @@ const UNSEEN = new Set([
 ]);
 /** Elements that start and end on a line of their own. */
 const BLOCKS = new Set([
-  "DIV", "P", "LI", "UL", "OL", "DL", "DT", "DD", "BLOCKQUOTE", "PRE", "TABLE", "TR", "CAPTION",
+  "DIV", "P", "LI", "UL", "OL", "DL", "DT", "DD", "BLOCKQUOTE", "FIGURE", "FIGCAPTION", "DETAILS", "SUMMARY", "PRE", "TABLE", "TR", "CAPTION",
   "H1", "H2", "H3", "H4", "H5", "H6", "SECTION", "ARTICLE", "HEADER", "FOOTER", "ADDRESS", "CENTER", "HR",
 ]);
 const BOLD = new Set(["B", "STRONG", "H1", "H2", "H3", "H4", "H5", "H6"]);
@@ -356,7 +380,7 @@ const STRIKE = new Set(["S", "STRIKE", "DEL"]);
  *  Office pads with them, and here the cell's own alignment does that job. */
 const SPACE = /([ \t\n\r\f\u00a0]+)/;
 
-const sameFmt = (a: Fmt, b: Fmt) =>
+export const sameFmt = (a: Fmt, b: Fmt) =>
   a.bold === b.bold &&
   a.italic === b.italic &&
   a.underline === b.underline &&
@@ -574,6 +598,43 @@ function runHtml(run: Run, base: Fmt): string {
   return html;
 }
 
+/** A stretch of the body's own text as HTML. */
+export const styledHtml = (text: string, fmt: Fmt) =>
+  runHtml({ ...fmt, text }, UNSTYLED).replace(/\n/g, "<br>");
+
+/** The same as a node for the editor, in the elements its own editing
+ *  commands make, so that they can take the look away again. */
+export function styledNode(text: string, fmt: Fmt): Node {
+  let node: Node = document.createTextNode(text);
+  const wrap = <T extends HTMLElement>(el: T): T => {
+    el.appendChild(node);
+    node = el;
+    return el;
+  };
+  if (fmt.strike) wrap(document.createElement("s"));
+  if (fmt.underline) wrap(document.createElement("u"));
+  if (fmt.italic) wrap(document.createElement("i"));
+  if (fmt.bold) wrap(document.createElement("b"));
+  if (fmt.back) wrap(document.createElement("span")).style.backgroundColor = fmt.back;
+  if (fmt.color) wrap(document.createElement("font")).setAttribute("color", fmt.color);
+  if (fmt.href) wrap(document.createElement("a")).href = fmt.href;
+  return node;
+}
+
+// For elements outside any pasted document: no style rules, and a probe that
+// belongs to a document nobody sees.
+let bare: Env | undefined;
+/** How text inside an element of the body looks, in text that looks `fmt`. */
+export function fmtWithin(el: Element, fmt: Fmt): Fmt {
+  bare ??= { rules: [], probe: document.implementation.createHTMLDocument("").createElement("span") };
+  return linked(within(el.tagName.toUpperCase(), el, lookOf(el, bare), fmt));
+}
+
+/** A link looks like a link: what the page it came from drew it in is not
+ *  the writer's. */
+const linked = (fmt: Fmt): Fmt =>
+  fmt.href ? { ...fmt, color: null, back: null, underline: false } : fmt;
+
 function tableHtml(table: Table): string {
   let html = '<table style="border-collapse:collapse">';
   if (table.cols.length > 0) {
@@ -711,57 +772,161 @@ export function tableElement(part: TablePart): HTMLTableElement | null {
 }
 
 export interface Pasted {
-  /** The paste in order: stretches of plain text, and tables. */
+  /** The paste in order: stretches of text, and tables. */
   parts: BodyPart[];
   /** A table in it is too large to keep as one; the paste goes in as text. */
   tooBig: boolean;
 }
 
-/** What to make of clipboard HTML that holds a table. `null` when it holds
- *  none worth keeping (no table, or one of a single cell): the paste is then
- *  the plain text it always was.
+/** Without a table in it, clipboard HTML beyond this goes in as plain text:
+ *  a whole book is not pasted for its bold words. */
+const MAX_TEXT_PASTE_CHARS = 1_000_000;
+
+let pen: OffscreenCanvasRenderingContext2D | null | undefined;
+/** A colour someone chose, `null` for black, white and the greys between,
+ *  the bluish and near-black ones web pages write in included: those are
+ *  what text and paper are by default wherever it was copied, and would be
+ *  wrong on the other of a light and a dark screen. */
+export function inkOf(value: string | null): string | null {
+  let hex = value;
+  if (hex && !hex.startsWith("#")) {
+    pen ??= new OffscreenCanvas(1, 1).getContext("2d");
+    if (!pen) return null;
+    pen.fillStyle = "#000000";
+    pen.fillStyle = hex;
+    hex = String(pen.fillStyle);
+  }
+  const rgb = /^#(..)(..)(..)$/.exec(hex ?? "")?.slice(1).map((c) => Number.parseInt(c, 16));
+  if (!rgb) return null;
+  const most = Math.max(...rgb);
+  return most - Math.min(...rgb) >= (most < 112 ? 64 : 40) ? hex : null;
+}
+
+/** What Word writes before the words of a list's item: its number, kept as it
+ *  is, or a sign from a symbol font that is another letter in every other. */
+const isMarker = (el: Element) => /mso-list\s*:\s*ignore/i.test(el.getAttribute("style") ?? "");
+function markerOf(el: Element): string {
+  const text = (el.textContent ?? "").replace(/[\s\u00a0]+/g, " ").trim();
+  let fonts = "";
+  for (let at: Element | null = el; at && !BLOCKS.has(at.tagName); at = at.parentElement) fonts += at.getAttribute("style") ?? "";
+  for (const inside of Array.from(el.querySelectorAll("[style]"))) fonts += inside.getAttribute("style") ?? "";
+  const sign = text.length <= 1 && (/symbol|wingdings|webdings|courier/i.test(fonts) || !/[\p{L}\p{N}]/u.test(text));
+  return sign ? "•" : text;
+}
+
+/** Whether a paragraph says it has no room above and below it. */
+function tight(el: HTMLElement): boolean {
+  return ZERO.test(el.style.marginTop) && ZERO.test(el.style.marginBottom);
+}
+
+/** What to make of clipboard HTML that holds a table, a list, or text that
+ *  looks like more than text. `null` when it holds none of it: the paste is
+ *  then the plain text it always was.
  *
- *  Text around a table is taken as plain text, line by line; a table is kept
- *  as a table; a table inside a cell becomes that cell's words.
+ *  Text is taken line by line, with bold, italic, underline, strike, colours
+ *  and links; an item of a list is a line with its dot or number in front. A
+ *  table (two cells or more) is kept as a table; one inside a cell becomes
+ *  that cell's words.
  *
  *  `own` recognizes a table copied out of the editor itself: that one is
  *  pasted as the table it was, not as what the browser wrote on the
  *  clipboard for it (which has the editor's own colours mixed in). */
 export function pastedParts(html: string, own?: (el: Element) => TablePart | null): Pasted | null {
-  if (!/<table[\s>]/i.test(html)) return null;
+  const table = /<table[\s>]/i.test(html);
+  if (!html || (!table && html.length > MAX_TEXT_PASTE_CHARS)) return null;
   if (html.length > MAX_PASTE_CHARS) return { parts: [], tooBig: true };
   const doc = new DOMParser().parseFromString(html, "text/html");
   const env = envOf(doc);
   const parts: BodyPart[] = [];
-  let tables = 0;
+  let worth = false;
   let tooBig = false;
-  let lines: string[] = [""];
+  let lines: Run[][] = [[]];
   let space = false;
+  // The dot or number the line starts with, if it does.
+  let marker = "";
+  const line = () => lines[lines.length - 1];
   const breakLine = () => {
-    lines.push("");
+    lines.push([]);
     space = false;
+    marker = "";
+  };
+  /** Whether the line has anything in it but the sign of a list's item. */
+  const begun = () => line().length > 1 || (line().length === 1 && line()[0].text !== marker);
+  const mark = (sign: string, level: number) => {
+    marker = `${"  ".repeat(Math.max(0, level - 1))}${sign} `;
+    line().push({ ...UNSTYLED, text: marker });
+    worth = true;
+  };
+  const apart = (el: Element, tag: string, depth: number) =>
+    !table &&
+    depth === 0 &&
+    /^(P|H[1-6]|UL|OL)$/.test(tag) &&
+    !/mso/i.test(el.className) &&
+    !tight(el as HTMLElement);
+  const put = (text: string, fmt: Fmt) => {
+    const last = line()[line().length - 1];
+    if (last && sameFmt(last, fmt)) last.text += text;
+    else line().push({ ...fmt, text });
+  };
+  const write = (text: string, fmt: Fmt, pre: boolean) => {
+    if (pre) {
+      text.split(/\r\n?|\n/).forEach((piece, i) => {
+        if (i > 0) breakLine();
+        if (piece) put(piece, fmt);
+      });
+      return;
+    }
+    // Hard spaces stay: outside a table they are how words are lined up.
+    for (const piece of text.split(/([ \t\n\r\f]+)/)) {
+      if (!piece) continue;
+      if (/^[ \t\n\r\f]/.test(piece)) {
+        space = true;
+        continue;
+      }
+      // The space between two words that look alike looks like them; any
+      // other is plain, so that an underline ends where its word does.
+      const last = line()[line().length - 1];
+      if (space && last && begun()) put(" ", sameFmt(last, fmt) ? fmt : UNSTYLED);
+      space = false;
+      put(piece.replace(/\u00a0/g, " "), fmt);
+    }
   };
   const flush = () => {
-    while (lines.length > 0 && !lines[lines.length - 1]) lines.pop();
-    while (lines.length > 0 && !lines[0]) lines.shift();
-    if (lines.length > 0) parts.push(lines.join("\n"));
-    lines = [""];
+    // Spaces at the end of a line are not there to be seen. A paragraph of
+    // nothing else is Word's blank line.
+    for (const runs of lines) {
+      while (runs.length > 0) {
+        const end = runs[runs.length - 1];
+        end.text = end.text.trimEnd();
+        if (end.text) break;
+        runs.pop();
+      }
+    }
+    while (lines.length > 0 && !lines[lines.length - 1].length) lines.pop();
+    while (lines.length > 0 && !lines[0].length) lines.shift();
+    lines.forEach((runs, i) => {
+      if (i > 0) parts.push("\n");
+      for (const { text, ...fmt } of runs) {
+        // An address that is its own link becomes one again by itself.
+        const shown = fmt.href?.replace(/^mailto:/i, "").replace(/\/$/, "");
+        if (shown && shown === text.trim().replace(/\/$/, "")) fmt.href = null;
+        if (sameFmt(fmt, UNSTYLED)) parts.push(text);
+        else {
+          parts.push({ run: text, fmt });
+          worth = true;
+        }
+      }
+    });
+    lines = [[]];
     space = false;
   };
-  const walk = (node: Node) => {
+  const walk = (node: Node, fmt: Fmt, pre: boolean, depth: number, flex = false) => {
+    const numbered = node instanceof Element && node.tagName === "OL";
+    let item = numbered ? Number.parseInt(node.getAttribute("start") ?? "1", 10) || 1 : 0;
     for (const child of Array.from(node.childNodes)) {
       if (tooBig) return;
       if (child.nodeType === Node.TEXT_NODE) {
-        for (const piece of (child.nodeValue ?? "").split(SPACE)) {
-          if (!piece) continue;
-          if (SPACE.test(piece)) {
-            space = true;
-            continue;
-          }
-          const at = lines.length - 1;
-          lines[at] += (space && lines[at] ? " " : "") + piece;
-          space = false;
-        }
+        write(child.nodeValue ?? "", fmt, pre);
         continue;
       }
       if (child.nodeType !== Node.ELEMENT_NODE) continue;
@@ -772,12 +937,24 @@ export function pastedParts(html: string, own?: (el: Element) => TablePart | nul
         breakLine();
         continue;
       }
-      if (lookOf(el, env).hidden) continue;
+      if (isMarker(el)) {
+        const level = /level(\d)/i.exec(el.closest("p,li,div")?.getAttribute("style") ?? "");
+        mark(markerOf(el), Number(level?.[1] ?? 1));
+        continue;
+      }
+      const tabs = /mso-tab-count\s*:\s*(\d)/i.exec(el.getAttribute("style") ?? "");
+      if (tabs) {
+        put("\t".repeat(Number(tabs[1])), fmt);
+        space = false;
+        continue;
+      }
+      const look = lookOf(el, env);
+      if (look.hidden) continue;
       const mine = tag === "TABLE" ? (own?.(el) ?? null) : null;
       if (mine) {
         flush();
         parts.push(mine);
-        tables++;
+        worth = true;
         continue;
       }
       if (tag === "TABLE" && cellCount(el as HTMLTableElement) >= 2) {
@@ -795,29 +972,42 @@ export function pastedParts(html: string, own?: (el: Element) => TablePart | nul
           // A caption is words about the table: a line of text above it.
           const caption = (el as HTMLTableElement).caption;
           if (caption) {
-            if (lines[lines.length - 1]) breakLine();
-            walk(caption);
+            if (line().length > 0) breakLine();
+            walk(caption, UNSTYLED, false, 0);
           }
           flush();
           parts.push(part);
-          tables++;
+          worth = true;
           continue;
         }
       }
-      const block = BLOCKS.has(tag);
-      if (block && lines[lines.length - 1]) breakLine();
+      const block = tag === "LI" || flex || (look.block ?? BLOCKS.has(tag));
+      if (block && begun()) breakLine();
+      if (tag === "LI") {
+        if (line().length > 0) breakLine();
+        item = Number.parseInt(el.getAttribute("value") ?? "", 10) || item;
+        mark(numbered ? `${item++}.` : "•", depth);
+      }
       const before = lines.length;
       if (tag === "TD" || tag === "TH") space = true;
-      walk(el);
+      const next = within(tag, el, look, fmt);
+      // The fill of a whole block is the page it came from; the fill of some
+      // words is a highlighter.
+      next.back = block ? fmt.back : inkOf(next.back);
+      next.color = inkOf(next.color);
+      const list = tag === "UL" || tag === "OL";
+      walk(el, linked(next), look.pre ?? (pre || tag === "PRE"), depth + (list ? 1 : 0), look.flex);
       if (tag === "TD" || tag === "TH") space = true;
       // An empty paragraph is a blank line someone put there.
-      if (tag === "P" && lines.length === before && !lines[before - 1]) breakLine();
-      else if (block && lines[lines.length - 1]) breakLine();
+      if (tag === "P" && lines.length === before && line().length === 0) breakLine();
+      else if (block && (tag === "LI" ? line().length > 0 : begun())) breakLine();
+      // Paragraphs of a web page stand apart; those of Word and Outlook only
+      // where a blank one is between them.
+      if (apart(el, tag, depth) && lines.length > before) breakLine();
     }
   };
-  walk(doc.body);
+  walk(doc.body, UNSTYLED, false, 0);
   if (tooBig) return { parts: [], tooBig: true };
-  if (tables === 0) return null;
   flush();
-  return { parts, tooBig: false };
+  return worth ? { parts, tooBig: false } : null;
 }

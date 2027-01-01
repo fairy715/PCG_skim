@@ -1,22 +1,26 @@
 <script lang="ts">
   // The body of a message being written (fork addition — see
   // pcg/寫信格式設計.md). It looks and types like the textarea it replaced, and
-  // can hold one thing a textarea cannot: an image, in the text, at the caret.
+  // can hold what a textarea cannot: an image, in the text, at the caret; a
+  // table; words that are bold or red.
   //
   // The element is `contenteditable="plaintext-only"`: Enter is a line break,
   // a paste is the plain text of what was copied, undo/redo, spell check and
-  // the input method are the browser's own. Images and pasted tables are the
-  // only elements ever put into it, and they are put there by `insertImage`
-  // and `insertTable`. A table is one thing, like an image: the caret goes
-  // before or after it, never into it.
+  // the input method are the browser's own. Images, pasted tables and the
+  // look of words are the only elements ever put into it, by `insertImage`,
+  // `insertTable`, `insertText` and `format` — each an editing command of the
+  // browser's, given while the element is rich for just that call. A table is
+  // one thing, like an image: the caret goes before or after it, never into
+  // it.
   //
   // On every change it hands its parent the body twice: as plain text, and as
-  // HTML — which is `null` unless there is an image or a table (see
+  // HTML — which is `null` unless there is more in it than text (see
   // lib/bodyHtml.ts).
   import {
     draftImageUrl,
     htmlToParts,
     isTable,
+    isText,
     partsToHtml,
     partsToText,
     readParts,
@@ -25,7 +29,7 @@
     type BodyPart,
     type TablePart,
   } from "../lib/bodyHtml";
-  import { tableElement } from "../lib/tableClean";
+  import { inkOf, styledNode, tableElement } from "../lib/tableClean";
 
   let {
     draftId,
@@ -37,7 +41,7 @@
     draftId: number;
     /** The body as plain text. */
     text: string;
-    /** The body as HTML when it holds an image or a table, else null. */
+    /** The body as HTML when there is more in it than text, else null. */
     html: string | null;
     placeholder?: string;
     onchange: (text: string, html: string | null) => void;
@@ -111,16 +115,26 @@
         ? document.createTextNode(p)
         : isTable(p)
           ? tableNode(p, taken)
-          : imageNode(p.cid),
+          : isText(p)
+            ? styledNode(p.run, p.fmt)
+            : imageNode(p.cid),
     );
     // A line break at the very end shows no line after it unless something
     // follows — the same spare one the browser adds when Enter is pressed.
-    const last = nodes.at(-1);
-    if (last instanceof Text && last.data.endsWith("\n")) last.data += "\n";
     el.replaceChildren(...nodes);
+    const last = lastText();
+    if (last?.data.endsWith("\n")) last.data += "\n";
     shownText = t;
     shownHtml = h;
     empty = parts.length === 0;
+  }
+
+  /** The text the body ends with, whatever it looks like; `null` when it ends
+   *  with an image or a table. */
+  function lastText(): Text | null {
+    let node: Node | null | undefined = el?.lastChild;
+    while (node instanceof HTMLElement && !node.matches(TABLES)) node = node.lastChild;
+    return node instanceof Text ? node : null;
   }
 
   /** Read the body back off the element and report it if it changed. */
@@ -146,8 +160,8 @@
   function caretToEnd() {
     if (!el) return;
     const range = document.createRange();
-    const last = el.lastChild;
-    if (last instanceof Text && last.data.endsWith("\n")) {
+    const last = lastText();
+    if (last?.data.endsWith("\n")) {
       // Before the spare line break, not after it.
       range.setStart(last, last.data.length - 1);
     } else {
@@ -179,22 +193,83 @@
     }
   }
 
+  /** Give an editing command that plain-text editing does not have: with the
+   *  element rich for just this call. Undo and redo then treat what it did
+   *  like anything typed. */
+  function rich(command: string, value?: string): boolean {
+    if (!el) return false;
+    el.contentEditable = "true";
+    const done = document.execCommand(command, false, value);
+    el.contentEditable = "plaintext-only";
+    return done;
+  }
+
+  // ---- The look of words ----
+
+  const RED = "#d00000";
+  /** The colour text has here anyway: given that, the browser takes the
+   *  colour it put on a word away again. */
+  const plainInk = () => (el ? getComputedStyle(el).color : "");
+
+  type Look = "bold" | "italic" | "underline" | "red";
+  const has = (look: Look) =>
+    look === "red"
+      ? inkOf(document.queryCommandValue("foreColor")) === RED
+      : document.queryCommandState(look);
+
+  /** Make the selected words bold, italic, underlined or red — or no longer,
+   *  if they are. With nothing selected it holds for what is typed next. */
+  function format(look: Look) {
+    if (!el || composing || !el.contains(document.activeElement)) return;
+    if (look === "red") rich("foreColor", has("red") ? plainInk() : RED);
+    else rich(look);
+    read();
+  }
+
+  /** What is typed next has no look, whatever the caret stands beside. */
+  function typePlain() {
+    // (Of two lines on one word the browser takes only one away: the one
+    // left is the underline, which has a key.)
+    for (const look of ["bold", "italic", "underline", "strikeThrough"]) {
+      if (document.queryCommandState(look)) rich(look);
+    }
+    if (inkOf(document.queryCommandValue("foreColor"))) rich("foreColor", plainInk());
+    if (inkOf(document.queryCommandValue("backColor"))) {
+      document.execCommand("styleWithCSS", false, "true");
+      rich("hiliteColor", "initial");
+      document.execCommand("styleWithCSS", false, "false");
+    }
+  }
+
+  // By shortcut alone: there is no toolbar. (H: 紅, hóng.)
+  const KEYS: Record<string, Look> = { KeyB: "bold", KeyI: "italic", KeyU: "underline" };
+  function onKeyDown(e: KeyboardEvent) {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const look = e.shiftKey ? (e.code === "KeyH" ? "red" : undefined) : KEYS[e.code];
+    if (!look) return;
+    e.preventDefault();
+    format(look);
+  }
+
+  /** A link in a letter being written is words to edit, not a way out. */
+  function onLinkClick(e: MouseEvent) {
+    if (e.target instanceof Element && e.target.closest("a")) e.preventDefault();
+  }
+
+  /** Make sure there is a caret in the body: at its end if it is elsewhere. */
+  function needCaret() {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && el?.contains(sel.anchorNode)) return;
+    el?.focus();
+    caretToEnd();
+  }
+
   /** Put an image staged on the draft into the text, at the caret. */
   export function insertImage(cid: string) {
     if (!el) return;
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) {
-      el.focus();
-      caretToEnd();
-    }
-    // The one edit plain-text editing has no command for. Made as an editing
-    // command all the same — with the element rich for just this call — so
-    // that undo and redo treat the image like anything typed.
+    needCaret();
     const img = imageNode(cid);
-    el.contentEditable = "true";
-    const done = document.execCommand("insertHTML", false, img.outerHTML);
-    el.contentEditable = "plaintext-only";
-    if (!done) {
+    if (!rich("insertHTML", img.outerHTML)) {
       const range = window.getSelection()?.getRangeAt(0);
       if (!range) return;
       range.deleteContents();
@@ -218,23 +293,16 @@
   /** Put a cleaned table into the text, at the caret. */
   export function insertTable(part: TablePart) {
     if (!el) return;
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) {
-      el.focus();
-      caretToEnd();
-    }
+    needCaret();
     const key = registerTable(part);
     // As for an image: an editing command, so that undo and redo know it.
     // What the command is given is an empty shell — handed the cells as
     // markup, the browser "tidies" their styles against the text around
     // them — and the rows are put into it afterwards, node by node.
-    el.contentEditable = "true";
-    const done = document.execCommand(
+    const done = rich(
       "insertHTML",
-      false,
       `<table data-table="${key}"><tbody><tr><td>&nbsp;</td></tr></tbody></table>`,
     );
-    el.contentEditable = "plaintext-only";
     let table = done
       ? Array.from(el.querySelectorAll<HTMLTableElement>(TABLES)).find(
           (t) => t.dataset.table === key && !filled.has(t),
@@ -254,27 +322,37 @@
     read();
   }
 
-  /** Put what was pasted into the text, at the caret, in order: stretches
-   *  of plain text as if typed, tables as tables. */
+  /** Put a stretch of text into the text, at the caret. */
+  function insertText(parts: BodyPart[]) {
+    // All of it in one command: one Ctrl+Z takes back the paste, and only
+    // that, and a long one is read back once, not line by line.
+    const box = document.createElement("div");
+    for (const p of parts) {
+      if (typeof p === "string") box.append(p);
+      else if (isText(p) && !isTable(p)) box.append(styledNode(p.run, p.fmt));
+    }
+    rich("insertHTML", box.innerHTML);
+    // What is typed next is the writer's own.
+    typePlain();
+    read();
+  }
+
+  /** Put what was pasted into the text, at the caret, in order: text as it
+   *  looked, tables as tables. */
   export function insertParts(parts: BodyPart[]) {
     if (!el) return;
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) {
-      el.focus();
-      caretToEnd();
-    }
+    needCaret();
+    let words: BodyPart[] = [];
     for (const part of parts) {
-      if (isTable(part)) {
-        insertTable(part);
-      } else if (typeof part === "string") {
-        // Line by line, each line end the one Enter makes here: a line end
-        // inside inserted text would start a paragraph element instead.
-        part.split("\n").forEach((line, i) => {
-          if (i > 0) document.execCommand("insertLineBreak");
-          if (line) document.execCommand("insertText", false, line);
-        });
+      if (!isTable(part)) {
+        words.push(part);
+        continue;
       }
+      if (words.length > 0) insertText(words);
+      words = [];
+      insertTable(part);
     }
+    if (words.length > 0) insertText(words);
   }
 
   // ---- A table is one thing ----
@@ -284,20 +362,21 @@
   function tableBeside(side: -1 | 1): HTMLTableElement | null {
     const sel = window.getSelection();
     if (!el || !sel || !sel.isCollapsed) return null;
-    const node = sel.anchorNode;
+    const beside = (n: Node) => (side < 0 ? n.previousSibling : n.nextSibling);
+    let node: Node | null = sel.anchorNode;
     const offset = sel.anchorOffset;
     let next: Node | null;
     if (node === el) {
       next = el.childNodes[side < 0 ? offset - 1 : offset] ?? null;
-    } else if (node instanceof Text && node.parentNode === el) {
+    } else if (node instanceof Text && el.contains(node)) {
       if (side < 0 ? offset !== 0 : offset !== node.data.length) return null;
-      next = side < 0 ? node.previousSibling : node.nextSibling;
+      // Bold or red words end where the element they are in does.
+      while (node && !beside(node) && node.parentNode !== el) node = node.parentNode;
+      next = node ? beside(node) : null;
     } else {
       return null;
     }
-    while (next instanceof Text && next.data === "") {
-      next = side < 0 ? next.previousSibling : next.nextSibling;
-    }
+    while (next instanceof Text && next.data === "") next = beside(next);
     return next instanceof HTMLTableElement && next.matches(TABLES) ? next : null;
   }
 
@@ -313,7 +392,7 @@
    *  caret, and typing or Delete then acts on the whole table. */
   function onTableMouseDown(e: MouseEvent) {
     const table = e.target instanceof Element ? e.target.closest(TABLES) : null;
-    if (!el || !table || table.parentNode !== el) return;
+    if (!el || !table || !el.contains(table)) return;
     e.preventDefault();
     el.focus();
     selectTable(table);
@@ -359,10 +438,14 @@
     const node = el;
     if (!node) return;
     node.addEventListener("mousedown", onTableMouseDown);
+    node.addEventListener("click", onLinkClick);
+    node.addEventListener("auxclick", onLinkClick);
     node.addEventListener("beforeinput", onTableDelete);
     document.addEventListener("selectionchange", onSelectionChange);
     return () => {
       node.removeEventListener("mousedown", onTableMouseDown);
+      node.removeEventListener("click", onLinkClick);
+      node.removeEventListener("auxclick", onLinkClick);
       node.removeEventListener("beforeinput", onTableDelete);
       document.removeEventListener("selectionchange", onSelectionChange);
     };
@@ -380,7 +463,12 @@
   aria-label={placeholder}
   data-placeholder={placeholder}
   spellcheck="true"
-  oninput={read}
+  oninput={() => {
+    read();
+    // All of it deleted, and begun anew: not in the bold of what is gone.
+    if (empty && !composing) typePlain();
+  }}
+  onkeydown={onKeyDown}
   oncompositionstart={() => (composing = true)}
   oncompositionend={() => {
     composing = false;
@@ -418,6 +506,23 @@
     height: 0;
     color: darkgray;
     pointer-events: none;
+  }
+  .body :global(a) {
+    color: #0b57d0;
+    text-decoration: underline;
+    cursor: text;
+  }
+  /* Colours are chosen for a white page: on a dark one they are shown
+     lighter, and highlighted words dark on their own light fill. */
+  :global(:root[data-theme$="-dark"]) .body :global(font[color]) {
+    filter: brightness(1.5);
+  }
+  :global(:root[data-theme$="-dark"]) .body :global(a) {
+    color: #8ab4f8;
+  }
+  :global(:root[data-theme$="-dark"]) .body :global(span[style]),
+  :global(:root[data-theme$="-dark"]) .body :global(span[style] *) {
+    color: #17171b;
   }
   .body :global(img) {
     max-width: 100%;

@@ -610,7 +610,8 @@ fn tag_name(tag: &str) -> &str {
 /// last stop before it leaves under the user's name, and it stands on its
 /// own, whatever the composer did or did not clean. The allow-list is far
 /// narrower than the one for reading mail — only what the composer itself
-/// writes: text, line breaks, plain blocks, images, and pasted tables.
+/// writes: text and how it looks, line breaks, plain blocks, images, and
+/// pasted tables.
 ///
 /// * Scripts, styles, event handlers, frames, forms and every attribute not
 ///   named below are dropped.
@@ -619,9 +620,9 @@ fn tag_name(tag: &str) -> &str {
 ///   — a remote address (pasted web content is full of tracking pixels),
 ///   `data:`, a content id from somewhere else — is removed with its tag.
 /// * A table keeps its rows, cells and columns, `colspan`/`rowspan`, and on
-///   cells and columns a `style` cut down by [`table_style`]. Inside a table
-///   — and nowhere else — bold, italic, underline, strike, coloured text and
-///   links to `http`, `https` and `mailto` addresses are kept as well.
+///   cells and columns a `style` cut down by [`table_style`].
+/// * Bold, italic, underline, strike, coloured text and links to `http`,
+///   `https` and `mailto` addresses are kept, in a table and out of it.
 ///
 /// `None` when nothing is left to send as HTML, or when the markup has a
 /// shape that would cost the parser minutes (see `html_budget`): the message
@@ -729,8 +730,21 @@ fn outgoing_body(html: &str, own_images: &[&str]) -> Option<OutgoingBody> {
     let mut any_table = false;
     // The links that are open: whether each was kept.
     let mut links: Vec<bool> = Vec::new();
+    // Text not written out yet, each stretch with the tags before it that
+    // only say how it looks, and such tags with no text after them so far.
+    let mut run: Vec<(String, String)> = Vec::new();
+    let mut looks = String::new();
+    fn flush(body: &mut String, run: &mut Vec<(String, String)>, looks: &mut String) {
+        link_pieces(body, run);
+        run.clear();
+        body.push_str(looks);
+        looks.clear();
+    }
     for piece in pieces(&clean) {
         match piece {
+            Piece::Tag(tag) if matches!(tag_name(tag), "b" | "i" | "u" | "s" | "span") => {
+                looks.push_str(tag);
+            }
             Piece::Tag(tag) if tag.starts_with("<img") => {
                 // Without a source it shows nothing (or a broken-image box):
                 // the filter above refused where it pointed.
@@ -744,6 +758,7 @@ fn outgoing_body(html: &str, own_images: &[&str]) -> Option<OutgoingBody> {
                 if !images.iter().any(|seen| seen == id) {
                     images.push(id.to_string());
                 }
+                flush(&mut body, &mut run, &mut looks);
                 body.push_str(tag);
                 line_start = false;
                 anything = true;
@@ -756,9 +771,6 @@ fn outgoing_body(html: &str, own_images: &[&str]) -> Option<OutgoingBody> {
                         tables += 1;
                         any_table = true;
                     }
-                    // Formatting belongs to a pasted table. Typed text has
-                    // none, so none is let through around it.
-                    "b" | "i" | "u" | "s" | "span" if tables == 0 => continue,
                     "a" if closing => {
                         if !links.pop().unwrap_or(false) {
                             continue;
@@ -766,7 +778,7 @@ fn outgoing_body(html: &str, own_images: &[&str]) -> Option<OutgoingBody> {
                     }
                     "a" => {
                         // One that lost its address is not a link.
-                        let keep = tables > 0 && tag.contains(" href=\"");
+                        let keep = tag.contains(" href=\"");
                         links.push(keep);
                         if !keep {
                             continue;
@@ -774,29 +786,34 @@ fn outgoing_body(html: &str, own_images: &[&str]) -> Option<OutgoingBody> {
                     }
                     _ => {}
                 }
+                flush(&mut body, &mut run, &mut looks);
                 body.push_str(tag);
-                line_start = true;
+                line_start |= tag_name(tag) != "a";
             }
             Piece::Text(text) => {
-                let linked = links.iter().any(|kept| *kept);
-                if tables > 0 {
-                    // A table's text is laid out by its cells: spaces are
-                    // left to HTML (a hard space between rows would be
-                    // thrown out of the table by whatever reads it), and
-                    // what is a link already is not made one twice.
-                    if linked {
-                        body.push_str(text);
-                    } else {
-                        body.push_str(&linkify(text));
-                    }
+                // A table's text is laid out by its cells: spaces are left
+                // to HTML (a hard space between rows would be thrown out of
+                // the table by whatever reads it).
+                let spaced = if tables > 0 {
+                    text.to_string()
                 } else {
-                    body.push_str(&linkify(&keep_spaces(text, line_start)));
+                    keep_spaces(text, line_start)
+                };
+                // What is a link already is not made one twice.
+                if links.iter().any(|kept| *kept) {
+                    flush(&mut body, &mut run, &mut looks);
+                    body.push_str(&spaced);
+                } else {
+                    run.push((std::mem::take(&mut looks), spaced));
                 }
-                line_start = false;
+                // Nor is a space shown right after another one, whatever tag
+                // stands between them.
+                line_start = text.ends_with([' ', '\t']);
                 anything |= !text.trim().is_empty();
             }
         }
     }
+    flush(&mut body, &mut run, &mut looks);
     if !anything {
         return None;
     }
@@ -1197,43 +1214,76 @@ pub fn text_to_html(text: &str) -> String {
     format!("<pre class=\"skim-plain\">{linkified}</pre>")
 }
 
+/// Where the first web address in escaped text is, from byte `from` on.
+fn next_address(text: &str, from: usize) -> Option<std::ops::Range<usize>> {
+    let mut at = from;
+    loop {
+        let start = at + text[at..].find("http")?;
+        let tail = &text[start..];
+        if !tail.starts_with("http://") && !tail.starts_with("https://") {
+            at = start + 4;
+            continue;
+        }
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<')
+            .unwrap_or(tail.len());
+        // The text is already escaped, so the `>` that closes
+        // `<https://example.com>` reads `&gt;` here — and a hard space
+        // after an address reads `&nbsp;`. Neither is part of the address.
+        let end = ["&gt;", "&lt;", "&nbsp;"]
+            .iter()
+            .filter_map(|stop| tail[..end].find(stop))
+            .min()
+            .unwrap_or(end);
+        let mut address = &tail[..end];
+        // The `;` of an `&amp;` is not punctuation: without it the address
+        // is read one way here and another in the window.
+        while address.ends_with(['.', ',', ')', ']', ';']) && !address.ends_with("&amp;") {
+            address = &address[..address.len() - 1];
+        }
+        return Some(start..start + address.len());
+    }
+}
+
 fn linkify(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find("http") {
-        let (before, tail) = rest.split_at(pos);
-        out.push_str(before);
-        if tail.starts_with("http://") || tail.starts_with("https://") {
-            let end = tail
-                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<')
-                .unwrap_or(tail.len());
-            // The text is already escaped, so the `>` that closes
-            // `<https://example.com>` reads `&gt;` here — and a hard space
-            // after an address reads `&nbsp;`. Neither is part of the address.
-            let end = ["&gt;", "&lt;", "&nbsp;"]
-                .iter()
-                .filter_map(|stop| tail[..end].find(stop))
-                .min()
-                .unwrap_or(end);
-            let (url, after) = tail.split_at(end);
-            let mut trimmed = url;
-            // The `;` of an `&amp;` is not punctuation: without it the address
-            // is read one way here and another in the window.
-            while trimmed.ends_with(['.', ',', ')', ']', ';']) && !trimmed.ends_with("&amp;") {
-                trimmed = &trimmed[..trimmed.len() - 1];
-            }
-            let extra = &url[trimmed.len()..];
-            out.push_str(&format!(
-                "<a href=\"{trimmed}\" rel=\"noopener noreferrer\">{trimmed}</a>{extra}"
-            ));
-            rest = after;
-        } else {
-            out.push_str("http");
-            rest = &tail[4..];
-        }
-    }
-    out.push_str(rest);
+    link_pieces(&mut out, &[("", text)]);
     out
+}
+
+/// Write out stretches of escaped text, each with the tags before it, and
+/// make the web addresses in them links. An address may run through several
+/// stretches — part of it was made bold — and is then the same link in each.
+fn link_pieces<T: AsRef<str>>(out: &mut String, pieces: &[(T, T)]) {
+    let pieces = pieces
+        .iter()
+        .map(|(tags, text)| (tags.as_ref(), text.as_ref()));
+    let whole: String = pieces.clone().map(|(_, text)| text).collect();
+    let mut address = next_address(&whole, 0);
+    let mut start = 0;
+    for (tags, text) in pieces {
+        out.push_str(tags);
+        let end = start + text.len();
+        let mut at = start;
+        while let Some(found) = address.clone().filter(|a| a.start < end) {
+            let (from, to) = (found.start.max(at), found.end.min(end));
+            out.push_str(&whole[at..from]);
+            if from < to {
+                out.push_str(&format!(
+                    "<a href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
+                    &whole[found.clone()],
+                    &whole[from..to]
+                ));
+            }
+            at = to;
+            if found.end > end {
+                break;
+            }
+            address = next_address(&whole, found.end);
+        }
+        out.push_str(&whole[at..end]);
+        start = end;
+    }
 }
 
 /// For tests of quoting: what a document says outside every `<blockquote>`,
@@ -1467,14 +1517,8 @@ mod tests {
             "url(",
             "<svg",
             "<object",
-            "<a ",
             "class=",
             "id=",
-            "<b>",
-            "<i>",
-            "<u>",
-            "<s>",
-            "<span",
             "<table",
             "<td",
         ] {
@@ -1483,10 +1527,9 @@ mod tests {
         // The words stay, and so does the one image that is this draft's own.
         for kept in [
             "before",
-            "click",
-            "link",
+            "click<a href=\"https://ok.example/\" rel=\"noopener noreferrer\">link</a>",
             "<p>styled</p>",
-            "bold it un st redafter",
+            "<b>bold</b> <i>it</i> <u>un</u> <s>st</s> <span style=\"color:red\">red</span>after",
         ] {
             assert!(html.contains(kept), "{kept} was lost from {html}");
         }
@@ -1811,31 +1854,45 @@ mod tests {
     }
 
     #[test]
-    fn outgoing_html_formats_only_inside_a_table() {
+    fn outgoing_html_keeps_the_look_of_typed_text() {
         let out = sent(
-            "<b>out</b> <a href=\"https://ok.example/out\">link out</a> \
-             <span style=\"color:red\">red out</span>\
-             <b><table><tr><td><b>in</b> <a href=\"https://ok.example/in\">link in</a></td>\
-             <td><table><tr><td><i>deep</i></td></tr></table></td></tr></table></b> <i>after</i>",
+            "say <b>out</b>, <span style=\"color:#d00000;position:fixed\">red</span>  x<br>\
+             <u> a </u> b<i>i</i><s>s</s> \
+             <a href=\"https://ok.example/out\" onclick=\"x()\">link  out</a> \
+             <a href=\"javascript:x()\">no link</a> <b>https://ok.example/b</b> \
+             <font color=\"red\" size=\"7\">font</font><big>big</big>\
+             <b><table><tr><td><b>in</b></td><td>2</td></tr></table></b> <i>after</i>",
         );
         let html = &out.html;
-        assert_eq!(html.matches("<b>").count(), 1, "{html}");
-        assert_eq!(html.matches("</b>").count(), 1, "{html}");
-        assert!(html.contains("<td><b>in</b> "), "{html}");
-        assert!(html.contains("<i>deep</i>"), "{html}");
-        assert!(!html.contains("<i>after"), "{html}");
-        assert!(!html.contains("<span"), "{html}");
-        // The address typed outside is text; the one in the cell is a link.
-        assert!(html.contains("out link out red out"), "{html}");
-        assert_eq!(html.matches("<a ").count(), 1, "{html}");
+        for kept in [
+            "say <b>out</b>, <span style=\"color:#d00000\">red</span> &nbsp;x<br>",
+            "<u>&nbsp;a </u>&nbsp;b<i>i</i><s>s</s> ",
+            "<a href=\"https://ok.example/out\" rel=\"noopener noreferrer\">link &nbsp;out</a>",
+            " no link ",
+            "<b><a href=\"https://ok.example/b\" rel=\"noopener noreferrer\">https://ok.example/b</a></b>",
+            "fontbig",
+            "<td><b>in</b></td>",
+            "<i>after</i>",
+        ] {
+            assert!(html.contains(kept), "{kept} was lost from {html}");
+        }
+        for gone in ["position", "javascript", "onclick", "<font", "size="] {
+            assert!(!html.contains(gone), "{gone} survived in {html}");
+        }
+        assert_eq!(html.matches("<b>").count(), html.matches("</b>").count());
+
+        // An address made bold in part is one address, and one link.
+        let out =
+            sent("go https://ok.example/<b>pa<i>th</i></b>, or <b>x</b>https://b.example. end");
+        let open = "<a href=\"https://ok.example/path\" rel=\"noopener noreferrer\">";
         assert!(
-            html.contains(
-                "<a href=\"https://ok.example/in\" rel=\"noopener noreferrer\">link in</a>"
-            ),
-            "{html}"
+            out.html.contains(&format!(
+                "go {open}https://ok.example/</a><b>{open}pa</a><i>{open}th</a></i></b>, or \
+                 <b>x</b><a href=\"https://b.example\" rel=\"noopener noreferrer\">https://b.example</a>. end"
+            )),
+            "{}",
+            out.html
         );
-        assert_eq!(html.matches("<table").count(), 2, "{html}");
-        assert_eq!(html.matches("</table>").count(), 2, "{html}");
     }
 
     #[test]

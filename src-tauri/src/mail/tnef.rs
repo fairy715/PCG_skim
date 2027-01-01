@@ -86,6 +86,9 @@ pub struct Tnef {
     pub incomplete: bool,
     /// The text is there only as rich text that could not be read.
     pub rtf_only: bool,
+    /// The text was brought out of rich text that held more than words: a
+    /// picture, a link. Only the wrapper still has that.
+    pub rtf_lossy: bool,
 }
 
 /// Cheap test for "this is a TNEF stream", by its 4-byte signature.
@@ -284,7 +287,8 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
                                 .flatten();
                             match inner {
                                 Some(inner) => {
-                                    out.incomplete |= inner.incomplete || inner.rtf_only;
+                                    out.incomplete |=
+                                        inner.incomplete || inner.rtf_only || inner.rtf_lossy;
                                     // Its files are listed and are in the
                                     // `.eml`: done at every level, a few
                                     // nested messages would grow tenfold.
@@ -324,7 +328,8 @@ fn decode_at(data: &[u8], depth: u8) -> Option<Tnef> {
     out.attachments.truncate(MAX_ATTACHMENTS);
     if out.text.is_none() && out.html.is_none() {
         out.rtf_only = has_rtf && rtf.is_none();
-        out.text = rtf;
+        out.rtf_lossy = rtf.as_ref().is_some_and(|words| words.lossy);
+        out.text = rtf.map(|words| words.text);
     }
     Some(out)
 }
@@ -557,10 +562,13 @@ pub(crate) fn decode_string8(bytes: &[u8], codepage: u32) -> String {
 }
 
 /// Decode an 8-bit string that is in one of `pages`: the first it is valid
-/// in, or the first of all.
+/// in, or the first of all. A page of single bytes takes anything for its own,
+/// so those are asked last: Chinese mail kept by an English Outlook names both.
 pub(crate) fn decode_in_one_of(bytes: &[u8], pages: &[u32]) -> String {
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-    let valid = pages.iter().find(|page| {
+    let single = |page: &&u32| encoding_for(**page).is_single_byte();
+    let asked = pages.iter().filter(|page| !single(page));
+    let valid = asked.chain(pages.iter().filter(single)).find(|page| {
         let encoding = encoding_for(**page);
         encoding
             .decode_without_bom_handling_and_without_replacement(&bytes[..end])
@@ -776,6 +784,10 @@ mod tests {
         assert_eq!(decode_in_one_of(&big5, &[65001, 950]), "寄件備份");
         assert_eq!(decode_in_one_of(&sjis, &[65001, 932]), "受信トレイ");
         assert_eq!(decode_in_one_of(b"Inbox\0junk", &[950, 950]), "Inbox");
+        // Western by name, and Chinese by what it holds; and the other way.
+        assert_eq!(decode_in_one_of(&big5, &[1252, 950]), "寄件備份");
+        assert_eq!(decode_in_one_of(b"Caf\xE9", &[950, 1252]), "Café");
+        assert_eq!(decode_in_one_of(b"Caf\xE9", &[1252, 1252]), "Café");
         // Valid in none: the first, with marks where it does not fit.
         assert!(decode_in_one_of(b"\xFF\xFFa", &[950, 65001]).ends_with('a'));
     }

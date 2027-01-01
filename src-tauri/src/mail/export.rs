@@ -275,7 +275,8 @@ pub fn to_rfc822(msg: &ExportMessage) -> Vec<u8> {
     }
     header(&mut h, "MIME-Version", "1.0");
 
-    let tag = format!("skim{}x{}", msg.id, msg.date.unsigned_abs());
+    // Nobody who wrote a part of this message can know it beforehand.
+    let tag = format!("skim{}", uuid::Uuid::new_v4().simple());
     let body = body_part(msg, &tag);
     let attachments: Vec<&ExportAttachment> = msg
         .attachments
@@ -298,19 +299,19 @@ pub fn to_rfc822(msg: &ExportMessage) -> Vec<u8> {
         let mime = a
             .mime_type
             .as_deref()
-            .filter(|m| m.contains('/') && !m.contains(['\r', '\n', '"']))
+            .filter(|m| m.contains('/') && !m.contains(|c: char| c.is_control() || c == '"'))
             .unwrap_or("application/octet-stream");
-        let name = a.filename.as_deref().unwrap_or("attachment");
+        let name = one_line(a.filename.as_deref().unwrap_or("attachment"));
         let mut part = String::new();
         part.push_str(&format!(
             "Content-Type: {mime}; name=\"{}\"\n",
-            encode_word(name).replace('"', "'")
+            encode_word(&name).replace('"', "'")
         ));
         part.push_str("Content-Transfer-Encoding: base64\n");
         let disposition = if a.inline { "inline" } else { "attachment" };
         part.push_str(&format!(
             "Content-Disposition: {disposition}; filename=\"{}\"\n",
-            encode_word(name).replace('"', "'")
+            encode_word(&name).replace('"', "'")
         ));
         if let Some(cid) = a.content_id.as_deref().filter(|c| !c.trim().is_empty()) {
             part.push_str(&format!("Content-ID: {}\n", angle(cid)));
@@ -380,7 +381,13 @@ fn header(h: &mut String, name: &str, value: &str) {
 }
 
 fn angle(id: &str) -> String {
+    let id = one_line(id);
     format!("<{}>", id.trim().trim_matches(|c| c == '<' || c == '>'))
+}
+
+/// A line break in a value would start a header, or a part, of its own.
+fn one_line(value: &str) -> String {
+    value.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn mailbox(a: &Address) -> String {

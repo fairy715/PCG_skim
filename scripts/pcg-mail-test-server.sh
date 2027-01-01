@@ -101,6 +101,10 @@ ssl_cert = <$DIR/server.crt
 ssl_key = <$DIR/server.key
 ssl_min_protocol = TLSv1.2
 mail_location = maildir:$DIR/mail/%n
+namespace inbox {
+  inbox = yes
+  separator = /
+}
 first_valid_uid = 5000
 pop3_uidl_format = %08Xu%08Xv
 passdb {

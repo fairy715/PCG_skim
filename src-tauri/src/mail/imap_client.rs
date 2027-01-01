@@ -57,6 +57,12 @@ async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream> {
         .map_err(|_| SkimError::other("network", format!("connection to {host}:{port} timed out")))?
         .map_err(|e| SkimError::other("network", format!("cannot reach {host}:{port}: {e}")))?;
     tcp.set_nodelay(true).ok();
+    // A line that goes dead says nothing; asked now and then, the system
+    // notices, and whatever waits on it ends.
+    let alive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(10));
+    let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&alive);
     Ok(tcp)
 }
 

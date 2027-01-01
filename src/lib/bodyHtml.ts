@@ -1,18 +1,19 @@
 // The body of a message being written, once it holds more than text
 // (fork addition — see pcg/寫信格式設計.md).
 //
-// A body is a run of parts: stretches of text, and the images and tables
-// between them. The same parts are read three ways:
+// A body is a run of parts: stretches of text, as typed or with a look of
+// their own (bold, red, a link…), and the images and tables between them.
+// The same parts are read three ways:
 //   - as plain text (`draft.body`) — an image leaves no character behind, a
 //     table is a line per row with a tab between cells;
 //   - as HTML (`draft.bodyHtml`) — escaped text, `<br>` for a line break,
-//     `<img src="cid:…">` for an image and the cleaned `<table>`; `null` when
-//     there is neither image nor table, which is what keeps a plain draft
-//     stored and sent exactly as it always was;
+//     `<img src="cid:…">` for an image, the cleaned `<table>`, `<b>` and the
+//     like for a look; `null` when there is nothing but text as typed, which
+//     is what keeps a plain draft stored and sent exactly as it always was;
 //   - as the nodes the editor shows.
 // The HTML never carries image data, only the content id of an image staged
 // on the draft: it is saved on every keystroke.
-import { storedTable } from "./tableClean";
+import { fmtWithin, sameFmt, storedTable, styledHtml, UNSTYLED, type Fmt } from "./tableClean";
 
 /** A table pasted into the body: its cleaned HTML (see lib/tableClean.ts) and
  *  the same rows as plain text. It is one thing — put in, taken out and
@@ -22,10 +23,42 @@ export interface TablePart {
   text: string;
 }
 
+/** A stretch of text that looks like more than text. */
+export interface StyledPart {
+  run: string;
+  fmt: Fmt;
+}
+
 /** A stretch of text, an image named by its content id, or a table. */
-export type BodyPart = string | { cid: string } | TablePart;
+export type BodyPart = string | StyledPart | { cid: string } | TablePart;
+type TextPart = string | StyledPart;
 
 const isImage = (part: BodyPart): part is { cid: string } => typeof part !== "string" && "cid" in part;
+/** Words, whatever they look like: not an image, not a table. */
+export const isText = (part: BodyPart): part is TextPart => typeof part === "string" || "run" in part;
+const textOf = (part: TextPart) => (typeof part === "string" ? part : part.run);
+const fmtOf = (part: TextPart) => (typeof part === "string" ? UNSTYLED : part.fmt);
+/** The same text, or some other, looking as `like` does. */
+const inLook = (text: string, like: TextPart): TextPart =>
+  typeof like === "string" ? text : { run: text, fmt: like.fmt };
+
+/** Add text to the end of a body, to the stretch before it if the two look
+ *  alike. A line end has no look; of other blank space only what shows of one
+ *  is kept: a line under it, or a fill. */
+function addText(parts: BodyPart[], text: string, fmt: Fmt) {
+  if (!text) return;
+  if (text.length > 1 && text.includes("\n") && !sameFmt(fmt, UNSTYLED)) {
+    for (const piece of text.split(/(\n+)/)) addText(parts, piece, /\n/.test(piece) ? UNSTYLED : fmt);
+    return;
+  }
+  const last = parts.at(-1);
+  const look = /\S/.test(text) || fmt.underline || fmt.strike || fmt.back ? fmt : UNSTYLED;
+  if (last !== undefined && isText(last) && sameFmt(fmtOf(last), look)) {
+    parts[parts.length - 1] = inLook(textOf(last) + text, last);
+  } else {
+    parts.push(sameFmt(look, UNSTYLED) ? text : { run: text, fmt: look });
+  }
+}
 export const isTable = (part: BodyPart): part is TablePart => typeof part !== "string" && "table" in part;
 
 /** Where the composer loads a draft's image from while it is being written
@@ -54,7 +87,7 @@ export function partsToText(parts: BodyPart[]): string {
       afterTable = true;
     } else {
       if (afterTable) out += "\n";
-      out += part;
+      out += textOf(part);
       afterTable = false;
     }
   }
@@ -70,7 +103,9 @@ export function partsToHtml(parts: BodyPart[]): string | null {
         ? `<img src="cid:${escapeHtml(p.cid).replace(/"/g, "&quot;")}" alt="">`
         : isTable(p)
           ? p.table
-          : escapeHtml(p).replace(/\n/g, "<br>"),
+          : typeof p === "string"
+            ? escapeHtml(p).replace(/\n/g, "<br>")
+            : styledHtml(p.run, p.fmt),
     )
     .join("");
 }
@@ -107,10 +142,10 @@ const BLOCKS = new Set(["DIV", "P", "LI", "UL", "OL", "BLOCKQUOTE", "PRE", "TABL
 const UNSEEN = new Set(["SCRIPT", "STYLE", "HEAD", "TITLE", "TEMPLATE"]);
 
 /** Read the parts out of a tree of nodes — the editor's own, or stored HTML
- *  once parsed. Only four things are taken from it: text, line breaks, the
- *  images `cidOf` recognizes, and tables — in the editor the ones it was
- *  given to show, in stored HTML whatever passes the cleaner; no other
- *  markup survives the reading.
+ *  once parsed. Only these are taken from it: text and its look (see `Fmt`),
+ *  line breaks, the images `cidOf` recognizes, and tables — in the editor the
+ *  ones it was given to show, in stored HTML whatever passes the cleaner; no
+ *  other markup survives the reading.
  *
  *  `live` is for the editor: the browser keeps one extra line break at the
  *  very end of an editable block so that the caret has a line to sit on, and
@@ -121,42 +156,41 @@ export function readParts(
   live = false,
 ): BodyPart[] {
   const parts: BodyPart[] = [];
-  let text = "";
-  const lineStart = () => (text ? text.endsWith("\n") : parts.length === 0);
-  const walk = (node: Node) => {
+  const lineStart = () => {
+    const last = parts.at(-1);
+    return last === undefined || (isText(last) && textOf(last).endsWith("\n"));
+  };
+  const walk = (node: Node, fmt: Fmt) => {
     for (const child of Array.from(node.childNodes)) {
       if (child.nodeType === Node.TEXT_NODE) {
         // Line ends are "\n" here, as in a textarea, whatever was pasted.
-        text += (child.nodeValue ?? "").replace(/\r\n?/g, "\n");
+        addText(parts, (child.nodeValue ?? "").replace(/\r\n?/g, "\n"), fmt);
         continue;
       }
       if (child.nodeType !== Node.ELEMENT_NODE) continue;
       const el = child as HTMLElement;
       const tag = el.tagName;
       if (tag === "BR") {
-        text += "\n";
+        addText(parts, "\n", fmt);
       } else if (tag === "IMG") {
         const cid = cidOf(el as HTMLImageElement);
-        if (cid) {
-          if (text) parts.push(text);
-          text = "";
-          parts.push({ cid });
-        }
+        if (cid) parts.push({ cid });
       } else if (tag === "TABLE" && tableOf(el as HTMLTableElement, live)) {
-        if (text) parts.push(text);
-        text = "";
         parts.push(tableOf(el as HTMLTableElement, live) as TablePart);
       } else if (!UNSEEN.has(tag)) {
         const block = BLOCKS.has(tag);
-        if (block && !lineStart()) text += "\n";
-        walk(el);
-        if (block && !lineStart()) text += "\n";
+        if (block && !lineStart()) addText(parts, "\n", fmt);
+        walk(el, fmtWithin(el, fmt));
+        if (block && !lineStart()) addText(parts, "\n", fmt);
       }
     }
   };
-  walk(root);
-  if (live && text.endsWith("\n")) text = text.slice(0, -1);
-  if (text) parts.push(text);
+  walk(root, UNSTYLED);
+  const last = parts.at(-1);
+  if (live && last !== undefined && isText(last) && textOf(last).endsWith("\n")) {
+    parts.pop();
+    if (textOf(last).length > 1) parts.push(inLook(textOf(last).slice(0, -1), last));
+  }
   return parts;
 }
 
@@ -172,7 +206,8 @@ function tableOf(el: HTMLTableElement, live: boolean): TablePart | null {
  *  in it runs or loads, and it is never put on the page as markup. A table
  *  in it is read through the cleaner again, not taken on trust. */
 export function htmlToParts(html: string): BodyPart[] {
-  const doc = new DOMParser().parseFromString(html, "text/html");
+  // With `<body>` said, the spaces the text starts with are part of it.
+  const doc = new DOMParser().parseFromString(`<body>${html}`, "text/html");
   return readParts(doc.body, (img) => {
     const src = img.getAttribute("src") ?? "";
     return src.startsWith("cid:") ? src.slice(4) : null;
@@ -182,7 +217,7 @@ export function htmlToParts(html: string): BodyPart[] {
 /** The images and tables of a stored HTML body, in order. */
 export function objectsIn(html: string | null | undefined): BodyPart[] {
   if (!html) return [];
-  return htmlToParts(html).filter((p) => typeof p !== "string");
+  return htmlToParts(html).filter((p) => !isText(p));
 }
 
 /** Whether an image is the picture under the user's signature rather than one
@@ -200,13 +235,13 @@ export function cutAt(parts: BodyPart[], at: number): [BodyPart[], BodyPart[]] {
   let left = at;
   for (const part of parts) {
     if (below.length > 0) below.push(part);
-    else if (typeof part !== "string") above.push(part);
-    else if (part.length <= left) {
+    else if (!isText(part)) above.push(part);
+    else if (textOf(part).length <= left) {
       above.push(part);
-      left -= part.length;
+      left -= textOf(part).length;
     } else {
-      if (left > 0) above.push(part.slice(0, left));
-      below.push(part.slice(left));
+      if (left > 0) above.push(inLook(textOf(part).slice(0, left), part));
+      below.push(inLook(textOf(part).slice(left), part));
       left = 0;
     }
   }
@@ -218,13 +253,16 @@ export function cutAt(parts: BodyPart[], at: number): [BodyPart[], BodyPart[]] {
  *  or inside a table's rows. */
 export function insertAt(parts: BodyPart[], at: number, object: BodyPart): BodyPart[] {
   for (const [i, part] of parts.entries()) {
-    if (typeof part !== "string") continue;
+    if (!isText(part)) continue;
+    const text = textOf(part);
     const end = partsToText(parts.slice(0, i + 1)).length;
-    const from = at - (end - part.length);
+    const from = at - (end - text.length);
     if (from < 0 || at > end) continue;
     return [
       ...parts.slice(0, i),
-      ...[part.slice(0, from), object, part.slice(from)].filter((p) => p !== ""),
+      ...(from > 0 ? [inLook(text.slice(0, from), part)] : []),
+      object,
+      ...(from < text.length ? [inLook(text.slice(from), part)] : []),
       ...parts.slice(i + 1),
     ];
   }
@@ -233,7 +271,7 @@ export function insertAt(parts: BodyPart[], at: number, object: BodyPart): BodyP
 
 /** The words of a body: its text without the rows of its tables. */
 export function wordsOf(parts: BodyPart[]): string {
-  return parts.filter((p) => typeof p === "string").join("");
+  return parts.filter(isText).map(textOf).join("");
 }
 
 /** A body rebuilt around its images and tables: `above`, then they, then
@@ -244,7 +282,7 @@ export function wordsOf(parts: BodyPart[]): string {
 export function around(above: string, objects: BodyPart[], below: string | BodyPart[]): BodyPart[] {
   const parts: BodyPart[] = [];
   if (above) parts.push(above);
-  for (const object of objects) if (typeof object !== "string") parts.push(object);
+  for (const object of objects) if (!isText(object)) parts.push(object);
   if (typeof below !== "string") parts.push(...below);
   else if (below) parts.push(below);
   return parts;
@@ -262,10 +300,16 @@ export function aroundImages(above: string, cids: string[], below: string): Body
 /** The same body with its text changed to `text`, each image and table
  *  staying where it was among the characters that did not change (found from
  *  both ends). One inside the stretch that did change ends up right after it.
+ *  The text that did not change keeps its look.
  *
  *  `text` is the whole plain-text version, so it has the rows of every table
  *  in it: those are taken back out, the table itself standing for them. */
-export function retext(parts: BodyPart[], text: string): BodyPart[] {
+export function retext(styled: BodyPart[], text: string): BodyPart[] {
+  const parts: BodyPart[] = [];
+  for (const part of styled) {
+    if (isText(part)) addText(parts, textOf(part), UNSTYLED);
+    else parts.push(part);
+  }
   const old = partsToText(parts);
   let head = 0;
   while (head < old.length && head < text.length && old[head] === text[head]) head++;
@@ -336,5 +380,37 @@ export function retext(parts: BodyPart[], text: string): BodyPart[] {
     out.push(part);
   });
   write(text.length);
-  return out;
+
+  // Where each stretch with a look of its own is in the new text: what is
+  // left of it before the part that changed, and after.
+  const looks: [from: number, to: number, fmt: Fmt][] = [];
+  styled.forEach((part, i) => {
+    if (!isText(part) || typeof part === "string") return;
+    const to = partsToText(styled.slice(0, i + 1)).length;
+    const from = to - part.run.length;
+    looks.push([from, Math.min(to, head), part.fmt]);
+    looks.push([Math.max(from, old.length - tail) + shift, to + shift, part.fmt]);
+  });
+  if (looks.length === 0) return out;
+  const dressed: BodyPart[] = [];
+  out.forEach((part, i) => {
+    if (!isText(part)) {
+      dressed.push(part);
+      return;
+    }
+    const words = textOf(part);
+    const end = partsToText(out.slice(0, i + 1)).length;
+    const start = end - words.length;
+    let at = start;
+    for (const [from, to, fmt] of looks) {
+      const a = Math.max(from, at);
+      const b = Math.min(to, end);
+      if (a >= b) continue;
+      addText(dressed, words.slice(at - start, a - start), UNSTYLED);
+      addText(dressed, words.slice(a - start, b - start), fmt);
+      at = b;
+    }
+    addText(dressed, words.slice(at - start), UNSTYLED);
+  });
+  return dressed;
 }

@@ -19,6 +19,7 @@
     htmlToParts,
     insertAt,
     isSignatureImage,
+    isText,
     isTable,
     objectsIn,
     partsToHtml,
@@ -263,7 +264,7 @@
     draft.bodyHtml = partsToHtml(parts);
   }
 
-  const objectCount = (parts: BodyPart[]) => parts.filter((p) => typeof p !== "string").length;
+  const objectCount = (parts: BodyPart[]) => parts.filter((p) => !isText(p)).length;
 
   /** The body split as `splitTail` splits its words — what the co-author
    *  reads and rewrites, and what it leaves alone. A table is not words: its

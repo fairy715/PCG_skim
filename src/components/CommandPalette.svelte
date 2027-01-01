@@ -99,15 +99,16 @@
     // Filing needs something to file — offering the row with nothing selected
     // would be a dead end.
     if (mail.selectedThread) {
-      const thread = mail.selectedThread;
       list.push({
         id: "move",
         label: t("palette.move"),
         hint: "V",
         run: async () => {
-          const ids = await api.threadMessageIds(thread.id);
+          const h = mail.highlighted;
+    if (!h) return;
+    const ids = await mail.idsOf(h);
           if (ids.length > 0)
-            ui.openMove({ rowKeys: mail.rowKeysForThread(thread.id), messageIds: ids });
+            ui.openMove({ rowKeys: mail.rowsOf(h), messageIds: ids });
         },
       });
     }

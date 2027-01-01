@@ -544,6 +544,49 @@ fn relocate(
     Ok(purged)
 }
 
+/// What the files of an account that was removed are put under, until they are
+/// deleted.
+const LEFTOVERS: &str = "removed-";
+
+/// Remove an account with the files of its mail. They only move aside while
+/// the database is held (the numbers of the messages are free from then on),
+/// and go after that; [`sweep_leftovers`] sees to those of an app that ended.
+pub fn delete_account(
+    conn: &mut Connection,
+    data_dir: &Path,
+    account_id: &str,
+) -> rusqlite::Result<()> {
+    let messages: Vec<i64> = conn
+        .prepare(
+            "SELECT DISTINCT a.message_id FROM attachments a
+             JOIN messages m ON m.id = a.message_id WHERE m.account_id = ?1",
+        )?
+        .query_map([account_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    crate::db::accounts::delete(conn, account_id)?;
+    let files = data_dir.join("attachments");
+    let aside = files.join(format!("{LEFTOVERS}{}", uuid::Uuid::new_v4().simple()));
+    if !messages.is_empty() && std::fs::create_dir_all(&aside).is_ok() {
+        for id in messages {
+            let id = id.to_string();
+            let _ = std::fs::rename(files.join(&id), aside.join(&id));
+        }
+    }
+    Ok(())
+}
+
+/// Delete the files of accounts that are gone.
+pub fn sweep_leftovers(data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(data_dir.join("attachments")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(LEFTOVERS) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Split message ids into those owned by local accounts and the rest.
 fn partition(conn: &Connection, message_ids: &[i64]) -> rusqlite::Result<(Vec<i64>, Vec<i64>)> {
     let mut stmt = conn.prepare_cached(
@@ -582,7 +625,8 @@ pub async fn intercept(
         },
         _ => return Ok(message_ids),
     };
-    let (remote, purged) = db
+    let files = data_dir.join("attachments");
+    let remote = db
         .call(move |conn| {
             let (local, remote) = partition(conn, &message_ids)?;
             let purged = if local.is_empty() {
@@ -590,12 +634,13 @@ pub async fn intercept(
             } else {
                 relocate(conn, &local, dest)?
             };
-            Ok((remote, purged))
+            // Before anything else is stored: the numbers are free again.
+            for id in purged {
+                let _ = std::fs::remove_dir_all(files.join(id.to_string()));
+            }
+            Ok(remote)
         })
         .await?;
-    for id in purged {
-        let _ = std::fs::remove_dir_all(data_dir.join("attachments").join(id.to_string()));
-    }
     Ok(remote)
 }
 
@@ -1149,6 +1194,57 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
                 .unwrap(),
             None
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_conversation_leaves_what_was_deleted_before_it() {
+        use crate::commands::mail::queue_op_in_db;
+        let db = db_with_account("pop3");
+        let dir = temp_dir("conversation");
+        let old = store(&db, &dir, folder(&db, "trash"));
+        let new = store(&db, &dir, folder(&db, "inbox"));
+        let trash = folder(&db, "trash");
+        let delete = |ids: Vec<i64>| {
+            let (db, dir) = (db.clone(), dir.clone());
+            async move {
+                let local = bodies::remove_messages_local;
+                queue_op_in_db(&db, &dir, ids, "delete", serde_json::json!({}), local)
+                    .await
+                    .unwrap()
+            }
+        };
+        delete(vec![old, new]).await;
+        assert_eq!(folder_of(&db, old), Some(trash), "not destroyed");
+        assert_eq!(folder_of(&db, new), Some(trash));
+        // All of it is in the trash: now it is meant.
+        delete(vec![old, new]).await;
+        assert_eq!((folder_of(&db, old), folder_of(&db, new)), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_files_of_an_account_go_with_it() {
+        let db = db_with_account("pop3");
+        let dir = temp_dir("leftovers");
+        let inbox = folder(&db, "inbox");
+        let raw =
+            b"From: a@x.com\r\nSubject: File\r\nContent-Type: application/pdf; name=\"a.pdf\"\r\n\
+            Content-Disposition: attachment\r\n\r\nA\r\n";
+        db.with(|conn| {
+            let pk = store_raw(conn, &dir, "acc", inbox, raw, false)
+                .unwrap()
+                .unwrap();
+            let files = dir.join("attachments");
+            assert!(files.join(pk.to_string()).exists());
+            delete_account(conn, &dir, "acc")?;
+            assert!(!files.join(pk.to_string()).exists());
+            assert_eq!(std::fs::read_dir(&files).unwrap().count(), 1, "moved aside");
+            sweep_leftovers(&dir);
+            assert_eq!(std::fs::read_dir(&files).unwrap().count(), 0);
+            Ok(())
+        })
+        .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

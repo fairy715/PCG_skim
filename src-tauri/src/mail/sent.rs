@@ -217,12 +217,13 @@ pub fn copies_of(conn: &Connection, account_id: &str) -> rusqlite::Result<Vec<Pa
 }
 
 /// Take up again the copies that were given up on: each is the only record of
-/// its letter, and what was in the way may be gone.
+/// its letter, and what was in the way may be gone. The same for mail that is
+/// still to be shown again.
 pub fn retry(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE pending_ops SET state = 'pending', attempts = 0, not_before = 0
-         WHERE kind = ?1 AND state = 'failed'",
-        [FILE_SENT],
+         WHERE kind IN (?1, ?2) AND state = 'failed'",
+        [FILE_SENT, bodies::BRING_BACK],
     )?;
     Ok(())
 }

@@ -394,7 +394,6 @@
     void loadBody(messageId, true);
   }
 
-  const allIds = $derived(detail?.messages.map((m) => m.id) ?? []);
   // Both toggles track the visible thread row, so the buttons and the global S/U
   // shortcuts (App.svelte) always agree — those patch the row, and `detail` is a
   // snapshot taken when the thread opened that nothing refreshes on a flag flip.
@@ -404,29 +403,20 @@
   const anyStarred = $derived(mail.selectedThread?.isStarred ?? false);
   const isRead = $derived(mail.selectedThread?.isRead ?? true);
 
-  function archive() {
+  /** What the buttons are about is what the pane shows: one message, or the
+   *  conversation as it stands in this list (see `mail.highlighted`). */
+  async function file(action: (ids: number[]) => Promise<unknown>) {
     if (!detail) return;
-    const threadId = detail.id;
-    const ids = allIds;
-    mail.removeThreadFromList(threadId);
-    void api.archiveMessages(ids);
+    const h = mail.highlighted;
+    if (!h) return;
+    const ids = await mail.idsOf(h);
+    if (ids.length === 0) return;
+    mail.dropHighlighted(h);
+    void action(ids);
   }
-
-  function remove() {
-    if (!detail) return;
-    const threadId = detail.id;
-    const ids = allIds;
-    mail.removeThreadFromList(threadId);
-    void api.deleteMessages(ids);
-  }
-
-  function reportSpam() {
-    if (!detail) return;
-    const threadId = detail.id;
-    const ids = allIds;
-    mail.removeThreadFromList(threadId);
-    void api.reportSpam(ids);
-  }
+  const archive = () => void file(api.archiveMessages);
+  const remove = () => void file(api.deleteMessages);
+  const reportSpam = () => void file(api.reportSpam);
 
   function unsubscribe(id: number) {
     if (unsubscribed[id]) return;
@@ -438,23 +428,28 @@
 
   // The picker itself does the optimistic removal once a destination is picked
   // — until then nothing has happened yet.
-  function openMove() {
+  async function openMove() {
     if (!detail) return;
-    ui.openMove({ rowKeys: mail.rowKeysForThread(detail.id), messageIds: allIds });
+    const h = mail.highlighted;
+    if (!h) return;
+    const ids = await mail.idsOf(h);
+    if (ids.length > 0) ui.openMove({ rowKeys: mail.rowsOf(h), messageIds: ids });
   }
 
-  function toggleStar() {
+  async function toggleStar() {
     if (!detail) return;
     const on = !anyStarred;
+    const h = mail.highlighted;
     mail.patchThreadRow(detail.id, { isStarred: on });
-    void api.setStarred(allIds, on);
+    if (h) void api.setStarred(await mail.idsOf(h), on);
   }
 
-  function toggleRead() {
+  async function toggleRead() {
     if (!detail) return;
     const next = !isRead;
+    const h = mail.highlighted;
     mail.patchThreadRow(detail.id, { isRead: next });
-    void api.markRead(allIds, next);
+    if (h) void api.markRead(await mail.idsOf(h), next);
   }
 
   // Fork addition: answer a sender who asked for a read receipt. The bar

@@ -507,22 +507,24 @@ pub struct FolderUids {
     pub folder_id: i64,
     pub imap_name: String,
     pub uids: Vec<u32>,
+    /// What the uids are good for: see `Engine::execute_op`.
+    pub uidvalidity: Option<i64>,
 }
 
 pub fn resolve_uids(conn: &Connection, message_ids: &[i64]) -> rusqlite::Result<Vec<FolderUids>> {
     let mut by_folder: HashMap<i64, FolderUids> = HashMap::new();
     let mut stmt = conn.prepare_cached(
-        "SELECT m.folder_id, m.account_id, f.imap_name, m.uid
+        "SELECT m.folder_id, m.account_id, f.imap_name, m.uid, f.uidvalidity
          FROM messages m JOIN folders f ON f.id = m.folder_id
          WHERE m.id = ?1",
     )?;
     for id in message_ids {
-        let row: Option<(i64, String, String, u32)> = stmt
+        let row: Option<(i64, String, String, u32, Option<i64>)> = stmt
             .query_row(params![id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })
             .optional()?;
-        if let Some((folder_id, account_id, imap_name, uid)) = row {
+        if let Some((folder_id, account_id, imap_name, uid, uidvalidity)) = row {
             by_folder
                 .entry(folder_id)
                 .or_insert_with(|| FolderUids {
@@ -530,6 +532,7 @@ pub fn resolve_uids(conn: &Connection, message_ids: &[i64]) -> rusqlite::Result<
                     folder_id,
                     imap_name,
                     uids: Vec::new(),
+                    uidvalidity,
                 })
                 .uids
                 .push(uid);
@@ -736,6 +739,9 @@ pub fn next_op(
     .optional()
 }
 
+/// The op that fetches mail again which could not be moved.
+pub const BRING_BACK: &str = "bring_back";
+
 /// How often an op may fail with this error before it is given up on. `None`
 /// for one that says nothing about the op: there is no connection, or the
 /// account cannot sign in. Given up on, mail archived or written before the
@@ -757,7 +763,8 @@ pub fn allowed_failures(kind: &str, code: &str) -> Option<i64> {
         // The server will not have the folder; it says the same every time.
         "no_folder" => Some(1),
         // The only record of a letter that went out: most of four hours.
-        _ if kind == crate::mail::sent::FILE_SENT => Some(20),
+        // And mail that is on the server and no longer shown here.
+        _ if matches!(kind, crate::mail::sent::FILE_SENT | BRING_BACK) => Some(20),
         _ => Some(5),
     }
 }
@@ -869,7 +876,7 @@ pub fn count_failure(conn: &Connection, op_id: i64) -> rusqlite::Result<()> {
         &format!(
             "UPDATE pending_ops SET attempts = attempts + 1,
                not_before = CASE WHEN kind IN {OUTGOING} THEN unixepoch() + 60
-                                 WHEN kind = 'file_sent'
+                                 WHEN kind IN ('file_sent', 'bring_back')
                                  THEN unixepoch() + 60 * (attempts + 1)
                                  ELSE not_before END
              WHERE id = ?1"
@@ -877,6 +884,19 @@ pub fn count_failure(conn: &Connection, op_id: i64) -> rusqlite::Result<()> {
         params![op_id],
     )?;
     Ok(())
+}
+
+/// Give up on moving some mail, and see to it that it is shown again: both or
+/// neither, whatever becomes of the connection or the app.
+pub fn fail_move(conn: &mut Connection, op_id: i64, error: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO pending_ops (account_id, kind, payload, created_at, not_before)
+         SELECT account_id, ?2, payload, unixepoch(), 0 FROM pending_ops WHERE id = ?1",
+        params![op_id, BRING_BACK],
+    )?;
+    fail_op(&tx, op_id, error)?;
+    tx.commit()
 }
 
 /// Give up on an op for good, keeping what it failed with.
@@ -1224,6 +1244,27 @@ mod held_op_tests {
                 error, "held:interrupted",
                 "the last answer is not the whole story"
             );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn mail_that_could_not_be_moved_is_asked_for_again() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            account(conn);
+            let payload = serde_json::json!({ "imapName": "INBOX", "folderId": 1, "uids": [4, 5] });
+            enqueue_op(conn, "a1", "delete", &payload)?;
+            let op = next_op(conn, "a1", false, false)?.unwrap().0;
+            fail_move(conn, op, "NO")?;
+            let (again, kind, payload, _) = next_op(conn, "a1", false, false)?.unwrap();
+            assert_eq!(kind, BRING_BACK);
+            assert!(payload.contains("[4,5]"), "{payload}");
+            // It waits its turn when that does not work either.
+            count_failure(conn, again)?;
+            assert!(next_op(conn, "a1", false, false)?.is_none());
+            assert_eq!(allowed_failures(BRING_BACK, "imap"), Some(20));
             Ok(())
         })
         .unwrap();

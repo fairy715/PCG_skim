@@ -20,6 +20,9 @@ const state = $state({
   selectedFolderId: null as number | null,
   selectedThreadId: null as number | null,
   selectedMessageId: null as number | null,
+  /** The role of the folder a message window was opened from: it has no list
+   *  of folders to look it up in. */
+  windowRole: null as string | null,
   groupThreads: true,
   listSort: "newest" as ListSort,
   // What the list is narrowed to (fork addition). Never remembered: a filter
@@ -70,6 +73,8 @@ const selectedSet = $derived(new Set(state.selectedKeys));
  *  row in either mode — used for `{#each}` keys, paging dedupe and selection.
  *  The two id spaces can collide numerically, which is safe only because the
  *  selection is cleared whenever the grouping mode changes. */
+export type Highlighted = { threadId: number; messageId: number | null };
+
 export function rowKey(t: ThreadRow): number {
   return t.messageId ?? t.id;
 }
@@ -670,6 +675,35 @@ export const mail = {
   get selectedFolder() {
     return state.folders.find((f) => f.id === state.selectedFolderId) ?? null;
   },
+  /** The list shown is the trash's. */
+  get inTrash() {
+    return (mail.selectedFolder?.role ?? state.windowRole) === "trash";
+  },
+
+  // What the keys and the buttons act on when nothing is ticked: one message
+  // when one is open — grouping off, or picked out of a conversation — else
+  // the conversation. Taken once, since finding its messages takes a moment in
+  // which another row may be clicked.
+  get highlighted(): Highlighted | null {
+    return state.selectedThreadId === null
+      ? null
+      : { threadId: state.selectedThreadId, messageId: state.selectedMessageId };
+  },
+  async idsOf(h: Highlighted): Promise<number[]> {
+    return h.messageId !== null ? [h.messageId] : api.threadMessageIds(h.threadId, mail.inTrash);
+  },
+  /** The rows that go with it. A message out of a conversation has none. */
+  rowsOf(h: Highlighted): number[] {
+    if (h.messageId === null) return mail.rowKeysForThread(h.threadId);
+    return state.groupThreads ? [] : [h.messageId];
+  },
+  dropHighlighted(h: Highlighted) {
+    mail.removeRowsFromList(mail.rowsOf(h));
+    if (state.selectedThreadId === h.threadId && state.selectedMessageId === h.messageId) {
+      state.selectedThreadId = null;
+      state.selectedMessageId = null;
+    }
+  },
 
   // ── Bulk selection ────────────────────────────────────────────────────────
   /** The ticked rows themselves. Derived from the live list, so a row that has
@@ -1003,6 +1037,7 @@ export const mail = {
     state.activeAccountId = state.accounts.length > 1 ? UNIFIED : (state.accounts[0]?.id ?? null);
     state.groupThreads = grouped;
     state.selectedFolderId = folderId;
+    state.windowRole = (await api.folderRef(folderId).catch(() => null))?.role ?? null;
     const detail = await api.getThread(threadId);
     const last = detail.messages[detail.messages.length - 1];
     if (last) {

@@ -545,7 +545,8 @@ export const aiApi = {
     invoke<AiModel[]>("custom_models", { url, key: key || null }),
 };
 
-/** A sent message still unanswered past its reminder day. */
+/** A sent message the user is following: unanswered past its reminder day, or
+ *  answered and not yet done. */
 export interface FollowUp {
   id: number;
   accountId: string;
@@ -553,7 +554,8 @@ export interface FollowUp {
   recipients: string;
   /** Unix seconds. */
   sentAt: number;
-  /** Where the sent copy is, once synced; null before. */
+  answered: boolean;
+  /** Where the latest answer is, else the sent copy once synced; null before. */
   folderId: number | null;
   threadId: number | null;
   messageId: number | null;

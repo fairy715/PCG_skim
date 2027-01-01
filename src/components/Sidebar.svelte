@@ -223,7 +223,7 @@
         </button>
       {/each}
       {#if followUps.items.length > 0}
-        <!-- Only while something is overdue: an empty "waiting" row would be
+        <!-- Only while there is something to follow: an empty "waiting" row would be
              one more thing to look at for nothing. -->
         <button
           class="item follow"
@@ -248,14 +248,15 @@
                   title={f.subject}
                 >
                   <span class="follow-subject">{f.subject || t("followup.no_subject")}</span>
-                  <span class="follow-meta">{sentAgo(f.sentAt)} · {f.recipients}</span>
+                  <span class="follow-meta">
+                    {f.answered ? t("followup.answered") : sentAgo(f.sentAt)} · {f.recipients}
+                  </span>
                 </button>
                 <button
                   class="follow-done"
                   onclick={() => void followUps.dismiss(f.id)}
-                  title={t("followup.dismiss")}
-                  aria-label={t("followup.dismiss")}
-                >×</button>
+                  title={t("followup.done_hint")}
+                >{t("followup.done")}</button>
               </div>
             {/each}
           </div>
@@ -714,7 +715,7 @@
     font-size: 11px;
     color: var(--text-dim);
   }
-  /* "Waiting for a reply": the sent mail nobody has answered in time. */
+  /* Sent mail being followed, until the user says it is done. */
   .follow-list {
     display: flex;
     flex-direction: column;
@@ -754,14 +755,9 @@
   }
   .follow-done {
     flex-shrink: 0;
-    width: 24px;
-    height: 24px;
-    color: var(--text-faint);
-    visibility: hidden;
-  }
-  .follow-row:hover .follow-done,
-  .follow-done:focus-visible {
-    visibility: visible;
+    padding: 5px 8px;
+    font-size: 11px;
+    color: var(--text-dim);
   }
   .follow-done:hover {
     color: var(--text);

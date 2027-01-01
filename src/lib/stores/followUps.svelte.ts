@@ -1,4 +1,5 @@
-// Sent mail still waiting for an answer past its day (fork addition). The
+// Sent mail being followed: waiting for an answer past its day, or answered
+// and not yet marked done (fork addition). The
 // list is read again whenever the mailbox changes (a reply may have come) and
 // when the window comes back to the front (a day may have passed): no timer.
 import { listen } from "@tauri-apps/api/event";

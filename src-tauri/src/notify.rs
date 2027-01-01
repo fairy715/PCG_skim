@@ -549,6 +549,7 @@ mod tests {
             subject: subject.into(),
             recipients: "Lukman <lukman@pci.co.id>".into(),
             sent_at: 0,
+            answered: false,
             folder_id: synced.then_some(3),
             thread_id: synced.then_some(41),
             message_id: synced.then_some(977),

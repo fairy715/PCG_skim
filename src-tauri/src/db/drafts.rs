@@ -211,13 +211,15 @@ pub fn thread_headers(
 
 /// The local message that is the saved copy of a draft, as the database knows
 /// it now — not as the composer was told when it opened: a save may have
-/// replaced it, and its row id may be another message's by now.
+/// replaced it, and its row id may be another message's by now. Only in
+/// Drafts: sent from another computer, it is a letter with the same id.
 pub fn live_copy(conn: &Connection, draft_id: i64) -> rusqlite::Result<Option<i64>> {
     conn.query_row(
         "SELECT m.id FROM drafts d
          JOIN messages m ON m.account_id = d.account_id
                         AND ((m.id = d.origin_message_id AND m.message_id IS NULL)
                              OR m.message_id = d.imap_message_id COLLATE NOCASE)
+         JOIN folders f ON f.id = m.folder_id AND f.role = 'drafts'
          WHERE d.id = ?1 ORDER BY m.id = d.origin_message_id DESC, m.id DESC LIMIT 1",
         params![draft_id],
         |r| r.get(0),
@@ -708,6 +710,8 @@ mod tests {
             assert_eq!(super::thread_headers(conn, plain.id)?, (None, vec![]));
 
             // A save replaced the copy, and its row is another message's now.
+            assert_eq!(super::live_copy(conn, draft.id)?, None, "not in Drafts");
+            conn.execute("UPDATE folders SET role = 'drafts'", [])?;
             assert_eq!(super::live_copy(conn, draft.id)?, Some(saved));
             crate::db::bodies::remove_messages_local(conn, &[saved])?;
             let other = add(conn, 4, 1, "other@x.com", None);

@@ -24,12 +24,29 @@ const MAX_GROUPS: usize = 1_000;
 /// Nor is this much text: a novel has less.
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 
+/// What a rich-text body says.
+#[derive(Debug, PartialEq)]
+pub struct Words {
+    pub text: String,
+    /// There was more than words in it: a picture, a link, an HTML original.
+    pub lossy: bool,
+}
+
 /// The words of a compressed rich-text body, or `None` when there are none or
 /// it is not one.
-pub fn text_of_compressed(data: &[u8]) -> Option<String> {
-    let text = to_text(&decompress(data)?);
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
+pub fn text_of_compressed(data: &[u8]) -> Option<Words> {
+    let rtf = decompress(data)?;
+    let text = to_text(&rtf);
+    let text = text.trim().to_string();
+    let more = ["\\pict", "\\object", "\\fldinst", "\\fromhtml"];
+    let lossy = || {
+        more.iter()
+            .any(|word| rtf.windows(word.len()).any(|w| w == word.as_bytes()))
+    };
+    (!text.is_empty()).then(|| Words {
+        lossy: lossy(),
+        text,
+    })
 }
 
 fn decompress(data: &[u8]) -> Option<Vec<u8>> {
@@ -88,6 +105,8 @@ struct Group {
     /// Nothing in it is text (a font table, a picture).
     silent: bool,
     fonts: bool,
+    /// Text marked as hidden (`\v`).
+    hidden: bool,
     /// How many characters stand after a `\u` for readers without Unicode.
     fallback: usize,
     font: i32,
@@ -100,10 +119,12 @@ fn to_text(rtf: &[u8]) -> String {
     let mut here = Group {
         silent: false,
         fonts: false,
+        hidden: false,
         fallback: 1,
         font: 0,
     };
     let mut ansi = 1252u32;
+    let mut default_font = 0;
     let mut pages: std::collections::HashMap<i32, u32> = Default::default();
     let mut skip = 0usize;
     let mut i = 0;
@@ -141,7 +162,7 @@ fn to_text(rtf: &[u8]) -> String {
                         i += 2;
                         if skip > 0 {
                             skip -= 1;
-                        } else if !here.silent {
+                        } else if !here.silent && !here.hidden {
                             out.byte(byte, page(&here, &pages, ansi));
                         }
                         continue;
@@ -159,7 +180,7 @@ fn to_text(rtf: &[u8]) -> String {
                     };
                     if skip > 0 {
                         skip -= 1;
-                    } else if !here.silent {
+                    } else if !here.silent && !here.hidden {
                         out.char(said);
                     }
                     continue;
@@ -191,7 +212,11 @@ fn to_text(rtf: &[u8]) -> String {
                     b"fonttbl" => (here.silent, here.fonts) = (true, true),
                     b"colortbl" | b"stylesheet" | b"info" | b"pict" | b"object" | b"header"
                     | b"headerl" | b"headerr" | b"headerf" | b"footer" | b"footerl"
-                    | b"footerr" | b"footerf" | b"themedata" | b"fldinst" => here.silent = true,
+                    | b"footerr" | b"footerf" | b"themedata" | b"fldinst" | b"revtbl"
+                    | b"filetbl" | b"xe" | b"tc" => here.silent = true,
+                    b"deff" => (default_font, here.font) = (n, n),
+                    b"plain" => (here.font, here.hidden) = (default_font, false),
+                    b"v" => here.hidden = number != Some(0),
                     b"ansicpg" => ansi = u32::try_from(n).unwrap_or(1252),
                     b"f" => here.font = n,
                     b"fcharset" if here.fonts => {
@@ -202,7 +227,11 @@ fn to_text(rtf: &[u8]) -> String {
                     b"uc" => here.fallback = usize::try_from(n).unwrap_or(1).min(16),
                     _ => {}
                 }
-                if here.silent {
+                if here.silent || here.hidden {
+                    // What stands in for a hidden character is hidden too.
+                    if name == b"u" {
+                        skip = here.fallback;
+                    }
                     continue;
                 }
                 match name {
@@ -224,7 +253,7 @@ fn to_text(rtf: &[u8]) -> String {
                 }
             }
             _ if skip > 0 => skip -= 1,
-            _ if here.silent => {}
+            _ if here.silent || here.hidden => {}
             // Not escaped as it should be, or the letters of the document.
             _ => out.byte(byte, page(&here, &pages, ansi)),
         }
@@ -244,9 +273,9 @@ struct Text {
 }
 
 impl Text {
-    /// How long it is so far, nearly.
+    /// How long it can be by now: a byte or a unit takes up to three.
     fn len(&self) -> usize {
-        self.done.len() + self.bytes.len() + self.units.len()
+        self.done.len() + 3 * (self.bytes.len() + self.units.len())
     }
     fn byte(&mut self, byte: u8, page: u32) {
         if !self.units.is_empty() || page != self.page {
@@ -320,7 +349,13 @@ mod tests {
             decompress(HELLO).unwrap(),
             b"{\\rtf1\\ansi\\ansicpg1252\\pard hello world}\r\n"
         );
-        assert_eq!(text_of_compressed(HELLO).as_deref(), Some("hello world"));
+        let hello = text_of_compressed(HELLO).unwrap();
+        assert_eq!((hello.text.as_str(), hello.lossy), ("hello world", false));
+        let body = br#"{\rtf1{\field{\*\fldinst HYPERLINK "http://x"}{\fldrslt here}}}"#;
+        let size = (body.len() as u32).to_le_bytes();
+        let linked = [&[0; 4][..], &size, b"MELA", &[0; 4], body].concat();
+        let linked = text_of_compressed(&linked).unwrap();
+        assert_eq!((linked.text.as_str(), linked.lossy), ("here", true));
         let plain = [&[0; 4][..], &[7, 0, 0, 0], b"MELA", &[0; 4], b"{\\rtf1 a}"].concat();
         assert_eq!(text_of_compressed(&plain), None, "cut to its size");
         assert_eq!(text_of_compressed(b"LZFu"), None);
@@ -338,6 +373,11 @@ mod tests {
             (
                 r"{\rtf1\ansi\ansicpg1252{\fonttbl{\f1\fcharset136 PMingLiU;}}\f1 \'b1\'7a\'a6\'6e\f0  ok}",
                 "您好 ok",
+            ),
+            // The same by the default font alone; and hidden words.
+            (
+                r"{\rtf1\ansi\deff1{\fonttbl{\f0 Arial;}{\f1\fcharset136 PMingLiU;}}\pard\plain \'b1\'7a{\v no\u22577?}\v x\v0  ok{\revtbl{Ann;}}}",
+                "您 ok",
             ),
             // By the document's code page: 报价.
             (r"{\rtf1\ansi\ansicpg936 \'b1\'a8\'bc\'db}", "报价"),

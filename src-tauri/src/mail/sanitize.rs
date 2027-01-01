@@ -280,6 +280,17 @@ fn email_cleaner(
     builder
 }
 
+/// One of several HTML parts of a mail, with nothing in it left open that
+/// would reach into the next. It is cleaned once more when it is shown.
+pub fn by_itself(html: &str) -> String {
+    if crate::mail::html_budget::too_costly(html) {
+        return text_to_html(&crate::mail::parse::html_to_text(html));
+    }
+    email_cleaner(|value| Some(value.to_string()))
+        .clean(html)
+        .to_string()
+}
+
 /// Sanitize an HTML email body.
 ///
 /// * `message_id` — used to resolve `cid:` inline images.
@@ -826,22 +837,93 @@ pub struct QuotedHtml {
     any_table: bool,
 }
 
-/// Whether an element's own style hides it with everything in it.
+/// Whether an element's own style hides it with everything in it. Of several
+/// values the last that means anything counts, as in the reading pane.
 fn hides(tag: &str) -> bool {
-    styles_of(tag).any(|(prop, val)| prop == "display" && val.eq_ignore_ascii_case("none"))
+    styles_of(tag)
+        .filter(|(prop, _)| *prop == "display")
+        .map(|(_, val)| val.to_ascii_lowercase())
+        .filter(|val| {
+            [
+                "none",
+                "block",
+                "flex",
+                "grid",
+                "contents",
+                "list-item",
+                "flow-root",
+            ]
+            .contains(&val.as_str())
+                || val.starts_with("inline")
+                || val.starts_with("table")
+        })
+        .last()
+        .is_some_and(|val| val == "none")
 }
 
-/// The size an element gives its text, if it says: whether that is nothing.
-/// Not inherited blindly — a table cell is often set to 0 to close the gaps
-/// between blocks that say their own size.
+/// The size an element gives its text, if it says: whether that is nothing
+/// anyone could read. Not inherited blindly — a table cell is often set to 0
+/// to close the gaps between blocks that say their own size.
 fn zero_size(tag: &str) -> Option<bool> {
     styles_of(tag)
         .filter(|(prop, _)| *prop == "font-size")
+        .filter_map(|(_, val)| unreadable_size(&val.to_ascii_lowercase()))
         .last()
+        // `<font size="3">` is a size of its own.
+        .or_else(|| (tag.starts_with("<font") && tag.contains(" size=\"")).then_some(false))
+}
+
+/// Whether a font size is too small to see; `None` for what is not a size.
+fn unreadable_size(val: &str) -> Option<bool> {
+    if let Some((function, inside)) = val.split_once('(') {
+        let mut numbers = inside
+            .split(|c: char| !c.is_ascii_digit() && c != '.')
+            .filter_map(|n| n.parse::<f32>().ok());
+        return Some(match function.trim() {
+            "min" => numbers.any(|n| n == 0.0),
+            _ => numbers.all(|n| n == 0.0),
+        });
+    }
+    let unit = val.trim_start_matches(|c: char| c.is_ascii_digit() || "+-.".contains(c));
+    let Ok(number) = val[..val.len() - unit.len()].parse::<f32>() else {
+        let named = ["small", "medium", "large", "inherit", "initial", "unset"];
+        return named
+            .iter()
+            .any(|name| val.ends_with(name))
+            .then_some(false);
+    };
+    Some(match unit {
+        "px" | "pt" => number < 1.0,
+        "em" | "rem" | "ex" | "ch" | "cm" | "in" | "pc" | "vw" | "vh" => number < 0.05,
+        "mm" => number < 0.3,
+        "%" => number < 5.0,
+        "" if number == 0.0 => true,
+        _ => return None,
+    })
+}
+
+/// The colour an element gives its text, if it says: whether that is none.
+fn clear_color(tag: &str) -> Option<bool> {
+    styles_of(tag)
+        .filter(|(prop, _)| *prop == "color")
         .map(|(_, val)| {
-            let number = val.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
-            number.trim().parse::<f32>().is_ok_and(|n| n == 0.0)
+            let val = val.to_ascii_lowercase();
+            if let Some(hex) = val.strip_prefix('#') {
+                return matches!(hex.len(), 4 | 8)
+                    && hex[hex.len() / 4 * 3..].bytes().all(|b| b == b'0');
+            }
+            let alpha = || {
+                let inside = val.split_once('(')?.1.trim_end_matches(')');
+                let parts: Vec<&str> = inside
+                    .split([',', '/', ' '])
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                parts.get(3)?.trim_end_matches('%').parse::<f32>().ok()
+            };
+            val == "transparent" || alpha().is_some_and(|a| a < 0.02)
         })
+        .last()
+        .or_else(|| (tag.starts_with("<font") && tag.contains(" color=\"")).then_some(false))
 }
 
 /// The declarations [`filter_style`] left on a serialized tag.
@@ -935,10 +1017,10 @@ fn quote_with(
     let mut anything = false;
     let mut any_table = false;
     // Of each element that is open: whether it is hidden, and whether its
-    // text has no size. (The serializer closes all it opens.)
-    let mut open: Vec<(bool, bool)> = Vec::new();
+    // text has no size or no colour. (The serializer closes all it opens.)
+    let mut open: Vec<(bool, bool, bool)> = Vec::new();
     for piece in pieces(&clean) {
-        let (hidden, sizeless) = open.last().copied().unwrap_or_default();
+        let (hidden, sizeless, clear) = open.last().copied().unwrap_or_default();
         match &piece {
             Piece::Tag(tag) if tag.starts_with("</") => {
                 open.pop();
@@ -950,12 +1032,16 @@ fn quote_with(
             }
             Piece::Tag(tag) => {
                 let hidden = hidden || hides(tag);
-                open.push((hidden, zero_size(tag).unwrap_or(sizeless)));
+                open.push((
+                    hidden,
+                    zero_size(tag).unwrap_or(sizeless),
+                    clear_color(tag).unwrap_or(clear),
+                ));
                 if hidden {
                     continue;
                 }
             }
-            Piece::Text(_) if sizeless => continue,
+            Piece::Text(_) if sizeless || clear => continue,
             Piece::Text(_) => {}
         }
         if hidden {
@@ -2376,6 +2462,38 @@ mod tests {
         }
         for shown in ["Dear all,", "<b>5</b> &lt; 6", ">A</div>", "one\n  two"] {
             assert!(q.html.contains(shown), "{shown}: {}", q.html);
+        }
+        // Other ways to the same end, and what only looks like one.
+        for hidden in [
+            "font-size:0.01px",
+            "font-size:calc(0px)",
+            "font-size:min(0px, 9px)",
+            "font-size:0px; font-size:nonsense",
+            "color:transparent",
+            "color:rgba(0, 0, 0, 0)",
+            "color:rgb(0 0 0 / 0)",
+            "color:#00000000",
+            "color:#0000",
+        ] {
+            let q = quote(&format!("<p>a<span style=\"{hidden}\">secret</span></p>")).unwrap();
+            assert!(!q.html.contains("secret"), "{hidden}: {}", q.html);
+        }
+        for shown in [
+            "<div style=\"display:none; display:block\">seen</div>",
+            "<table><tr><td style=\"font-size:0\"><font size=\"3\">seen</font></td></tr></table>",
+            "<p style=\"font-size:0.9em\">seen</p>",
+            "<p style=\"font-size:x-small\">seen</p>",
+            "<p style=\"font-size:calc(10px + 2px)\">seen</p>",
+            "<p style=\"color:#000\">seen</p>",
+            "<p style=\"color:rgba(0,0,0,.87)\">seen</p>",
+            "<p style=\"color:rgb(0,0,0)\">seen</p>",
+            "<p style=\"color:#112200ff\">seen</p>",
+            "<div style=\"color:transparent\"><span style=\"color:red\">seen</span></div>",
+        ] {
+            assert!(
+                quote(shown).is_some_and(|q| q.html.contains("seen")),
+                "{shown}"
+            );
         }
         // Every element that is open is closed again.
         let count = |what: &str| q.html.matches(what).count();

@@ -335,6 +335,12 @@ struct Engine {
 /// How many older messages are compared with the server each time a folder is
 /// synced, after the newest: some 40 KB.
 const RECONCILE_OLDER: usize = 1000;
+/// How many folders without news are looked through again in one round.
+const LOOK_AGAIN: usize = 3;
+/// How long the server may take to list the flags of [`RECONCILE_OLDER`]
+/// messages. Without an end to it, a line that went dead would hold up
+/// everything, mail going out included.
+const RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Where one body fetch's time actually went.
 ///
@@ -948,12 +954,12 @@ impl Engine {
         if let Ok((folder_id, imap_name)) = inbox {
             let started = std::time::Instant::now();
             let reused = self.session.is_some();
-            let mut result = self.sync_folder(folder_id, &imap_name).await;
+            let mut result = self.sync_folder(folder_id, &imap_name, false).await;
             if let Err(e) = &result {
                 if pass_worth_retrying(reused, e) {
                     tracing::info!(error = %e, "sync connection went stale, reconnecting");
                     self.reset_session();
-                    result = self.sync_folder(folder_id, &imap_name).await;
+                    result = self.sync_folder(folder_id, &imap_name, false).await;
                 }
             }
             let took = started.elapsed();
@@ -1128,6 +1134,7 @@ impl Engine {
         let mut synced = 0usize;
         let mut skipped = 0usize;
         let mut any_changes = false;
+        let mut looked_again = 0;
         for folder in folders {
             if folder.role.as_deref() == Some("all") {
                 continue;
@@ -1144,12 +1151,17 @@ impl Engine {
                         // An unchanged folder still needs its history walked —
                         // backfill reaches into the past, which no STATUS
                         // snapshot can tell us anything about.
+                        // Nor does it say that an old message got a star, or
+                        // that older mail has yet to be looked through.
                         if self.status_matches(folder.id, &st).await
                             && self.backfill_state(folder.id).await?.0
+                            && !self.reconciled.contains_key(&folder.id)
+                            && !(looked_again < LOOK_AGAIN && self.long_not_seen(folder.id).await)
                         {
                             skipped += 1;
                             continue;
                         }
+                        looked_again += 1;
                         Some(st)
                     }
                     // A probe failure that looks like a session problem aborts
@@ -1164,7 +1176,7 @@ impl Engine {
                 }
             };
 
-            match self.sync_folder(folder.id, &folder.imap_name).await {
+            match self.sync_folder(folder.id, &folder.imap_name, true).await {
                 Ok(changed) => {
                     synced += 1;
                     any_changes |= changed;
@@ -1329,6 +1341,34 @@ impl Engine {
             .await;
     }
 
+    /// Whether it has been more than a day since every message of this folder
+    /// was compared with the server's.
+    async fn long_not_seen(&self, folder_id: i64) -> bool {
+        self.db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT seen_all_at IS NULL OR abs(unixepoch() - seen_all_at) > 86400
+                     FROM folders WHERE id = ?1",
+                    [folder_id],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn seen_all(&self, folder_id: i64) {
+        let _ = self
+            .db
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE folders SET seen_all_at = unixepoch() WHERE id = ?1",
+                    [folder_id],
+                )
+            })
+            .await;
+    }
+
     async fn discover_folders(&mut self) -> Result<()> {
         let session = self.session().await?;
         let mut names = Vec::new();
@@ -1353,6 +1393,7 @@ impl Engine {
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("INBOX"));
 
+        let between = delimiter.clone();
         let account_id = self.account.id.clone();
         let provider = self.account.provider.clone();
         let gone: Vec<i64> = self
@@ -1364,7 +1405,7 @@ impl Engine {
                 // \Noselect placeholder holds no mail and gets no row of its
                 // own, so it plays no role — it only has to be in the list, or
                 // it would read as a folder that vanished.
-                let listed = roles_of(&names);
+                let listed = roles_of(&names, between.as_deref());
                 let stored: Vec<(i64, String, Option<String>)> = {
                     let mut stmt = tx
                         .prepare("SELECT id, imap_name, role FROM folders WHERE account_id = ?1")?;
@@ -1501,7 +1542,9 @@ impl Engine {
 
     /// Sync one folder: new headers above the UID high-water mark, plus a
     /// flag/expunge reconciliation pass over the newest cached window.
-    async fn sync_folder(&mut self, folder_id: i64, imap_name: &str) -> Result<bool> {
+    /// With `older`, a stretch of the older mail is compared as well: not
+    /// with every message that comes in, only on the regular round.
+    async fn sync_folder(&mut self, folder_id: i64, imap_name: &str, older: bool) -> Result<bool> {
         let is_inbox = imap_name.eq_ignore_ascii_case("INBOX");
         // Force a real SELECT so EXISTS/UIDVALIDITY are fresh.
         self.selected = None;
@@ -1617,16 +1660,23 @@ impl Engine {
             changed |= newest;
             // What was read or deleted elsewhere further back: a stretch of
             // it each time, round and round.
-            if let Some(oldest) = oldest {
+            if let Some(oldest) = oldest.filter(|_| older) {
                 let below = self.reconciled.get(&folder_id).copied().unwrap_or(oldest);
                 let (older, reached) = self
                     .reconcile_flags(folder_id, exists, Some(below), RECONCILE_OLDER)
                     .await?;
                 changed |= older;
                 match reached {
-                    Some(uid) => self.reconciled.insert(folder_id, uid),
-                    None => self.reconciled.remove(&folder_id),
-                };
+                    Some(uid) => {
+                        self.reconciled.insert(folder_id, uid);
+                    }
+                    None => {
+                        self.reconciled.remove(&folder_id);
+                        self.seen_all(folder_id).await;
+                    }
+                }
+            } else if older {
+                self.seen_all(folder_id).await;
             }
         }
 
@@ -1880,7 +1930,8 @@ impl Engine {
         let session = self.session().await?;
         let mut server: std::collections::HashMap<u32, (bool, bool)> =
             std::collections::HashMap::new();
-        {
+        let silent = |_| SkimError::other("network", "the mail server did not answer");
+        let listing = async {
             let mut stream = session
                 .uid_fetch(format!("{min_uid}:{max_uid}"), "(UID FLAGS)")
                 .await
@@ -1902,7 +1953,11 @@ impl Engine {
                     );
                 }
             }
-        }
+            Ok::<_, SkimError>(())
+        };
+        tokio::time::timeout(RECONCILE_TIMEOUT, listing)
+            .await
+            .map_err(silent)??;
 
         // Missing from the answer is not gone yet. A server that refuses the
         // command, or a line that breaks, reads as an answer that ends early
@@ -1913,10 +1968,13 @@ impl Engine {
             .iter()
             .any(|(_, uid, _, _)| !server.contains_key(uid));
         let there = match missing {
-            true => session
-                .uid_search(format!("UID {min_uid}:{max_uid},*"))
-                .await
-                .map_err(imap_err)?,
+            true => {
+                let search = session.uid_search(format!("UID {min_uid}:{max_uid},*"));
+                tokio::time::timeout(RECONCILE_TIMEOUT, search)
+                    .await
+                    .map_err(silent)?
+                    .map_err(imap_err)?
+            }
             false => Default::default(),
         };
         let answered = !there.is_empty() || exists == 0;
@@ -2336,7 +2394,7 @@ impl Engine {
                 })
                 .await;
             if let Ok(name) = name {
-                let _ = self.sync_folder(folder_id, &name).await;
+                let _ = self.sync_folder(folder_id, &name, false).await;
             }
         }
     }
@@ -3408,7 +3466,10 @@ fn is_noselect(attrs: &[String]) -> bool {
 /// Every mailbox of a listing with the role it plays. A name in Chinese or
 /// Indonesian counts only where nothing else has the role: a server that
 /// marks its trash means that one, not a folder the user happens to call 垃圾桶.
-fn roles_of(names: &[(String, Vec<String>)]) -> Vec<(String, Option<String>)> {
+fn roles_of(
+    names: &[(String, Vec<String>)],
+    delimiter: Option<&str>,
+) -> Vec<(String, Option<String>)> {
     let mut listed: Vec<(String, Option<String>)> = names
         .iter()
         .map(|(imap_name, attrs)| {
@@ -3422,7 +3483,7 @@ fn roles_of(names: &[(String, Vec<String>)]) -> Vec<(String, Option<String>)> {
         if listed[i].1.is_some() || is_noselect(&names[i].1) {
             continue;
         }
-        let role = localized_role(&listed[i].0);
+        let role = localized_role(&listed[i].0, delimiter);
         if role.is_some() && !listed.iter().any(|(_, taken)| *taken == role) {
             listed[i].1 = role;
         }
@@ -3431,18 +3492,36 @@ fn roles_of(names: &[(String, Vec<String>)]) -> Vec<(String, Option<String>)> {
 }
 
 /// The role a mailbox has by its name in Chinese or Indonesian, as servers
-/// and mail programs set up in those languages call it.
-pub(crate) fn localized_role(imap_name: &str) -> Option<String> {
-    let name = decode_imap_utf7(imap_name.rsplit(['/', '.']).next().unwrap_or(imap_name));
+/// and mail programs set up in those languages call it. Only at the top or
+/// right below the inbox: `客戶A/封存` is the user's own, and a folder taken
+/// for the trash is one where deleting is for good.
+pub(crate) fn localized_role(imap_name: &str, delimiter: Option<&str>) -> Option<String> {
+    let inside = delimiter
+        .filter(|d| !d.is_empty())
+        .and_then(|d| imap_name.split_once(d));
+    let name = match inside {
+        Some((top, rest)) if top.eq_ignore_ascii_case("INBOX") => rest,
+        Some(_) => return None,
+        None => imap_name,
+    };
+    let name = decode_imap_utf7(name);
     let role = match name.trim().to_lowercase().as_str() {
         "寄件備份" | "寄件匣" | "已傳送" | "已傳送的郵件" | "已寄出" | "已发送" | "已发送邮件"
-        | "terkirim" | "item terkirim" | "pesan terkirim" => "sent",
+        | "terkirim" | "item terkirim" | "pesan terkirim" | "email terkirim" | "surat terkirim" => {
+            "sent"
+        }
         "草稿" | "草稿匣" | "草稿夾" | "草稿箱" | "draf" | "konsep" => "drafts",
         "垃圾桶" | "刪除的郵件" | "已刪除" | "已刪除的郵件" | "已删除" | "已删除邮件"
-        | "废纸篓" | "回收站" | "sampah" | "tempat sampah" | "item terhapus" => "trash",
-        "垃圾郵件" | "垃圾邮件" | "垃圾信件" | "email sampah" | "surel sampah" => {
-            "junk"
-        }
+        | "废纸篓" | "回收站" | "sampah" | "tempat sampah" | "tong sampah" | "kotak sampah"
+        | "item terhapus" | "item yang dihapus" | "pesan terhapus" => "trash",
+        "垃圾郵件"
+        | "垃圾邮件"
+        | "垃圾信件"
+        | "email sampah"
+        | "surel sampah"
+        | "pesan sampah"
+        | "email tidak diinginkan"
+        | "surel tidak diinginkan" => "junk",
         "封存" | "封存郵件" | "归档" | "存档" | "arsip" => "archive",
         _ => return None,
     };
@@ -4169,7 +4248,7 @@ mod create_mailbox_tests {
 
 #[cfg(test)]
 mod fetch_queue_tests {
-    use super::{encode_imap_utf7, roles_of};
+    use super::{encode_imap_utf7, localized_role, roles_of};
     use super::{FetchQueue, SyncCommand};
     use tokio::sync::{mpsc, oneshot};
 
@@ -4269,7 +4348,8 @@ mod fetch_queue_tests {
                 .iter()
                 .map(|(name, attr)| (encode_imap_utf7(name), vec![attr.to_string()]))
                 .collect();
-            roles_of(&names).into_iter().map(|(_, role)| role).collect()
+            let listed = roles_of(&names, Some("."));
+            listed.into_iter().map(|(_, role)| role).collect()
         };
         let roles = |names: &[(&str, &str)]| -> Vec<String> {
             list(names)
@@ -4296,6 +4376,20 @@ mod fetch_queue_tests {
         );
         assert_eq!(roles(&[("垃圾桶", ""), ("Trash", "")]), ["", "trash"]);
         assert_eq!(roles(&[("垃圾桶", "\\Noselect")]), [""]);
+        // Folders of the user's own that happen to be called that.
+        assert_eq!(
+            roles(&[
+                ("客戶A.封存", ""),
+                ("INBOX.Limbah.Sampah", ""),
+                ("Tong Sampah", "")
+            ]),
+            ["", "", "trash"]
+        );
+        let role = |name, delimiter| localized_role(&encode_imap_utf7(name), delimiter);
+        assert_eq!(role("PT. Arsip", Some("/")), None);
+        assert_eq!(role("合約/草稿", Some("/")), None);
+        assert_eq!(role("INBOX/草稿", Some("/")).as_deref(), Some("drafts"));
+        assert_eq!(role("草稿", None).as_deref(), Some("drafts"));
     }
 
     #[test]

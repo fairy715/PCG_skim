@@ -370,8 +370,18 @@ fn joined<'a>(
 fn extract_body(parsed: &mail_parser::Message<'_>) -> ParsedBody {
     // All of the parts the message is to be read as, one after the other: text
     // below an attachment (Apple Mail), or a footer a gateway put on.
+    let parts: Vec<_> = (0..parsed.html_body.len())
+        .filter_map(|i| parsed.body_html(i))
+        .collect();
+    let pictures = Pictures::of(Some(&parts.join("\n")));
+    // Each is closed first: an open comment or a hidden block would take the
+    // gateway's warning with it.
+    let several = parts.len() > 1;
     let html = joined(
-        (0..parsed.html_body.len()).filter_map(|i| parsed.body_html(i)),
+        parts.into_iter().map(|part| match several {
+            true => crate::mail::sanitize::by_itself(&part).into(),
+            false => part,
+        }),
         "\n<br>\n",
     );
     // `body_text` falls back to converting the HTML part, and that conversion
@@ -396,7 +406,6 @@ fn extract_body(parsed: &mail_parser::Message<'_>) -> ParsedBody {
 
     let snippet = text.as_deref().map(make_snippet).unwrap_or_default();
 
-    let pictures = Pictures::of(html.as_deref());
     let attachments: Vec<ParsedAttachment> = parsed
         .attachments()
         .map(|part| {
@@ -530,6 +539,8 @@ fn unwrap_tnef(mut body: ParsedBody) -> ParsedBody {
             attachments.push(wrapper);
             continue;
         };
+        // Its text is all there is to read, and is not all there was.
+        let lossy = tnef.rtf_lossy && !says_something(&body);
         if !says_something(&body) && (tnef.html.is_some() || tnef.text.is_some()) {
             body.html = tnef.html;
             body.text = tnef.text.or_else(|| body.html.as_deref().map(html_to_text));
@@ -543,6 +554,7 @@ fn unwrap_tnef(mut body: ParsedBody) -> ParsedBody {
         // small wrappers must not unfold into tens of thousands of files.
         let room = crate::mail::tnef::MAX_ATTACHMENTS.saturating_sub(attachments.len());
         let keep = tnef.incomplete
+            || lossy
             || tnef.attachments.len() > room
             || (!has_body && (tnef.attachments.is_empty() || tnef.rtf_only));
         attachments.extend(
@@ -984,6 +996,28 @@ mod tests {
             shown.contains("<p>Dear all</p>") && shown.contains("Disclaimer"),
             "{shown}"
         );
+        // And one the sender tries to keep from being seen.
+        let footer = "--b\r\nContent-Type: text/html\r\n\r\n<p>External sender</p>\r\n";
+        for open in [
+            "<!--",
+            "<style>",
+            "<div style=\"display:none\">",
+            "<a title=\"",
+            "<a href=\"https://x.y\">",
+        ] {
+            let html = format!("--b\r\nContent-Type: text/html\r\n\r\n<p>Hi</p>{open}\r\n");
+            let shown = mixed(&format!("{html}{footer}")).html.unwrap();
+            let shown = crate::mail::sanitize::sanitize_email_html(&shown, 1, false).html;
+            let (before, _) = shown.split_once("<p>External sender</p>").expect(open);
+            for tag in ["<div", "<a "] {
+                let end = tag.trim().replace('<', "</");
+                assert_eq!(
+                    before.matches(tag).count(),
+                    before.matches(&end).count(),
+                    "{shown}"
+                );
+            }
+        }
         // A file that happens to be text is still a file.
         let notes = "--b\r\nContent-Type: text/plain; name=\"notes.txt\"\r\n\
                      Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\nsecret\r\n";

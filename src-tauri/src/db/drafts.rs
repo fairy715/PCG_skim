@@ -508,14 +508,8 @@ pub fn set_edited(conn: &Connection, draft_id: i64) -> rusqlite::Result<()> {
 /// At startup, before any window can hold a draft: those still here were open
 /// when the app ended. What was written is kept for the user to go on with;
 /// a draft nothing was written in only takes up room. (A week's grace: one
-/// the Claude connector has just made is untouched as well.) One that could
-/// not be put in the Drafts folder is tried again.
+/// the Claude connector has just made is untouched as well.)
 pub fn note_interrupted(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute(
-        "UPDATE pending_ops SET state = 'pending', attempts = 0
-         WHERE kind = 'save_draft' AND state = 'failed'",
-        [],
-    )?;
     conn.execute(
         &format!(
             "UPDATE drafts SET edited = 2
@@ -552,6 +546,10 @@ pub fn unsent(conn: &Connection) -> rusqlite::Result<Vec<Unsent>> {
                   COALESCE(json_extract(o.payload, '$.error'), '-'), 1, d.id
            FROM pending_ops o JOIN drafts d ON d.id = {OP_DRAFT}
            WHERE o.kind = 'save_draft' AND o.state = 'failed'
+             AND NOT EXISTS (SELECT 1 FROM messages m
+                             JOIN folders f ON f.id = m.folder_id AND f.role = 'drafts'
+                             WHERE m.account_id = d.account_id
+                               AND m.message_id = d.imap_message_id)
              AND NOT EXISTS (SELECT 1 FROM pending_ops n
                              WHERE n.kind IN ('send', 'save_draft') AND n.state = 'pending'
                                AND json_valid(n.payload)
@@ -573,14 +571,14 @@ pub fn unsent(conn: &Connection) -> rusqlite::Result<Vec<Unsent>> {
     rows
 }
 
-/// A draft is being sent again: its earlier failures no longer count.
-pub fn forget_failed_sends(conn: &Connection, draft_id: i64) -> rusqlite::Result<()> {
+/// A draft is being sent or saved again: its earlier failures no longer count.
+pub fn forget_failed(conn: &Connection, draft_id: i64, kind: &str) -> rusqlite::Result<()> {
     conn.execute(
         &format!(
             "DELETE FROM pending_ops
-             WHERE kind = 'send' AND state = 'failed' AND {OP_DRAFT} = ?1"
+             WHERE kind = ?2 AND state = 'failed' AND {OP_DRAFT} = ?1"
         ),
-        params![draft_id],
+        params![draft_id, kind],
     )?;
     Ok(())
 }
@@ -667,8 +665,10 @@ mod tests {
             let offered = super::unsent(conn)?;
             let one = offered.iter().find(|u| u.draft_id == saved).unwrap();
             assert_eq!((one.error.as_str(), one.interrupted), ("NO quota", true));
-            // The next start tries again.
+            // Saved once more, that no longer counts.
             super::note_interrupted(conn)?;
+            assert!(super::unsent(conn)?.iter().any(|u| u.draft_id == saved));
+            super::forget_failed(conn, saved, "save_draft")?;
             assert!(super::unsent(conn)?.iter().all(|u| u.draft_id != saved));
             Ok(())
         })
@@ -786,7 +786,7 @@ mod tests {
             assert_eq!(unsent[0].error, "550 no such \"user\"");
 
             // Sent again: no longer unsent, until that fails too.
-            super::forget_failed_sends(conn, failed.id)?;
+            super::forget_failed(conn, failed.id, "send")?;
             assert!(super::unsent(conn)?.is_empty());
             let again = bodies::enqueue_held_op(conn, "acc1", "send", &send(failed.id), 0)?;
             bodies::fail_op(conn, again, "timeout")?;

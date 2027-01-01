@@ -739,6 +739,7 @@
   /** Why a letter was not sent. An address that cannot be read is named. */
   function sendError(message: string): string {
     if (message.startsWith("the connection broke while sending")) return t("compose.send_interrupted");
+    if (message === "held:interrupted") return t("compose.send_interrupted");
     const held = /^held:(certificate|sign_in|disk_full)$/.exec(message);
     if (held) return t(`compose.waiting_${held[1]}`);
     const bad = /^invalid recipient: ([\s\S]*)$/.exec(message);

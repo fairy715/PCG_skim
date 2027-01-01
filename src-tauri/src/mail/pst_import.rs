@@ -557,7 +557,7 @@ fn html_body(value: Option<&PropertyValue>, pages: Pages) -> Option<String> {
             let bytes = v.buffer();
             match std::str::from_utf8(bytes) {
                 Ok(s) => s.to_string(),
-                Err(_) => tnef::decode_in_one_of(bytes, &pages),
+                Err(_) => tnef::decode_named_first(bytes, &pages),
             }
         }
         other => return text_of(Some(other), pages),

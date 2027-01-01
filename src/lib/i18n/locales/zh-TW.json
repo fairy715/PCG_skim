@@ -599,6 +599,7 @@
   "compose.interrupted_other": "{n} 封信還沒寫完",
   "compose.interrupted_why": "這封信還在寫的時候，程式關閉了。",
   "compose.not_saved_why": "這封信沒有存進草稿匣。可以再存一次，或直接寄出。",
+  "compose.waiting_busy": "這封信正在嘗試寄出，請過一會再試。",
   "compose.waiting_certificate": "寄信伺服器的憑證不被信任，所以沒有寄出。請聯絡 IT。",
   "compose.waiting_disk_full": "電腦的硬碟空間不足，所以沒有寄出。請先清出空間，再按一次傳送。",
   "compose.waiting_sign_in": "寄信伺服器不接受登入。請到設定檢查密碼。",

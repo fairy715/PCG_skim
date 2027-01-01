@@ -238,8 +238,8 @@ async function attachListeners() {
   await listen<{ kind?: string; message?: string; subject?: string }>("ops:failed", (e) => {
     const kind = e.payload?.kind;
     // A letter is not a notice that clears itself: it stays offered in the
-    // sidebar until it is sent or thrown away.
-    if (kind === "send") {
+    // sidebar until it is sent, put in Drafts or thrown away.
+    if (kind === "send" || kind === "save_draft") {
       void refreshUnsent();
       return;
     }
@@ -759,8 +759,15 @@ export const mail = {
     try {
       await api.openComposeWindow(await api.stopWaiting(op));
     } catch (e) {
+      const code = errorCode(e);
       showOpError(
-        errorCode(e) === "too_late" ? t("compose.undo_too_late") : t("ops.failed"),
+        t(
+          code === "too_late"
+            ? "compose.undo_too_late"
+            : code === "busy"
+              ? "compose.waiting_busy"
+              : "ops.failed",
+        ),
       );
     }
   },

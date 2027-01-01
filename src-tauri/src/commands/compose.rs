@@ -354,6 +354,8 @@ pub async fn save_server_draft(
                 drafts::relink_origin(conn, draft.id, msg_id)?;
                 bodies::patch_local_draft(conn, msg_id, &draft.subject, &draft.body)?;
             }
+            // What failed before is made good by this one.
+            drafts::forget_failed(conn, draft.id, "save_draft")?;
             bodies::enqueue_op(
                 conn,
                 &draft.account_id,
@@ -1100,7 +1102,7 @@ pub async fn send_draft(app: AppHandle, state: State<'_, AppState>, draft_id: i6
     let op_id = state
         .db
         .call(move |conn| {
-            drafts::forget_failed_sends(conn, draft.id)?;
+            drafts::forget_failed(conn, draft.id, "send")?;
             let sender: String = conn.query_row(
                 "SELECT email FROM accounts WHERE id = ?1",
                 rusqlite::params![draft.account_id],
@@ -1258,7 +1260,7 @@ pub async fn stop_waiting(app: AppHandle, state: State<'_, AppState>, op_id: i64
     let turn = crate::mail::turn(&account_id);
     let _turn = tokio::time::timeout(std::time::Duration::from_secs(3), turn)
         .await
-        .map_err(|_| too_late())?;
+        .map_err(|_| SkimError::other("busy", "the engine is at it right now"))?;
     if message_id.is_some_and(|id| crate::mail::sent::is_out(&state.data_dir, &id)) {
         return Err(too_late());
     }

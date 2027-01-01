@@ -588,6 +588,18 @@ pub(crate) fn system_code_page() -> u32 {
     1252
 }
 
+/// The same for a text whose own page is named first: that one is asked first,
+/// whatever it is.
+pub(crate) fn decode_named_first(bytes: &[u8], pages: &[u32]) -> String {
+    let fits = |page: &&u32| {
+        encoding_for(**page)
+            .decode_without_bom_handling_and_without_replacement(bytes)
+            .is_some()
+    };
+    let page = pages.iter().find(fits).or(pages.first());
+    decode_string8(bytes, *page.unwrap_or(&1252))
+}
+
 /// Decode bytes that are known to be in `codepage`.
 pub(crate) fn decode_page(bytes: &[u8], codepage: u32) -> String {
     let (text, _) = encoding_for(codepage).decode_without_bom_handling(bytes);
@@ -788,6 +800,10 @@ mod tests {
         assert_eq!(decode_in_one_of(&big5, &[1252, 950]), "寄件備份");
         assert_eq!(decode_in_one_of(b"Caf\xE9", &[950, 1252]), "Café");
         assert_eq!(decode_in_one_of(b"Caf\xE9", &[1252, 1252]), "Café");
+        // HTML says what it is in, and a Chinese Outlook kept it.
+        let quotes = b"don\x92t, it\x92s";
+        assert_eq!(decode_named_first(quotes, &[1252, 936]), "don’t, it’s");
+        assert_eq!(decode_named_first(&big5, &[65001, 950]), "寄件備份");
         // Valid in none: the first, with marks where it does not fit.
         assert!(decode_in_one_of(b"\xFF\xFFa", &[950, 65001]).ends_with('a'));
     }

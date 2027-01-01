@@ -605,6 +605,7 @@
   "compose.interrupted_other": "{n} unfinished messages",
   "compose.interrupted_why": "The app closed while this message was being written.",
   "compose.not_saved_why": "Could not be saved to Drafts. Save it again, or send it.",
+  "compose.waiting_busy": "It is being sent right now. Try again in a moment.",
   "compose.waiting_certificate": "The mail server's certificate is not trusted, so nothing is sent. Ask IT about it.",
   "compose.waiting_disk_full": "There is no room left on this computer's disk. Free some up, then send it again.",
   "compose.waiting_sign_in": "The mail server did not accept the sign-in. Check the password in Settings.",

@@ -743,12 +743,11 @@ export const mail = {
     if (!h || !flags) return;
     const on = !flags[flag];
     const patch = { [flag]: on };
+    const whole = h.messageId === null;
+    state.opened = state.opened.map((m) => (whole || m.id === h.messageId ? { ...m, ...patch } : m));
     if (h.messageId === null) mail.patchThreadRow(h.threadId, patch);
-    else {
-      state.opened = state.opened.map((m) => (m.id === h.messageId ? { ...m, ...patch } : m));
-      // The row of a conversation follows once the list is read again.
-      if (!state.groupThreads) mail.patchRows([h.messageId], patch);
-    }
+    // The row of a conversation follows once the list is read again.
+    else if (!state.groupThreads) mail.patchRows([h.messageId], patch);
     const ids = await mail.idsOf(h);
     await (flag === "isStarred" ? api.setStarred(ids, on) : api.markRead(ids, on));
   },
@@ -1089,6 +1088,7 @@ export const mail = {
     const detail = await api.getThread(threadId);
     const last = detail.messages[detail.messages.length - 1];
     if (last) {
+      const about = grouped ? detail.messages : detail.messages.filter((m) => m.id === messageId);
       state.threads = [
         {
           id: threadId,
@@ -1099,8 +1099,8 @@ export const mail = {
           subject: detail.subject,
           snippet: "",
           date: last.date,
-          isRead: detail.messages.every((m) => m.isRead),
-          isStarred: detail.messages.some((m) => m.isStarred),
+          isRead: about.every((m) => m.isRead),
+          isStarred: about.some((m) => m.isStarred),
           hasAttachments: false,
           messageCount: detail.messages.length,
         },
@@ -1119,6 +1119,12 @@ export const mail = {
    *  exactly the ticked rows rather than every row of their threads. */
   patchRows(keys: number[], patch: Partial<ThreadRow>) {
     const touched = new Set(keys);
+    const open = state.threads.find((t) => t.id === state.selectedThreadId && touched.has(rowKey(t)));
+    if (open && patch.isRead !== undefined) {
+      const { isRead } = patch;
+      const only = open.messageId ?? null;
+      state.opened = state.opened.map((m) => (only === null || m.id === only ? { ...m, isRead } : m));
+    }
     state.threads = state.threads.map((t) => (touched.has(rowKey(t)) ? { ...t, ...patch } : t));
   },
 };

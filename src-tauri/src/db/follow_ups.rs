@@ -4,8 +4,9 @@
 //!
 //! An answer is recognised the way threading recognises one: the reply names
 //! our Message-ID in its In-Reply-To or References, which every mail client
-//! the plant uses does. So a reply arriving cancels the reminder by itself,
-//! with no bookkeeping on the receive path.
+//! the plant uses does. So a reply arriving is noticed with no bookkeeping on
+//! the receive path. It does not end the reminder: "received, will look into
+//! it" is an answer too. Only the user says that the matter is done.
 
 use crate::mail::threading::normalize_msgid;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -109,7 +110,7 @@ pub fn record_sent(
     Ok(())
 }
 
-/// One message still waiting for an answer past its day.
+/// One message the user is following: past its day, or answered meanwhile.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowUp {
@@ -118,35 +119,44 @@ pub struct FollowUp {
     pub subject: String,
     pub recipients: String,
     pub sent_at: i64,
-    /// Where the sent copy lives locally, to open it: `(folder, thread,
-    /// message)`. `None` until the Sent copy has been synced.
+    /// Somebody wrote back.
+    pub answered: bool,
+    /// What to open: the latest answer, else the sent copy, as `(folder,
+    /// thread, message)`. `None` until the Sent copy has been synced.
     pub folder_id: Option<i64>,
     pub thread_id: Option<i64>,
     pub message_id: Option<i64>,
 }
 
-/// Somebody else wrote back. A second letter of one's own in the conversation
-/// is no answer.
-const ANSWERED: &str = "EXISTS (SELECT 1 FROM message_refs r JOIN messages m ON m.id = r.message_id
-                                WHERE m.account_id = f.account_id AND r.ref = f.message_id
-                                  AND lower(COALESCE(m.from_addr, '')) <>
-                                      (SELECT lower(email) FROM accounts
-                                        WHERE id = f.account_id))";
-
-/// The reminders that have come due without an answer, oldest first. Ones an
-/// answer has arrived for are dropped on the way: they have done their job.
+/// The sent mail to follow, oldest first: what has waited its days, and what
+/// was answered, sooner or later. It stays until the user says it is done.
+///
+/// A second letter of one's own in the conversation is no answer, nor is what
+/// a machine sent back: an out-of-office note, a bounce, a read receipt.
 pub fn due(conn: &Connection) -> rusqlite::Result<Vec<FollowUp>> {
-    conn.execute(&format!("DELETE FROM follow_ups AS f WHERE {ANSWERED}"), [])?;
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.account_id, f.subject, f.recipients, f.sent_at,
-                m.folder_id, m.thread_id, m.id
-         FROM follow_ups f
-         LEFT JOIN messages m ON m.id = (SELECT id FROM messages
-                                         WHERE account_id = f.account_id
-                                           AND message_id = f.message_id
-                                         ORDER BY id LIMIT 1)
-         WHERE f.due_at <= unixepoch()
-         ORDER BY f.due_at",
+    let mut stmt = conn.prepare_cached(
+        "WITH waiting AS (
+           SELECT f.*, (SELECT m.id FROM message_refs r JOIN messages m ON m.id = r.message_id
+                         LEFT JOIN message_bodies b ON b.message_id = m.id
+                         WHERE m.account_id = f.account_id AND r.ref = f.message_id
+                           AND lower(COALESCE(m.from_addr, '')) <>
+                               (SELECT lower(email) FROM accounts WHERE id = f.account_id)
+                           AND instr(lower(COALESCE(b.headers_raw, '')),
+                                     'auto-submitted: auto-') = 0
+                           AND instr(lower(COALESCE(b.headers_raw, '')),
+                                     'multipart/report') = 0
+                         ORDER BY m.date DESC, m.id DESC LIMIT 1) AS answer
+           FROM follow_ups f)
+         SELECT w.id, w.account_id, w.subject, w.recipients, w.sent_at,
+                m.folder_id, m.thread_id, m.id, w.answer IS NOT NULL
+         FROM waiting w
+         LEFT JOIN messages m ON m.id = COALESCE(w.answer,
+                                        (SELECT id FROM messages
+                                         WHERE account_id = w.account_id
+                                           AND message_id = w.message_id
+                                         ORDER BY id LIMIT 1))
+         WHERE w.due_at <= unixepoch() OR w.answer IS NOT NULL
+         ORDER BY w.sent_at, w.id",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(FollowUp {
@@ -158,35 +168,38 @@ pub fn due(conn: &Connection) -> rusqlite::Result<Vec<FollowUp>> {
             folder_id: r.get(5)?,
             thread_id: r.get(6)?,
             message_id: r.get(7)?,
+            answered: r.get(8)?,
         })
     })?;
     rows.collect()
 }
 
-/// The reminders that came due since the last look, each handed out once: the
-/// ones to announce with a notification. Costs one indexed probe when nothing
-/// has come due, which is nearly every time.
+/// The reminders that came due without an answer since the last look, each
+/// handed out once: the ones to announce with a notification. Costs one indexed
+/// probe when nothing has come due, which is nearly every time.
 pub fn take_newly_due(conn: &Connection) -> rusqlite::Result<Vec<FollowUp>> {
-    const FRESH: &str = "due_at <= unixepoch() AND notified = 0";
-    let mut stmt = conn.prepare_cached(&format!("SELECT id FROM follow_ups WHERE {FRESH}"))?;
+    let mut stmt = conn
+        .prepare_cached("SELECT id FROM follow_ups WHERE due_at <= unixepoch() AND notified = 0")?;
     let fresh: Vec<i64> = stmt
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     if fresh.is_empty() {
         return Ok(Vec::new());
     }
-    conn.execute(
-        &format!("UPDATE follow_ups SET notified = 1 WHERE {FRESH}"),
-        [],
-    )?;
-    // `due` drops the ones an answer has already arrived for.
-    Ok(due(conn)?
+    let unanswered: Vec<FollowUp> = due(conn)?
         .into_iter()
-        .filter(|f| fresh.contains(&f.id))
-        .collect())
+        .filter(|f| !f.answered && fresh.contains(&f.id))
+        .collect();
+    for f in &unanswered {
+        conn.execute(
+            "UPDATE follow_ups SET notified = 1 WHERE id = ?1",
+            params![f.id],
+        )?;
+    }
+    Ok(unanswered)
 }
 
-/// "Don't wait any more."
+/// "This is done."
 pub fn dismiss(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM follow_ups WHERE id = ?1", params![id])?;
     Ok(())
@@ -277,9 +290,18 @@ mod tests {
                 "UPDATE messages SET from_addr = (SELECT upper(email) FROM accounts)",
                 [],
             )?;
-            assert_eq!(due(conn)?.len(), 1);
+            assert!(!due(conn)?[0].answered);
             conn.execute("UPDATE messages SET from_addr = 'sup@x.com'", [])?;
             assert!(take_newly_due(conn)?.is_empty());
+            // Out of the office, as it turns out: that is no answer.
+            let reply: i64 = conn.query_row("SELECT id FROM messages", [], |r| r.get(0))?;
+            conn.execute(
+                "INSERT INTO message_bodies (message_id, headers_raw)
+                 VALUES (?1, 'From: sup@x.com\r\nAuto-Submitted: auto-replied (zimbra; vacation)\r\n')",
+                params![reply],
+            )?;
+            assert!(!due(conn)?[0].answered);
+            assert_eq!(take_newly_due(conn)?.len(), 1);
             Ok(())
         })
         .unwrap();
@@ -308,33 +330,26 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_cancels_the_reminder() {
+    fn a_reply_does_not_end_the_reminder() {
         let db = Db::open_in_memory().unwrap();
         db.with(|conn| {
             let draft = seed(conn);
             set_draft_reminder(conn, draft, Some(1))?;
             record_sent(conn, "a1", draft, RAW, "Jadwal", "sup@x.com")?;
-            make_due(conn);
-            conn.execute(
-                "INSERT INTO folders (account_id, imap_name, role, display_name, unread_count, sort_order)
-                 VALUES ('a1', 'INBOX', 'inbox', 'Inbox', 0, 0)",
-                [],
-            )?;
-            let folder = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO messages (account_id, folder_id, uid, date, is_read, is_starred,
-                                       has_attachments, body_state)
-                 VALUES ('a1', ?1, 9, 0, 0, 0, 0, 1)",
-                params![folder],
-            )?;
-            let reply = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO message_refs (message_id, ref) VALUES (?1, 'abc.123@pci.co.id')",
-                params![reply],
-            )?;
             assert!(due(conn)?.is_empty());
-            let left: i64 = conn.query_row("SELECT COUNT(*) FROM follow_ups", [], |r| r.get(0))?;
-            assert_eq!(left, 0, "answered reminders are cleared");
+            // Answered before its day: shown at once, to be ended or kept, and
+            // opens the answer.
+            answer(conn)?;
+            let reply: i64 = conn.query_row("SELECT id FROM messages", [], |r| r.get(0))?;
+            for _ in 0..2 {
+                let list = due(conn)?;
+                assert_eq!(list.len(), 1);
+                assert!(list[0].answered);
+                assert_eq!(list[0].message_id, Some(reply));
+                make_due(conn);
+            }
+            dismiss(conn, due(conn)?[0].id)?;
+            assert!(due(conn)?.is_empty());
             Ok(())
         })
         .unwrap();

@@ -16,6 +16,9 @@ fn runtime() -> tokio::runtime::Handle {
         .clone()
 }
 
+/// Method, path, status and text of an answer.
+type Twist = Box<dyn Fn(&str, &str, &mut u16, &mut Vec<u8>) + Send>;
+
 #[derive(Default)]
 struct Moods {
     /// Requests until every answer is this status; 0 for never.
@@ -25,6 +28,8 @@ struct Moods {
     cut: AtomicI64,
     /// It answers ranges with the whole file.
     whole: std::sync::atomic::AtomicBool,
+    /// What becomes of an answer on its way.
+    twist: Mutex<Option<Twist>>,
     /// What was asked, as `METHOD path`.
     asked: Mutex<Vec<String>>,
 }
@@ -57,7 +62,7 @@ impl Server {
 
     fn place(&self, path: &str, password: &str) -> Place {
         let url = address(&format!("http://127.0.0.1:{}/{path}", self.port)).unwrap();
-        Place::Dav(Dav::new(url, "ann", password, runtime()).unwrap())
+        Place::Dav(Dav::new(url, "ann", password, runtime(), || false).unwrap())
     }
 
     fn home(&self) -> Place {
@@ -71,6 +76,12 @@ impl Server {
     }
     fn be_good(&self) {
         *self.moods.status.lock().unwrap() = None;
+    }
+    fn twist(&self, twist: impl Fn(&str, &str, &mut u16, &mut Vec<u8>) + Send + 'static) {
+        *self.moods.twist.lock().unwrap() = Some(Box::new(twist));
+    }
+    fn straight(&self) {
+        *self.moods.twist.lock().unwrap() = None;
     }
     fn asked(&self, method: &str) -> usize {
         let all = self.moods.asked.lock().unwrap();
@@ -131,10 +142,16 @@ fn answer(
         .lock()
         .unwrap()
         .push(format!("{method} {target}"));
-    let mut say = |status: u16, head: &str, body: &[u8], length: usize| {
+    let mut say = |mut status: u16, head: &str, body: &[u8], mut length: usize| {
+        let mut body = body.to_vec();
+        if let Some(twist) = &*moods.twist.lock().unwrap() {
+            let before = body.len();
+            twist(&method, &target, &mut status, &mut body);
+            length = length + body.len() - before;
+        }
         let text = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}\r\n{head}\r\n");
         to.write_all(text.as_bytes()).ok()?;
-        to.write_all(body).ok()?;
+        to.write_all(&body).ok()?;
         to.flush().ok()
     };
 
@@ -406,7 +423,7 @@ fn every_failure_has_its_reason_and_leaves_the_backups_whole() {
         listener.local_addr().unwrap().port()
     };
     let url = address(&format!("http://127.0.0.1:{gone}/home")).unwrap();
-    let nas = Place::Dav(Dav::new(url, "ann", "secret", runtime()).unwrap());
+    let nas = Place::Dav(Dav::new(url, "ann", "secret", runtime(), || false).unwrap());
     assert_eq!(code(begin(&nas)), "backup_gone");
 }
 
@@ -483,13 +500,254 @@ fn an_address_is_taken_the_way_people_write_it() {
     }
 }
 
+/// Two backups with a day's changes between them, and the guard over a new
+/// folder gone.
+fn two_backups(server: &Server, pc: &Computer) -> [i64; 2] {
+    let nas = server.home();
+    begin(&nas).unwrap();
+    write_marker(&folder_in(&nas), Vec::new(), Vec::new()).unwrap();
+    let made = run(&pc.0, &nas, &Quiet).unwrap().at;
+    // Only the last one of a day is kept.
+    let first = made - 3 * 86_400;
+    let list = |at| server.own().join(snapshot(at));
+    std::fs::rename(list(made), list(first)).unwrap();
+    write_marker(&folder_in(&nas), Vec::new(), vec![first]).unwrap();
+    let db = crate::db::Db::open(&pc.0.join("skim.db")).unwrap();
+    for n in 20..60 {
+        super::tests::arrive(&db, &pc.0, n);
+    }
+    [first, run(&pc.0, &nas, &Quiet).unwrap().at]
+}
+
+/// The first of them, and the last there is now.
+fn both_are_whole(server: &Server, backups: [i64; 2]) {
+    server.straight();
+    let root = folder_in(&server.home());
+    for at in [backups[0], snapshots_in(&root).unwrap()[0]] {
+        let new = Computer::new();
+        restored(&root, at, &new.0);
+    }
+}
+
+fn swap(body: &mut Vec<u8>, from: &str, to: &str) {
+    *body = String::from_utf8_lossy(body).replace(from, to).into_bytes();
+}
+
+#[test]
+fn nothing_is_thrown_away_on_the_word_of_an_odd_answer() {
+    let html = b"<html>Please sign in to the guest network</html>".to_vec();
+    type Odd = (&'static str, Twist);
+    let page = html.clone();
+    let odd: Vec<Odd> = vec![
+        (
+            "no lengths",
+            Box::new(|method, _, _, body| {
+                if method == "PROPFIND" {
+                    swap(body, "<d:getcontentlength>", "<d:x>");
+                    swap(body, "</d:getcontentlength>", "</d:x>");
+                }
+            }),
+        ),
+        (
+            "lengths it does not know",
+            Box::new(|method, target, _, body| {
+                if method == "PROPFIND" && target.contains("/blobs/") {
+                    swap(body, "200 OK", "404 Not Found");
+                }
+            }),
+        ),
+        (
+            "a page in place of every file",
+            Box::new(move |method, _, status, body| {
+                if method == "GET" {
+                    *status = 200;
+                    *body = page.clone();
+                }
+            }),
+        ),
+        (
+            "a page in place of the lists",
+            Box::new(move |method, target, _, body| {
+                if method == "GET" && target.contains(".json.gz") && !target.ends_with(".part") {
+                    *body = html.clone();
+                }
+            }),
+        ),
+        (
+            "a list that breaks off",
+            Box::new(|method, _, _, body| {
+                if method == "PROPFIND" {
+                    let text = String::from_utf8_lossy(body).into_owned();
+                    let end = text.rfind("<d:response>").unwrap_or(0);
+                    *body = text.as_bytes()[..end].to_vec();
+                }
+            }),
+        ),
+        (
+            "a list of something else",
+            Box::new(|method, _, _, body| {
+                if method == "PROPFIND" {
+                    *body = b"<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"/>".to_vec();
+                }
+            }),
+        ),
+        (
+            "moved, but not",
+            Box::new(|method, _, status, _| {
+                if method == "MOVE" {
+                    *status = 207;
+                }
+            }),
+        ),
+        (
+            "there, but not",
+            Box::new(|method, target, _, body| {
+                if method == "PROPFIND" && target.ends_with(MARKER) {
+                    swap(
+                        body,
+                        "<d:propstat>",
+                        "<d:status>HTTP/1.1 404 No</d:status><d:propstat>",
+                    );
+                }
+            }),
+        ),
+    ];
+    std::thread::scope(|all| {
+        for (what, twist) in odd {
+            all.spawn(move || {
+                let (server, pc) = (Server::start(), Computer::with_mail());
+                let backups = two_backups(&server, &pc);
+                server.twist(twist);
+                let root = folder_in(&server.home());
+                // On every day, so that each piece has its turn.
+                let there = lengths(&root).unwrap_or_default();
+                for day in 0..ROUNDS {
+                    let _ = look_over_on(&root, &mut there.clone(), &Quiet, day);
+                }
+                let _ = run(&pc.0, &server.home(), &Quiet);
+                both_are_whole(&server, backups);
+                println!("{what}");
+            });
+        }
+    });
+}
+
+fn lengths(root: &Place) -> std::io::Result<HashMap<String, u64>> {
+    let all = blobs_in(root)?.into_iter();
+    Ok(all.filter_map(|(name, size)| Some((name, size?))).collect())
+}
+
+#[test]
+fn a_piece_that_went_bad_on_the_server_is_found_and_written_again() {
+    let (server, pc) = (Server::start(), Computer::with_mail());
+    let backups = two_backups(&server, &pc);
+    let root = folder_in(&server.home());
+    let hash = &read_manifest(&root, backups[1]).unwrap().db[0];
+    for rot in [&b"rot"[..], b""] {
+        std::fs::write(server.own().join(blob(&format!("{hash}.z"))), rot).unwrap();
+        let there = lengths(&root).unwrap();
+        for day in 0..ROUNDS {
+            look_over_on(&root, &mut there.clone(), &Quiet, day).unwrap();
+        }
+        assert!(!server.own().join(blob(&format!("{hash}.z"))).exists());
+        run(&pc.0, &server.home(), &Quiet).unwrap();
+        both_are_whole(&server, backups);
+    }
+}
+
+#[test]
+fn a_server_that_lost_the_marker_still_has_the_backups() {
+    let (server, pc) = (Server::start(), Computer::with_mail());
+    let backups = two_backups(&server, &pc);
+    std::fs::remove_file(server.own().join(MARKER)).unwrap();
+    let found = find(&server.home()).unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].computer.is_empty() && found[0].times.len() == 2);
+    run(&pc.0, &server.home(), &Quiet).unwrap();
+    assert!(server.own().join(MARKER).exists());
+    both_are_whole(&server, backups);
+}
+
+#[test]
+fn a_move_whose_answer_is_lost_has_still_been_made() {
+    let (server, pc) = (Server::start(), Computer::with_mail());
+    let lost = Mutex::new(HashMap::<String, u32>::new());
+    server.twist(move |method, target, status, _| {
+        if method == "MOVE" {
+            let mut lost = lost.lock().unwrap();
+            let times = lost.entry(target.to_string()).or_default();
+            *times += 1;
+            if *times == 1 {
+                *status = 503;
+            }
+        }
+    });
+    let backups = two_backups(&server, &pc);
+    both_are_whole(&server, backups);
+}
+
+#[test]
+fn a_server_that_says_nothing_is_not_waited_for_when_stopped() {
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _open = std::thread::spawn(move || listener.incoming().flatten().collect::<Vec<_>>());
+    let url = address(&format!("http://127.0.0.1:{port}/home")).unwrap();
+    let nas = Dav::new(url, "ann", "secret", runtime(), || {
+        STOP.load(Ordering::SeqCst)
+    });
+    let nas = Place::Dav(nas.unwrap());
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        STOP.store(true, Ordering::SeqCst);
+    });
+    let begun = std::time::Instant::now();
+    assert_eq!(code(begin(&nas)), "backup_stopped");
+    assert!(begun.elapsed() < std::time::Duration::from_secs(2));
+    STOP.store(false, Ordering::SeqCst);
+    assert_eq!(code(begin(&nas)), "backup_gone");
+}
+
+#[test]
+fn what_two_makers_answer_is_read_alike() {
+    let base = address("https://nas/home").unwrap();
+    // Apache: other prefixes, a slash missing, two kinds of names.
+    let text = br#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:ns0="DAV:">
+<D:response xmlns:lp1="DAV:"><D:href>/home/</D:href>
+<D:propstat><D:prop><lp1:resourcetype><D:collection/></lp1:resourcetype></D:prop>
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+<D:propstat><D:prop><g0:getcontentlength/></D:prop>
+<D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>
+<D:response><D:href>https://nas/home/ShibaMail_%E5%BB%A0_a%26b</D:href>
+<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+<D:response><D:href>/home/a&amp;b.txt</D:href>
+<D:propstat><D:prop><D:resourcetype/><D:getcontentlength>12</D:getcontentlength></D:prop>
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+</D:multistatus>"#;
+    let all = super::place::read_list(text, &base).unwrap();
+    assert_eq!(
+        all,
+        [
+            ("ShibaMail_廠_a&b".to_string(), true, None),
+            ("a&b.txt".to_string(), false, Some(12)),
+        ]
+    );
+}
+
 /// Against real servers: `DAV_URL`, `DAV_USER`, `DAV_PASSWORD`.
 #[test]
 #[ignore = "needs a server"]
 fn a_real_server() {
     let of = |key: &str| std::env::var(key).unwrap();
     let url = address(&of("DAV_URL")).unwrap();
-    let nas = Place::Dav(Dav::new(url, &of("DAV_USER"), &of("DAV_PASSWORD"), runtime()).unwrap());
+    let nas = Place::Dav(
+        Dav::new(url, &of("DAV_USER"), &of("DAV_PASSWORD"), runtime(), || {
+            false
+        })
+        .unwrap(),
+    );
     let (pc, new) = (Computer::with_mail(), Computer::new());
     begin(&nas).unwrap();
     run(&pc.0, &nas, &Quiet).unwrap();

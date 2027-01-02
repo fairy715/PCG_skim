@@ -15,7 +15,11 @@ fn folder_in(picked: &Path) -> PathBuf {
     picked.join(folder_name())
 }
 fn blobs_in(root: &Path) -> std::io::Result<HashMap<String, u64>> {
-    super::blobs_in(&root.into())
+    let all = super::blobs_in(&root.into())?;
+    Ok(all
+        .into_iter()
+        .map(|(name, size)| (name, size.unwrap_or(0)))
+        .collect())
 }
 fn snapshots_in(root: &Path) -> std::io::Result<Vec<i64>> {
     super::snapshots_in(&root.into())

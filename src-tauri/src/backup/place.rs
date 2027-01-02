@@ -12,10 +12,11 @@ use super::patiently;
 use reqwest::header::{CONTENT_LENGTH, RANGE};
 use reqwest::{Method, StatusCode, Url};
 use std::collections::HashSet;
-use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
+use std::io::{Cursor, Error, ErrorKind, Read, Result, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where backups are, or one of the folders in it.
 #[derive(Debug, Clone)]
@@ -28,7 +29,8 @@ pub enum Place {
 pub struct Item {
     pub name: String,
     pub dir: bool,
-    pub size: u64,
+    /// `None` when the server does not say, which is not the same as nothing.
+    pub size: Option<u64>,
 }
 
 /// What is to be written.
@@ -126,7 +128,11 @@ impl Place {
                         dir,
                         // On Windows the listing says it: nothing is asked
                         // again.
-                        size: if dir { 0 } else { entry.metadata()?.len() },
+                        size: if dir {
+                            None
+                        } else {
+                            Some(entry.metadata()?.len())
+                        },
                     })
                 })
                 .collect(),
@@ -156,7 +162,7 @@ impl Place {
         match self {
             Self::Folder(path) => std::fs::remove_file(under(path, name)),
             Self::Dav(dav) => dav
-                .ask(0, || Ok(dav.request(Method::DELETE, dav.at(name, false))))
+                .ask(|_| Ok(dav.request(Method::DELETE, dav.at(name, false))))
                 .map(|_| ()),
         }
     }
@@ -224,8 +230,7 @@ impl Place {
     pub fn room(&self) -> Option<u64> {
         match self {
             Self::Folder(path) => crate::db::maintenance::disk_free(path),
-            // Few servers say. One that is full says so soon enough.
-            Self::Dav(_) => None,
+            Self::Dav(dav) => dav.room(),
         }
     }
 }
@@ -240,6 +245,10 @@ pub struct Dav {
     client: reqwest::Client,
     /// Folders that are known to be there.
     known: Arc<Mutex<HashSet<Url>>>,
+    /// The server says how much room there is, as far as is known.
+    tells_room: Arc<AtomicBool>,
+    /// Whether the user wants no more of it.
+    stop: fn() -> bool,
     /// Everything here is called from threads that may wait.
     runtime: tokio::runtime::Handle,
 }
@@ -290,6 +299,9 @@ fn verdict(method: &Method, status: StatusCode) -> Error {
         // 409: the folder it would be in is not there.
         404 | 409 | 410 => (ErrorKind::NotFound, "backup_gone"),
         300..=399 | 400 | 405 | 501 => (ErrorKind::Unsupported, "backup_address"),
+        // Something between here and there takes the place of the server, and
+        // the server does not know itself by the name it has outside.
+        502 if method.as_str() == "MOVE" => (ErrorKind::Unsupported, "backup_address"),
         502..=504 => (ErrorKind::NotConnected, "backup_gone"),
         507 => (ErrorKind::StorageFull, "backup_full"),
         _ => (ErrorKind::Other, "backup_io"),
@@ -322,7 +334,7 @@ fn unanswered(e: reqwest::Error) -> Error {
     let e = e.without_url();
     match tls_trouble(&e) {
         Some(tls @ rustls::Error::InvalidCertificate(_)) => {
-            return refused(ErrorKind::InvalidData, "backup_certificate", tls);
+            return refused(ErrorKind::ConnectionRefused, "backup_certificate", tls);
         }
         // It speaks, but not this: the port of something else.
         Some(tls @ rustls::Error::InvalidMessage(_)) => {
@@ -379,20 +391,20 @@ fn segments(url: &Url) -> Vec<String> {
 /// How often a request is made before its failure counts. A NAS wakes its
 /// disks, a wireless network has a gap.
 const TRIES: u32 = 3;
-/// How long an answer may take, beside what a file needs at its size.
-const PATIENCE: Duration = Duration::from_secs(60);
-/// The slowest line that is still waited for, in bytes a second.
-const SLOW: u64 = 16 * 1024;
+/// How long nothing may move, of what is sent or what is answered.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 /// The longest list of files that is read.
 const MAX_LIST: usize = 64 * 1024 * 1024;
 
 impl Dav {
-    /// `runtime` runs the requests, which are made from other threads.
+    /// `runtime` runs the requests, which are made from other threads. They are
+    /// broken off once `stop` says so.
     pub fn new(
         url: Url,
         user: &str,
         password: &str,
         runtime: tokio::runtime::Handle,
+        stop: fn() -> bool,
     ) -> crate::error::Result<Self> {
         let client = crate::net::http_builder()
             // Another place would be given the password.
@@ -406,6 +418,8 @@ impl Dav {
             password: password.to_string(),
             client,
             known: Arc::default(),
+            tells_room: Arc::new(AtomicBool::new(true)),
+            stop,
             runtime,
         })
     }
@@ -428,70 +442,117 @@ impl Dav {
             .basic_auth(&self.user, Some(&self.password))
     }
 
+    /// Wait for `what`, for as long as something moves and the user does not
+    /// want it stopped.
+    fn wait<T>(
+        &self,
+        moved: &Moved,
+        what: impl std::future::Future<Output = reqwest::Result<T>>,
+    ) -> Result<T> {
+        let given_up = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if (self.stop)() {
+                    return refused(ErrorKind::Interrupted, "backup_stopped", "stopped");
+                }
+                if moved.ago() > PATIENCE {
+                    return refused(ErrorKind::TimedOut, "backup_gone", "no answer in time");
+                }
+            }
+        };
+        self.runtime.block_on(async {
+            tokio::select! {
+                done = what => done.map_err(unanswered),
+                e = given_up => Err(e),
+            }
+        })
+    }
+
     /// Make a request, and again if the server or the line to it has a bad
-    /// moment. `size` is how much goes along.
+    /// moment.
     fn ask(
         &self,
-        size: u64,
-        mut make: impl FnMut() -> Result<reqwest::RequestBuilder>,
+        mut make: impl FnMut(&Moved) -> Result<reqwest::RequestBuilder>,
     ) -> Result<reqwest::Response> {
-        let limit = PATIENCE + Duration::from_secs(size / SLOW);
         let mut tried = 1;
         loop {
-            let (client, request) = make()?.build_split();
+            let moved = Moved::default();
+            let (client, request) = make(&moved)?.build_split();
             let request = request.map_err(unanswered)?;
             let method = request.method().clone();
-            let answer = self
-                .runtime
-                .block_on(async { tokio::time::timeout(limit, client.execute(request)).await });
-            let (error, passing) = match answer {
-                Ok(Ok(response)) if response.status().is_success() => return Ok(response),
-                Ok(Ok(response)) => {
-                    let status = response.status();
-                    (
-                        verdict(&method, status),
-                        matches!(status.as_u16(), 408 | 423 | 429 | 500 | 502..=504),
-                    )
+            let error = match self.wait(&moved, client.execute(request)) {
+                // Where several things are asked about in one, 207 is the yes.
+                // To anything else it is a no, for a part of it.
+                Ok(answer)
+                    if answer.status().is_success()
+                        && (answer.status() == StatusCode::MULTI_STATUS)
+                            == (method.as_str() == "PROPFIND") =>
+                {
+                    return Ok(answer);
                 }
-                Ok(Err(e)) => {
-                    let e = unanswered(e);
-                    let passing = e.kind() == ErrorKind::NotConnected;
-                    (e, passing)
+                Ok(answer) if answer.status().is_success() && method.as_str() == "PROPFIND" => {
+                    return Err(refused(
+                        ErrorKind::Unsupported,
+                        "backup_address",
+                        "this does not speak WebDAV",
+                    ));
                 }
-                Err(_) => (
-                    refused(ErrorKind::TimedOut, "backup_gone", "no answer in time"),
-                    true,
-                ),
+                Ok(answer) => {
+                    let status = answer.status();
+                    let passing = matches!(status.as_u16(), 207 | 408 | 423 | 429 | 500..=504)
+                        && status != StatusCode::NOT_IMPLEMENTED;
+                    let error = verdict(&method, status);
+                    if !passing {
+                        return Err(error);
+                    }
+                    error
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::NotConnected | ErrorKind::TimedOut) => e,
+                Err(e) => return Err(e),
             };
-            if !passing || tried == TRIES {
+            if tried == TRIES {
                 return Err(error);
             }
-            std::thread::sleep(pause(tried));
+            self.pause(tried)?;
             tried += 1;
         }
     }
 
+    fn pause(&self, tried: u32) -> Result<()> {
+        let long = if cfg!(test) {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_secs(u64::from(tried * tried) * 2)
+        };
+        let begun = Instant::now();
+        while begun.elapsed() < long {
+            if (self.stop)() {
+                return Err(refused(ErrorKind::Interrupted, "backup_stopped", "stopped"));
+            }
+            std::thread::sleep(long.min(Duration::from_millis(200)));
+        }
+        Ok(())
+    }
+
     /// What the server says of a file or folder, and of what is in it with a
-    /// depth of 1.
+    /// depth of 1. The thing itself comes first.
     fn about(&self, url: Url, depth: &str) -> Result<Vec<Entry>> {
-        const WANTED: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-             <D:propfind xmlns:D=\"DAV:\"><D:prop>\
-             <D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>";
+        self.ask_about(url, depth, "<D:resourcetype/><D:getcontentlength/>")
+    }
+
+    fn ask_about(&self, url: Url, depth: &str, wanted: &str) -> Result<Vec<Entry>> {
+        let wanted = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+             <D:propfind xmlns:D=\"DAV:\"><D:prop>{wanted}</D:prop></D:propfind>"
+        );
         let method = Method::from_bytes(b"PROPFIND").expect("a word");
-        let mut answer = self.ask(0, || {
+        let mut answer = self.ask(|_| {
             Ok(self
                 .request(method.clone(), url.clone())
                 .header("Depth", depth)
                 .header("Content-Type", "application/xml; charset=utf-8")
-                .body(WANTED))
+                .body(wanted.clone()))
         })?;
-        if answer.status() != StatusCode::MULTI_STATUS {
-            return Err(refused(
-                ErrorKind::Unsupported,
-                "backup_address",
-                "this does not speak WebDAV",
-            ));
-        }
         let mut text = Vec::new();
         while let Some(chunk) = self.next(&mut answer)? {
             text.extend_from_slice(chunk.as_ref());
@@ -499,31 +560,26 @@ impl Dav {
                 return Err(Error::other("the list of files has no end"));
             }
         }
-        entries(&text, &url)
-    }
-
-    fn next(&self, answer: &mut reqwest::Response) -> Result<Option<impl AsRef<[u8]>>> {
-        match self
-            .runtime
-            .block_on(async { tokio::time::timeout(PATIENCE, answer.chunk()).await })
-        {
-            Ok(chunk) => chunk.map_err(|e| refused(ErrorKind::NotConnected, "backup_gone", e)),
-            Err(_) => Err(refused(
-                ErrorKind::TimedOut,
-                "backup_gone",
-                "the answer stopped halfway",
-            )),
+        let entries = in_order(entries(&text, &url)?, &segments(&url))?;
+        match entries[0].status {
+            Some(status) if !(200..300).contains(&status) => {
+                let status = StatusCode::from_u16(status).unwrap_or(StatusCode::NOT_FOUND);
+                Err(verdict(&method, status))
+            }
+            _ => Ok(entries),
         }
     }
 
+    fn next(&self, answer: &mut reqwest::Response) -> Result<Option<impl AsRef<[u8]>>> {
+        self.wait(&Moved::default(), answer.chunk())
+    }
+
     fn list(&self, name: &str) -> Result<Vec<Item>> {
-        let url = self.at(name, true);
-        let depth = segments(&url).len();
         let items: Vec<Item> = self
-            .about(url, "1")?
+            .about(self.at(name, true), "1")?
             .into_iter()
-            // The folder itself is in the list as well.
-            .filter(|entry| entry.path.len() == depth + 1)
+            // The folder itself.
+            .skip(1)
             .filter_map(|mut entry| {
                 Some(Item {
                     name: entry.path.pop()?,
@@ -537,6 +593,19 @@ impl Dav {
         known.extend(dirs.map(|dir| self.at(&format!("{name}/{}", dir.name), true)));
         drop(known);
         Ok(items)
+    }
+
+    /// How much may still be written, from a server that says. Most do not.
+    fn room(&self) -> Option<u64> {
+        if !self.tells_room.load(Ordering::Relaxed) {
+            return None;
+        }
+        let room = self
+            .ask_about(self.url.clone(), "0", "<D:quota-available-bytes/>")
+            .ok()
+            .and_then(|entries| entries.first()?.room);
+        self.tells_room.store(room.is_some(), Ordering::Relaxed);
+        room
     }
 
     /// That this is a folder on a server that speaks WebDAV, and lets us in.
@@ -554,7 +623,7 @@ impl Dav {
     fn make_dir(&self, name: &str) -> Result<()> {
         let method = Method::from_bytes(b"MKCOL").expect("a word");
         let make = || {
-            self.ask(0, || Ok(self.request(method.clone(), self.at(name, true))))
+            self.ask(|_| Ok(self.request(method.clone(), self.at(name, true))))
                 .map(|_| ())
         };
         // That of `""` is not ours to make.
@@ -580,13 +649,13 @@ impl Dav {
             Source::Bytes(bytes) => bytes.len() as u64,
             Source::File(file) => file.seek(SeekFrom::End(0))?,
         };
-        self.ask(size, || {
+        self.ask(|moved| {
             let body = match from {
-                Source::Bytes(bytes) => reqwest::Body::from(bytes.to_vec()),
+                Source::Bytes(bytes) => stream(Cursor::new(bytes.to_vec()), moved.clone()),
                 Source::File(file) => {
                     file.seek(SeekFrom::Start(0))?;
                     // No more than was promised, should it still be growing.
-                    stream(file.try_clone()?.take(size))
+                    stream(file.try_clone()?.take(size), moved.clone())
                 }
             };
             Ok(self
@@ -619,38 +688,58 @@ impl Dav {
             self.ensure(dir)?;
         }
         let method = Method::from_bytes(b"MOVE").expect("a word");
-        self.ask(0, || {
+        self.ask(|_| {
             Ok(self
                 .request(method.clone(), self.at(from, false))
                 .header("Destination", self.at(to, false).as_str())
                 .header("Overwrite", "T"))
         })
         .map(|_| ())
+        .or_else(|e| match e.kind() {
+            // It was there a moment ago. The answer to the first time was
+            // lost, and not what it did.
+            ErrorKind::NotFound => self.about(self.at(to, false), "0").map(|_| ()),
+            _ => Err(e),
+        })
     }
 }
 
-fn pause(tried: u32) -> Duration {
-    if cfg!(test) {
-        Duration::from_millis(10)
-    } else {
-        Duration::from_secs(u64::from(tried * tried) * 2)
+/// When something last moved.
+#[derive(Clone)]
+struct Moved(Arc<Mutex<Instant>>);
+impl Default for Moved {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+}
+impl Moved {
+    fn now(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+    fn ago(&self) -> Duration {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
     }
 }
 
 /// A file as the body of a request, read as it is sent.
-fn stream(from: impl Read + Send + 'static) -> reqwest::Body {
-    reqwest::Body::wrap_stream(futures::stream::unfold(Some(from), |from| async {
-        let mut from = from?;
-        let mut buf = vec![0u8; 128 * 1024];
-        match from.read(&mut buf) {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok(buf), Some(from)))
-            }
-            Err(e) => Some((Err(e), None)),
-        }
+fn stream(from: impl Read + Send + 'static, moved: Moved) -> reqwest::Body {
+    reqwest::Body::wrap_stream(futures::stream::unfold(Some(from), move |from| {
+        moved.now();
+        next_of(from)
     }))
+}
+
+async fn next_of<R: Read>(from: Option<R>) -> Option<(Result<Vec<u8>>, Option<R>)> {
+    let mut from = from?;
+    let mut buf = vec![0u8; 128 * 1024];
+    match from.read(&mut buf) {
+        Ok(0) => None,
+        Ok(n) => {
+            buf.truncate(n);
+            Some((Ok(buf), Some(from)))
+        }
+        Err(e) => Some((Err(e), None)),
+    }
 }
 
 /// A file being read from a server. A line that breaks is taken up again
@@ -670,7 +759,7 @@ struct Download {
 impl Download {
     fn start(dav: &Dav, url: Url) -> Result<Self> {
         Ok(Self {
-            answer: dav.ask(0, || Ok(dav.request(Method::GET, url.clone())))?,
+            answer: dav.ask(|_| Ok(dav.request(Method::GET, url.clone())))?,
             dav: dav.clone(),
             url,
             chunk: Vec::new(),
@@ -683,7 +772,7 @@ impl Download {
     /// Go on from where it broke off.
     fn resume(&mut self) -> Result<()> {
         let (dav, url, at) = (&self.dav, &self.url, self.at);
-        let mut answer = dav.ask(0, || {
+        let mut answer = dav.ask(|_| {
             Ok(dav
                 .request(Method::GET, url.clone())
                 .header(RANGE, format!("bytes={at}-")))
@@ -696,7 +785,11 @@ impl Download {
         };
         while skip > 0 {
             let Some(chunk) = dav.next(&mut answer)? else {
-                return Err(ErrorKind::UnexpectedEof.into());
+                return Err(refused(
+                    ErrorKind::NotConnected,
+                    "backup_gone",
+                    "the file is shorter than it was",
+                ));
             };
             let chunk = chunk.as_ref();
             let n = (chunk.len() as u64).min(skip);
@@ -722,10 +815,12 @@ impl Read for Download {
                     self.used = 0;
                     self.at += self.chunk.len() as u64;
                 }
-                Err(e) if self.broken == TRIES => return Err(e),
+                Err(e) if self.broken == TRIES || e.kind() == ErrorKind::Interrupted => {
+                    return Err(e);
+                }
                 Err(_) => {
                     self.broken += 1;
-                    std::thread::sleep(pause(self.broken));
+                    self.dav.pause(self.broken)?;
                     self.resume()?;
                 }
             }
@@ -737,12 +832,50 @@ impl Read for Download {
     }
 }
 
+/// A server's list of what is in a folder, for a test to look at.
+#[cfg(test)]
+pub fn read_list(text: &[u8], base: &Url) -> Result<Vec<(String, bool, Option<u64>)>> {
+    let all = in_order(entries(text, base)?, &segments(base))?;
+    let items = all.into_iter().skip(1);
+    Ok(items
+        .map(|mut e| (e.path.pop().unwrap_or_default(), e.dir, e.size))
+        .collect())
+}
+
 /// One file or folder in a server's answer.
 #[derive(Debug, Default, PartialEq)]
 struct Entry {
     path: Vec<String>,
     dir: bool,
-    size: u64,
+    size: Option<u64>,
+    /// How much may be written there.
+    room: Option<u64>,
+    /// What became of the question about this one, if that was said.
+    status: Option<u16>,
+}
+
+/// What was asked about first, and then what is in it. An error if it is not
+/// among them: then they are not what they are taken for. (A server may know
+/// itself by another path than the one it is reached by.)
+fn in_order(mut all: Vec<Entry>, asked: &[String]) -> Result<Vec<Entry>> {
+    all.sort_by_key(|entry| entry.path.len());
+    let first = all.first().map(|entry| entry.path.clone());
+    if let Some(itself) = first {
+        let same = |a: Option<&String>, b: Option<&String>| {
+            a.map(|a| a.to_lowercase()) == b.map(|b| b.to_lowercase())
+        };
+        let alone = all.len() == 1;
+        let inside =
+            |entry: &Entry| entry.path.len() == itself.len() + 1 && entry.path.starts_with(&itself);
+        if all[1..].iter().all(inside) && (!alone || same(itself.last(), asked.last())) {
+            return Ok(all);
+        }
+    }
+    Err(refused(
+        ErrorKind::Unsupported,
+        "backup_address",
+        "the list is of something else",
+    ))
 }
 
 /// Read what a server answered to a question about a folder.
@@ -758,17 +891,22 @@ fn entries(text: &[u8], base: &Url) -> Result<Vec<Entry>> {
     let mut reader = quick_xml::Reader::from_reader(text);
     let (mut all, mut buf) = (Vec::new(), Vec::new());
     let mut now: Option<Entry> = None;
+    // What is said in one `propstat`, which holds only if its status does.
+    let mut part: Option<Entry> = None;
+    let mut whole = false;
     let mut said = String::new();
     loop {
         // Whatever prefix a server gives its names.
         match reader.read_event_into(&mut buf).map_err(|e| wrong(&e))? {
-            Event::Eof => return Ok(all),
+            Event::Eof if whole => return Ok(all),
+            Event::Eof => return Err(wrong(&"it breaks off")),
             Event::Start(tag) | Event::Empty(tag) => {
                 match tag.local_name().as_ref() {
                     b"response" => now = Some(Entry::default()),
+                    b"propstat" => part = Some(Entry::default()),
                     b"collection" => {
-                        if let Some(entry) = &mut now {
-                            entry.dir = true;
+                        if let Some(part) = &mut part {
+                            part.dir = true;
                         }
                     }
                     _ => {}
@@ -790,17 +928,29 @@ fn entries(text: &[u8], base: &Url) -> Result<Vec<Entry>> {
                 };
             }
             Event::End(tag) => {
-                if let Some(entry) = &mut now {
-                    match tag.local_name().as_ref() {
-                        b"href" if entry.path.is_empty() => {
-                            if let Ok(url) = base.join(said.trim()) {
-                                entry.path = segments(&url);
-                            }
+                let text = said.trim();
+                let status = || text.split(' ').nth(1)?.parse::<u16>().ok();
+                match (tag.local_name().as_ref(), &mut now, &mut part) {
+                    (b"multistatus", ..) => whole = true,
+                    (b"getcontentlength", _, Some(part)) => part.size = text.parse().ok(),
+                    (b"quota-available-bytes", _, Some(part)) => part.room = text.parse().ok(),
+                    (b"status", _, Some(part)) => part.status = status(),
+                    (b"status", Some(entry), None) => entry.status = status(),
+                    (b"href", Some(entry), None) if entry.path.is_empty() => {
+                        if let Ok(url) = base.join(text) {
+                            entry.path = segments(&url);
                         }
-                        b"getcontentlength" => entry.size = said.trim().parse().unwrap_or(0),
-                        b"response" => all.extend(now.take()),
-                        _ => {}
                     }
+                    (b"propstat", Some(entry), Some(said)) => {
+                        if said.status.is_none_or(|s| (200..300).contains(&s)) {
+                            entry.dir |= said.dir;
+                            entry.size = entry.size.or(said.size);
+                            entry.room = entry.room.or(said.room);
+                        }
+                        part = None;
+                    }
+                    (b"response", ..) => all.extend(now.take()),
+                    _ => {}
                 }
                 said.clear();
             }

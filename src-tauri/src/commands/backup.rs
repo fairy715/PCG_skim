@@ -208,12 +208,9 @@ fn on_nas(address: &str, user: &str, password: &str) -> Result<Place> {
     let url = backup::address(address)
         .ok_or_else(|| SkimError::other("backup_address", "this is no https address"))?;
     let runtime = tokio::runtime::Handle::current();
-    Ok(Place::Dav(backup::Dav::new(
-        url,
-        user.trim(),
-        password,
-        runtime,
-    )?))
+    let stop = || JOB.running.load(Ordering::Relaxed) && JOB.stop.load(Ordering::Relaxed);
+    let nas = backup::Dav::new(url, user.trim(), password, runtime, stop)?;
+    Ok(Place::Dav(nas))
 }
 
 /// The place that is in the settings.
@@ -588,10 +585,6 @@ pub async fn restore_backup(
         let _ = crate::secrets::delete(&crate::secrets::mail_key(id));
         let _ = crate::secrets::delete(&crate::directory::password_key(id));
     }
-    if let (true, Some(password)) = (staged.goes_on, root.password()) {
-        // Without it the next backup asks, which is no reason to stop here.
-        let _ = crate::secrets::set(backup::PASSWORD, password);
-    }
     // Nothing is to go out, or come in, on the way: it would be in the
     // mailbox that is set aside.
     crate::mail::pst_import::pause_all().await;
@@ -620,6 +613,10 @@ pub async fn restore_backup(
         backup::call_off(&state.data_dir);
         crate::mail::spawn_all(&app).await?;
         return Err(e);
+    }
+    if let (true, Some(password)) = (staged.goes_on, root.password()) {
+        // Without it the next backup asks, which is no reason to stop here.
+        let _ = crate::secrets::set(backup::PASSWORD, password);
     }
     app.restart()
 }

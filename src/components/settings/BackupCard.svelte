@@ -23,16 +23,16 @@
   // helps.
   const signIn = $derived(asked || (nas && s?.error === "backup_login" && !s.running));
 
-  async function act(what: () => Promise<unknown>) {
+  async function act(what: () => Promise<unknown>, onNas = nas) {
     error = "";
     try {
       await what();
     } catch (e) {
-      error = backupError(e);
+      error = backupError(e, false, onNas);
     }
     await backup.refresh();
     // One that is, is said once, and for as long as it holds.
-    if (error === backupErrorText(backup.status?.error ?? "")) error = "";
+    if (error === backupErrorText(backup.status?.error ?? "", nas)) error = "";
   }
 </script>
 
@@ -68,7 +68,7 @@
           <button class="ghost" onclick={() => void act(api.backupNow)}>{t("backup.now")}</button>
         {/if}
       {:else}
-        <button class="ghost" onclick={() => void act(() => api.chooseBackupFolder())}>{t("backup.choose")}</button>
+        <button class="ghost" onclick={() => void act(() => api.chooseBackupFolder(), false)}>{t("backup.choose")}</button>
         {#if !signIn}
           <button class="ghost" onclick={() => (asked = true)}>{t("backup.nas")}</button>
         {/if}
@@ -79,7 +79,7 @@
     <div class="warn">{t("backup.same_disk")}</div>
   {/if}
   {#if error || (s?.dir && s.error && !s.running)}
-    <div class="warn" role="alert">{error || backupErrorText(s?.error ?? "")}</div>
+    <div class="warn" role="alert">{error || backupErrorText(s?.error ?? "", nas)}</div>
   {/if}
   {#if signIn && !s?.restoring}
     <NasForm
@@ -89,7 +89,7 @@
         act(async () => {
           await api.chooseBackupFolder(to);
           asked = false;
-        })}
+        }, true)}
       cancel={asked ? () => {
           asked = false;
           error = "";
@@ -98,7 +98,7 @@
   {/if}
   <div class="more">
     {#if s?.dir && !s.restoring}
-      <button class="link" onclick={() => void act(() => api.chooseBackupFolder())}>{t("backup.change")}</button>
+      <button class="link" onclick={() => void act(() => api.chooseBackupFolder(), false)}>{t("backup.change")}</button>
       {#if !signIn}
         <button class="link" onclick={() => (asked = true)}>{t(nas ? "backup.nas_change" : "backup.nas_move")}</button>
       {/if}

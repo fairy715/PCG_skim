@@ -20,8 +20,11 @@
   let looking = $state(false);
   let begun = $state(false);
   let asked = $state(false);
-  // Where this computer's own go, nothing has to be asked.
-  const here = $derived(isNas(backup.status?.dir));
+  // Where this computer's own go, nothing has to be asked. Unless it is
+  // another one that is wanted.
+  const own = $derived(isNas(backup.status?.dir));
+  let elsewhere = $state(false);
+  const here = $derived(own && !elsewhere);
   const busy = $derived(begun || !!backup.status?.restoring);
   let error = $state("");
 
@@ -45,7 +48,7 @@
       choose(0);
       if (found) asked = false;
     } catch (e) {
-      error = backupError(e, true);
+      error = backupError(e, true, !!nas || here);
     } finally {
       looking = false;
     }
@@ -79,7 +82,12 @@
     <button class="link" disabled={looking} onclick={() => void look()}>
       {looking ? t("backup.looking") : label}
     </button>
-    {#if !here && !looking}
+    {#if here && !looking}
+      <button class="link" onclick={() => {
+          elsewhere = true;
+          error = "";
+        }}>{t("backup.restore_elsewhere")}</button>
+    {:else if !looking}
       <button class="link" onclick={() => (asked = true)}>{t("backup.restore_nas")}</button>
     {/if}
   {:else}

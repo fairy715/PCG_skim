@@ -520,20 +520,24 @@ const BACKUP_ERRORS = [
   "login", "address", "certificate",
 ];
 
+/** Those that read differently where there is no disk to look at. */
+const NAS_ERRORS = ["gone", "other", "denied", "io"];
+
 /** Why a backup or a restore failed, in the user's words. */
-export function backupErrorText(code: string): string {
+export function backupErrorText(code: string, nas = false): string {
   const known = code.replace(/^backup_/, "");
+  if (nas && NAS_ERRORS.includes(known)) return t(`backup.error_nas_${known}`);
   return t(BACKUP_ERRORS.includes(known) ? `backup.error_${known}` : "backup.error_io");
 }
 
 /** The same for a failure just caught; nothing when the user stopped it.
  *  `restoring`: nothing is written to the folder then, nor tried again. */
-export function backupError(e: unknown, restoring = false): string {
+export function backupError(e: unknown, restoring = false, nas = false): string {
   const code = errorCode(e);
   if (code === "backup_stopped") return "";
-  const text = backupErrorText(code);
+  const text = backupErrorText(code, nas);
   if (!restoring) return text;
-  if (text === t("backup.error_io")) return t("backup.error_restore");
+  if (text === t("backup.error_io") || text === t("backup.error_nas_io")) return t("backup.error_restore");
   return code === "backup_denied" ? t("backup.error_read") : text;
 }
 

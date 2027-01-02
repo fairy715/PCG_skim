@@ -44,7 +44,18 @@ pub struct Found {
 /// one up to two levels above it.
 pub fn find(picked: &Place) -> Result<Vec<Found>> {
     fn here(dir: &Place) -> Option<Found> {
-        let m = read_marker(dir)?;
+        let name = dir.name()?;
+        let m = read_marker(dir).or_else(|| {
+            // Without it the backups are as good. The name says whose.
+            let (computer, user) = name.strip_prefix(FOLDER)?.split_once('_')?;
+            Some(Marker {
+                format: FORMAT,
+                computer: computer.to_string(),
+                user: user.to_string(),
+                accounts: Vec::new(),
+                times: Vec::new(),
+            })
+        })?;
         let times = snapshots_in(dir).ok()?;
         (!times.is_empty()).then(|| Found {
             path: dir.shown(),
@@ -232,8 +243,9 @@ fn gather(
                 // and did not come along.
                 crate::mail::attachment_files::mark_from_internet(&to);
             }
-        } else if root.has(MARKER).is_err() {
-            return Err(SkimError::other("backup_gone", "the folder is gone"));
+        } else if let Err(e) = root.has(SNAPSHOTS) {
+            // It is not this one file.
+            return Err(outside(e));
         } else {
             let _ = std::fs::remove_file(&to);
             result.missing += 1;

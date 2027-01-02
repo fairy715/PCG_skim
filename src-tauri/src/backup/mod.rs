@@ -291,14 +291,17 @@ fn blob(name: &str) -> String {
     format!("{BLOBS}/{}/{name}", name.get(..2).unwrap_or("00"))
 }
 
-/// The names of the pieces that are there, and how long each is.
-fn blobs_in(root: &Place) -> std::io::Result<HashMap<String, u64>> {
+/// The names of the pieces that are there, and how long each is, as far as
+/// that is known.
+fn blobs_in(root: &Place) -> std::io::Result<HashMap<String, Option<u64>>> {
     let mut names = HashMap::new();
     let top = match root.list(BLOBS) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(names),
         top => top?,
     };
-    for dir in top.iter().filter(|item| item.dir) {
+    // Not what a server keeps there for itself.
+    let ours = |name: &str| name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    for dir in top.iter().filter(|item| item.dir && ours(&item.name)) {
         let inside = root.list(&format!("{BLOBS}/{}", dir.name))?;
         names.extend(inside.into_iter().map(|item| (item.name, item.size)));
     }
@@ -435,6 +438,10 @@ fn latest_time() -> i64 {
 /// read, nor while some of `expected` are not there. The one just `made`
 /// stays, whatever the clock says of it.
 fn tidy(root: &Place, made: Option<i64>, expected: &[i64]) -> Result<()> {
+    // It says what should be there.
+    if read_marker(root).is_none() && root.has(MARKER).is_ok() {
+        return Err(SkimError::other("backup_io", "the marker cannot be read"));
+    }
     let times = snapshots_in(root).map_err(outside)?;
     // A listing that came back empty is a line that broke, not a folder
     // without backups.
@@ -459,7 +466,7 @@ fn tidy(root: &Place, made: Option<i64>, expected: &[i64]) -> Result<()> {
             }
             // It can never be gone back to, and is not to stand in the place
             // of one that can.
-            Err(e) if e.code() == "backup_damaged" => gone.push(*at),
+            Err(e) if e.code() == "backup_damaged" && is_damaged(root, *at) => gone.push(*at),
             // A disk that fails at this one file says what it says of a drive
             // that is gone.
             Err(e) if root.has(MARKER).is_err() => return Err(e),
@@ -528,6 +535,49 @@ fn tidy(root: &Place, made: Option<i64>, expected: &[i64]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a list that did not read is what lies there, and not what
+/// something on the way said in its place: as long as it is said to be, and
+/// the same again.
+fn is_damaged(root: &Place, at: i64) -> bool {
+    let name = format!("{at}{ENDING}");
+    let size = root
+        .list(SNAPSHOTS)
+        .ok()
+        .and_then(|all| all.into_iter().find(|item| item.name == name)?.size);
+    let read = || hash_of(root.open(&snapshot(at))?);
+    size.is_some()
+        && read().ok().is_some_and(|(_, long)| Some(long) == size)
+        && read_manifest(root, at).is_err_and(|e| e.code() == "backup_damaged")
+}
+
+/// Whether a piece is what its name says. An error when that cannot be told:
+/// what came is not as long as what is there, or not the same twice.
+fn is_good(root: &Place, name: &str, size: u64) -> std::io::Result<bool> {
+    let hash = name.strip_suffix(".z").unwrap_or(name);
+    let read = || -> std::io::Result<(bool, String, u64)> {
+        let mut file = root.open(&blob(name))?;
+        if !name.ends_with(".z") {
+            let (is, long) = hash_of(file)?;
+            return Ok((is == hash, is, long));
+        }
+        let mut packed = Vec::new();
+        file.by_ref()
+            .take(4 * BLOCK as u64)
+            .read_to_end(&mut packed)?;
+        let good = inflate(&packed[..]).is_ok_and(|block| hex(&Sha256::digest(block)) == hash);
+        Ok((good, hex(&Sha256::digest(&packed)), packed.len() as u64))
+    };
+    let (good, what, long) = read()?;
+    if good {
+        return Ok(true);
+    }
+    let (again, same, _) = read()?;
+    if again || same != what || long != size {
+        return Err(std::io::Error::other("it does not read the same way"));
+    }
+    Ok(false)
+}
+
 /// Remove what a backup that was cut short left half-written.
 fn sweep_parts(root: &Place) {
     for item in root.list(BLOBS).into_iter().flatten() {
@@ -557,26 +607,13 @@ fn look_over_on(
         let todays =
             u32::from_str_radix(hash.get(..4).unwrap_or(""), 16).is_ok_and(|n| n % ROUNDS == day);
         // One of no length is what a power cut leaves of a file.
-        if *size == 0 && name.ends_with(".z") {
-            bad.push(name.clone());
-        }
-        if !todays || *size == 0 {
+        if !todays && !(*size == 0 && name.ends_with(".z")) {
             continue;
         }
         if watch.stopped() {
             return Err(stopped());
         }
-        let good = root.open(&blob(name)).and_then(|file| {
-            if name.ends_with(".z") {
-                match inflate(std::io::BufReader::new(file)) {
-                    Ok(block) => Ok(hex(&Sha256::digest(block)) == hash),
-                    Err(e) if is_rubbish(&e) => Ok(false),
-                    Err(e) => Err(e),
-                }
-            } else {
-                Ok(hash_of(file)?.0 == hash)
-            }
-        });
+        let good = is_good(root, name, *size);
         match good {
             Ok(true) => {}
             Ok(false) => bad.push(name.clone()),
@@ -860,7 +897,20 @@ pub fn begin(picked: &Place) -> Result<()> {
 /// [`begin`] has been.
 pub fn run(data_dir: &Path, picked: &Place, watch: &dyn Watch) -> Result<Done> {
     let root = folder_in(picked);
-    if let Err(e) = root.has(MARKER) {
+    let marked = match root.has(MARKER) {
+        // A server may lose it where a disk would not, and it cannot be that of
+        // another computer: it has an address, and not a letter.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(root, Place::Dav(_))
+                && root.has(SNAPSHOTS).is_ok() =>
+        {
+            begin(picked)?;
+            root.has(MARKER)
+        }
+        marked => marked,
+    };
+    if let Err(e) = marked {
         // The place is there, and the folder is not.
         return Err(
             if e.kind() == std::io::ErrorKind::NotFound && picked.reach().is_ok() {
@@ -871,7 +921,9 @@ pub fn run(data_dir: &Path, picked: &Place, watch: &dyn Watch) -> Result<Done> {
         );
     }
     let result = fill(data_dir, &root, watch);
-    if result.as_ref().is_err_and(|e| e.code() == "backup_full") {
+    // (Not every server says so when it is that.)
+    let full = |e: &SkimError| matches!(e.code(), "backup_full" | "backup_io");
+    if result.as_ref().is_err_and(full) {
         // What today's would have been is of no use, and there may be older
         // ones to go.
         let expected = expected_in(&root);
@@ -922,7 +974,12 @@ fn fill(data_dir: &Path, root: &Place, watch: &dyn Watch) -> Result<Done> {
     let total = db_size + files.iter().map(|f| f.1).sum::<u64>();
     let mut done = 0u64;
     watch.at(0, total);
-    let mut there = blobs_in(root).map_err(outside)?;
+    // One whose length is not known is written again, and not relied on.
+    let mut there: HashMap<String, u64> = blobs_in(root)
+        .map_err(outside)?
+        .into_iter()
+        .filter_map(|(name, size)| Some((name, size?)))
+        .collect();
     look_over(root, &mut there, watch)?;
     // A file that has not changed since is not read again.
     let times = snapshots_in(root).map_err(outside)?;

@@ -86,6 +86,12 @@ export interface ContactImportReport {
  *  That is the backend's alone — it never takes it back, and it is not sent. */
 const saved = (draft: Draft): Draft => ({ ...draft, quote: undefined });
 
+let trashInView = () => true;
+/** How to tell whether the trash is what is being looked at. */
+export function setTrashInView(tell: () => boolean) {
+  trashInView = tell;
+}
+
 export const api = {
   // address book
   listContacts: () => invoke<Contact[]>("list_contacts"),
@@ -199,7 +205,10 @@ export const api = {
   setStarred: (messageIds: number[], starred: boolean) =>
     invoke<void>("set_starred", { messageIds, starred }),
   archiveMessages: (messageIds: number[]) => invoke<void>("archive_messages", { messageIds }),
-  deleteMessages: (messageIds: number[]) => invoke<void>("delete_messages", { messageIds }),
+  /** To the trash; from the trash, for good. What is there already is left
+   *  alone when the view is another. */
+  deleteMessages: (messageIds: number[]) =>
+    invoke<void>("delete_messages", { messageIds, inTrash: trashInView() }),
   reportSpam: (messageIds: number[]) => invoke<void>("report_spam", { messageIds }),
   /** Folders these messages can be filed into (their own account's, minus the
    *  ones they already sit in and the roles that aren't real destinations). */
@@ -325,6 +334,8 @@ export const api = {
   listDraftAttachments: (draftId: number) =>
     invoke<DraftAttachment[]>("list_draft_attachments", { draftId }),
   /** What a forward could not take along; null when it has everything. */
+  /** Bytes of the pictures in the text and in the quote. */
+  draftPicturesSize: (draftId: number) => invoke<number>("draft_pictures_size", { draftId }),
   draftLeftOut: (draftId: number) =>
     invoke<{ original: boolean; files: string[] } | null>("draft_left_out", { draftId }),
   removeDraftAttachment: (attachmentId: number) =>

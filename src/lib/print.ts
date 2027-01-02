@@ -69,12 +69,13 @@ export function printDocument(
   table { max-width: 100%; }
   a { color: #0645ad; }
   blockquote { margin: 6pt 0 6pt 2pt; padding-left: 10pt; border-left: 2px solid #bbb; color: #444; }
+  .mail { overflow: clip; }
   pre.skim-plain { white-space: pre-wrap; font: inherit; margin: 0; }
 </style></head><body>
 <h1>${escape(message.subject)}</h1>
 <table class="head">${header}</table>
 <hr>
-${bodyHtml}
+<div class="mail">${bodyHtml}</div>
 </body></html>`;
 }
 

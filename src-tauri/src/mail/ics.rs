@@ -7,6 +7,7 @@
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
+use std::collections::HashMap;
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,11 +183,87 @@ enum IcsTime {
     Timed(i64),
 }
 
+/// Zones a file describes itself, and how many seconds they are ahead of UTC.
+/// Only those that are so all year.
+type Zones = HashMap<String, i64>;
+
+fn zones_of(lines: &[String]) -> Zones {
+    let mut zones = Zones::new();
+    let (mut name, mut offsets, mut inside) = (None, Vec::new(), false);
+    for prop in lines.iter().filter_map(|line| parse_content_line(line)) {
+        let value = prop.value.trim();
+        match (prop.name.as_str(), inside) {
+            ("BEGIN", _) if value.eq_ignore_ascii_case("VTIMEZONE") => {
+                (name, offsets, inside) = (None, Vec::new(), true);
+            }
+            ("END", true) if value.eq_ignore_ascii_case("VTIMEZONE") => {
+                inside = false;
+                offsets.sort_unstable();
+                offsets.dedup();
+                if let (Some(name), [Some(offset)]) = (name.take(), &offsets[..]) {
+                    zones.insert(name, *offset);
+                }
+            }
+            ("TZID", true) => name = Some(value.trim_matches('"').to_string()),
+            ("TZOFFSETTO", true) => offsets.push(utc_offset(value)),
+            _ => {}
+        }
+    }
+    zones
+}
+
+/// `+0800`, `-033000`.
+fn utc_offset(value: &str) -> Option<i64> {
+    let (sign, digits) = match value.split_at_checked(1)? {
+        ("-", rest) => (-1, rest),
+        ("+", rest) => (1, rest),
+        _ => return None,
+    };
+    let part = |at: usize| digits.get(at..at + 2)?.parse::<i64>().ok();
+    Some(sign * (part(0)? * 3600 + part(2)? * 60 + part(4).unwrap_or(0)))
+}
+
+/// What the rest of the world calls a zone of Windows, which Outlook writes.
+fn iana_name(windows: &str) -> Option<&'static str> {
+    Some(match windows {
+        "Taipei Standard Time" => "Asia/Taipei",
+        "SE Asia Standard Time" => "Asia/Jakarta",
+        "China Standard Time" => "Asia/Shanghai",
+        "Singapore Standard Time" => "Asia/Singapore",
+        "Tokyo Standard Time" => "Asia/Tokyo",
+        "Korea Standard Time" => "Asia/Seoul",
+        "India Standard Time" => "Asia/Kolkata",
+        "Bangladesh Standard Time" => "Asia/Dhaka",
+        "Myanmar Standard Time" => "Asia/Yangon",
+        "Sri Lanka Standard Time" => "Asia/Colombo",
+        "Pakistan Standard Time" => "Asia/Karachi",
+        "Arabian Standard Time" => "Asia/Dubai",
+        "Turkey Standard Time" => "Europe/Istanbul",
+        "Russian Standard Time" => "Europe/Moscow",
+        "W. Europe Standard Time" => "Europe/Berlin",
+        "Central Europe Standard Time" => "Europe/Budapest",
+        "Central European Standard Time" => "Europe/Warsaw",
+        "Romance Standard Time" => "Europe/Paris",
+        "GMT Standard Time" => "Europe/London",
+        "Eastern Standard Time" => "America/New_York",
+        "Central Standard Time" => "America/Chicago",
+        "Mountain Standard Time" => "America/Denver",
+        "Pacific Standard Time" => "America/Los_Angeles",
+        "E. South America Standard Time" => "America/Sao_Paulo",
+        "AUS Eastern Standard Time" => "Australia/Sydney",
+        "E. Australia Standard Time" => "Australia/Brisbane",
+        "New Zealand Standard Time" => "Pacific/Auckland",
+        "UTC" => "Etc/UTC",
+        _ => return None,
+    })
+}
+
 /// DTSTART/DTEND value forms: `...Z` (UTC), `TZID=<iana>` (wall time in that
-/// zone), bare DATE (all-day), floating (treated as user-local). Non-IANA
-/// TZIDs (Outlook Windows names) fall back to user-local wall time so the
+/// zone), bare DATE (all-day), floating (treated as user-local). The names
+/// Windows has for its zones are known here; of any other the file itself says
+/// how far it is from UTC. Failing that it is user-local wall time, so that the
 /// card still renders.
-fn parse_dt(prop: &Prop) -> Option<IcsTime> {
+fn parse_dt(prop: &Prop, zones: &Zones) -> Option<IcsTime> {
     let v = prop.value.trim();
     if prop.param("VALUE") == Some("DATE")
         || (v.len() == 8 && v.chars().all(|c| c.is_ascii_digit()))
@@ -201,12 +278,16 @@ fn parse_dt(prop: &Prop) -> Option<IcsTime> {
     }
     let ndt = NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S").ok()?;
     if let Some(tzid) = prop.param("TZID") {
-        if let Ok(tz) = Tz::from_str(tzid) {
+        let tzid = tzid.trim().trim_matches('"');
+        if let Ok(tz) = Tz::from_str(iana_name(tzid).unwrap_or(tzid)) {
             let ts = tz
                 .from_local_datetime(&ndt)
                 .earliest()
                 .map(|dt| dt.timestamp())?;
             return Some(IcsTime::Timed(ts));
+        }
+        if let Some(offset) = zones.get(tzid) {
+            return Some(IcsTime::Timed(ndt.and_utc().timestamp() - offset));
         }
     }
     // Floating or unknown TZID: interpret as user-local wall time.
@@ -255,7 +336,10 @@ fn parse_duration_secs(v: &str) -> Option<i64> {
 
 fn mailto(value: &str) -> Option<String> {
     let v = value.trim();
-    let addr = if v.len() >= 7 && v[..7].eq_ignore_ascii_case("mailto:") {
+    let addr = if v
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
+    {
         &v[7..]
     } else {
         v
@@ -276,8 +360,10 @@ pub fn parse_invite(bytes: &[u8]) -> Option<ParsedInvite> {
     let mut seen_event = false;
     let mut in_first_event = false;
 
-    for line in unfold(&text) {
-        let Some(prop) = parse_content_line(&line) else {
+    let lines = unfold(&text);
+    let zones = zones_of(&lines);
+    for line in &lines {
+        let Some(prop) = parse_content_line(line) else {
             continue;
         };
         match prop.name.as_str() {
@@ -338,8 +424,8 @@ pub fn parse_invite(bytes: &[u8]) -> Option<ParsedInvite> {
         })
         .collect();
 
-    let start = find("DTSTART").and_then(parse_dt);
-    let end = find("DTEND").and_then(parse_dt);
+    let start = find("DTSTART").and_then(|p| parse_dt(p, &zones));
+    let end = find("DTEND").and_then(|p| parse_dt(p, &zones));
 
     let mut starts_at = None;
     let mut ends_at = None;

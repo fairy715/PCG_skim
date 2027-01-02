@@ -12,6 +12,8 @@ function fold(ch: string): string {
 }
 
 const WORD = /[\p{L}\p{N}]/u;
+/** Written without spaces: every character is a word (see `db::fts`). */
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Bopomofo}]/u;
 
 /** Split `text` into parts, marking every word prefix that matches a term of
  *  `query` — the same rule the search matched by (start of a word, case and
@@ -31,7 +33,7 @@ export function highlight(text: string, query: string): Part[] {
   let plain = "";
   let i = 0;
   while (i < chars.length) {
-    const atWordStart = i === 0 || !WORD.test(chars[i - 1]);
+    const atWordStart = i === 0 || !WORD.test(chars[i - 1]) || CJK.test(chars[i - 1]) || CJK.test(chars[i]);
     const term = atWordStart
       ? terms.find((t) => t.every((c, k) => folded[i + k] === c))
       : undefined;

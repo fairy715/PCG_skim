@@ -519,6 +519,8 @@ const MAX_QUOTE_HTML_BYTES: usize = 1024 * 1024;
 
 /// A received message as a reply or forward quotes it with its formatting.
 struct RichQuote {
+    /// The content ids its pictures had in the original.
+    of: std::collections::HashSet<String>,
     /// The original's HTML, cleaned; its pictures are `cid:` + the content
     /// id of one of `images`.
     html: String,
@@ -590,10 +592,51 @@ fn rich_quote(
         return Ok(None);
     }
     images.retain(|image| quote.images.contains(&image.content_id));
+    renamed.retain(|_, id| quote.images.contains(id));
     Ok(Some(RichQuote {
+        of: renamed.into_keys().collect(),
         html: quote.html,
         images,
     }))
+}
+
+struct Picture {
+    name: String,
+    mime: String,
+    path: Option<String>,
+}
+
+/// The pictures an original shows in its text that are not in the quote: one
+/// of a kind few programs show, one that is not on the disk, or all of them
+/// where the original is quoted as text. A forward is to have them still.
+fn pictures_not_quoted(
+    conn: &rusqlite::Connection,
+    message_id: i64,
+    html: &str,
+    quote: Option<&RichQuote>,
+) -> rusqlite::Result<Vec<Picture>> {
+    let html = html.to_lowercase();
+    let quoted = quote.map(|q| q.of.clone()).unwrap_or_default();
+    let mut all = conn.prepare(
+        "SELECT lower(trim(content_id)), filename, mime_type, cache_path FROM attachments
+         WHERE message_id = ?1 AND content_id IS NOT NULL AND is_inline ORDER BY id",
+    )?;
+    let rows = all.query_map([message_id], |r| {
+        let (id, name, mime): (String, Option<String>, Option<String>) =
+            (r.get(0)?, r.get(1)?, r.get(2)?);
+        let picture = Picture {
+            name: name.unwrap_or_else(|| "image".into()),
+            mime: mime.unwrap_or_else(|| "application/octet-stream".into()),
+            path: r.get(3)?,
+        };
+        Ok((id, picture))
+    })?;
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(id, _)| !quoted.contains(id) && html.contains(&format!("cid:{id}")))
+        .map(|(_, picture)| picture)
+        .collect())
 }
 
 /// The draft a reply or forward starts from: recipients, subject, the quoted
@@ -735,6 +778,12 @@ fn build_reply_draft(
         Some(html) => rich_quote(conn, message_id, html)?,
         None => None,
     };
+    let lost = match html.as_deref() {
+        Some(html) if mode_for_db == "forward" => {
+            pictures_not_quoted(conn, message_id, html, rich.as_ref())?
+        }
+        _ => Vec::new(),
+    };
 
     // All of it or none: a reply must not come up without its original
     // because something failed halfway.
@@ -777,7 +826,7 @@ fn build_reply_draft(
     // Fork: a forward takes the original's files along — the order,
     // the drawing, the quote are usually the point of forwarding.
     if mode_for_db == "forward" {
-        let left_out = drafts::LeftOut {
+        let mut left_out = drafts::LeftOut {
             original: bodies::body_state(&tx, message_id)? == Some(0),
             files: draft_attachments::copy_from_message(
                 &tx,
@@ -786,6 +835,22 @@ fn build_reply_draft(
                 MAX_ATTACHMENT_BYTES,
             )?,
         };
+        for picture in lost {
+            let data = picture
+                .path
+                .filter(|p| {
+                    std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_ATTACHMENT_BYTES as u64)
+                })
+                .and_then(|path| std::fs::read(path).ok())
+                .filter(|data| !data.is_empty());
+            match data {
+                Some(data) => {
+                    let (name, mime) = (&picture.name, &picture.mime);
+                    draft_attachments::add(&tx, draft.id, name, mime, &data)?;
+                }
+                None => left_out.files.push(picture.name),
+            }
+        }
         if left_out != drafts::LeftOut::default() {
             drafts::set_left_out(&tx, draft.id, &left_out)?;
         }
@@ -818,6 +883,15 @@ fn draft_quote_for_display(
     let own = draft_attachments::inline_ids(conn, draft_id)?;
     let own: Vec<&str> = own.iter().map(String::as_str).collect();
     Ok(sanitize::quote_for_display(&quote.html, &own, draft_id))
+}
+
+/// The pictures in the text of a letter and in its quote, in bytes.
+#[tauri::command]
+pub async fn draft_pictures_size(state: State<'_, AppState>, draft_id: i64) -> Result<i64> {
+    state
+        .db
+        .call(move |conn| draft_attachments::inline_bytes(conn, draft_id))
+        .await
 }
 
 /// What this forward could not take along; `None` when it has everything.
@@ -894,6 +968,17 @@ pub async fn edit_draft(
             use rusqlite::OptionalExtension;
             if let Some(d) = drafts::find_by_origin(conn, message_id)? {
                 return Ok(Some(d));
+            }
+            // Somebody else's letter is no draft, and what would be made of it
+            // would go out to its recipients.
+            let in_drafts = conn
+                .prepare(
+                    "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.id = ?1 AND f.role = 'drafts'",
+                )?
+                .exists([message_id])?;
+            if !in_drafts {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
             }
             let header: Option<String> = conn
                 .query_row(
@@ -1950,9 +2035,14 @@ mod tests {
             assert_eq!(draft.body, SIGNED);
             assert!(draft.quote.is_some());
 
-            // The chips, and the attachment part of a send: the PDF alone.
+            // The chips, and the attachment part of a send: the PDF, and the
+            // drawing the quote cannot show. What is gone is named.
             let chips = draft_attachments::list(conn, draft.id)?;
-            assert_eq!(chips.len(), 1);
+            assert_eq!(chips.len(), 2);
+            assert_eq!(chips[1].filename, "drawing.png");
+            let left_out = drafts::left_out(conn, draft.id)?.expect("noted");
+            assert_eq!(left_out.files, ["gone.png"]);
+            draft_attachments::remove(conn, chips[1].id)?;
             assert_eq!(chips[0].filename, "PO 4411.pdf");
             assert_eq!(chips[0].content_id, None);
             assert_eq!(
@@ -2117,7 +2207,7 @@ mod tests {
             assert_eq!(super::draft_quote_for_display(conn, draft.id)?, None);
             // The quote's logo left with it; the forwarded file did not.
             assert!(draft_attachments::inline_ids(conn, draft.id)?.is_empty());
-            assert_eq!(draft_attachments::list(conn, draft.id)?.len(), 1);
+            assert_eq!(draft_attachments::list(conn, draft.id)?.len(), 2);
             Ok(())
         })
         .unwrap();
@@ -2595,5 +2685,118 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// A picture of the original that a forward cannot take into the
+    /// text is attached, or at least named as left out.
+    #[test]
+    fn a_forward_says_which_pictures_it_lost() {
+        let bmp: &[u8] = b"BM6\0\0\0\0\0\0\0rest";
+        let big = format!(
+            "<p>drawing</p><img src=\"cid:a@x\">{}",
+            "<p>0123456789</p>".repeat(70_000)
+        );
+        let mut silent = Vec::new();
+        for (name, html, bytes) in [
+            (
+                "a BMP",
+                "<p>drawing</p><img src=\"cid:a@x\">".to_string(),
+                bmp,
+            ),
+            (
+                "gone from the disk",
+                "<p>drawing</p><img src=\"cid:a@x\">".to_string(),
+                &b""[..],
+            ),
+            ("original over 1 MB", big, PIXEL),
+        ] {
+            let dir = scratch("lost");
+            let db = crate::db::Db::open_in_memory().unwrap();
+            db.with(|conn| {
+                let message = original(
+                    conn,
+                    &dir,
+                    Some(&html),
+                    Some("drawing"),
+                    &[("seam.bmp", Some("a@x"), bytes)],
+                );
+                let d = super::build_reply_draft(conn, message, "forward")?.expect("draft");
+                let inline = draft_attachments::load_inline(conn, d.id)?.len();
+                let files = draft_attachments::list(conn, d.id)?.len();
+                if inline + files == 0 && drafts::left_out(conn, d.id)?.is_none() {
+                    silent.push(format!(
+                        "{name}: quoted with formatting {}",
+                        d.quote.is_some()
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(silent.is_empty(), "{silent:#?}");
+    }
+
+    /// A letter with bold words, a picture and a quoted original, put
+    /// in Drafts on a POP3 account and opened again, is the same letter.
+    #[test]
+    fn a_saved_draft_opens_with_all_its_formatting() {
+        let dir = scratch("reopen");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(
+                conn,
+                &dir,
+                Some(OUTLOOK),
+                Some(OUTLOOK_TEXT),
+                &outlook_files(),
+            );
+            conn.execute("UPDATE accounts SET provider = 'pop3'", [])?;
+            let mut d = super::build_reply_draft(conn, message, "reply")?.expect("draft");
+            draft_attachments::add_inline(
+                conn,
+                d.id,
+                "s.png",
+                "image/png",
+                "shot@skim.local",
+                PIXEL,
+            )?;
+            d.body = "  see 中文".into();
+            d.body_html =
+                Some("  see <b>中文</b><img src=\"cid:shot@skim.local\" alt=\"\">".into());
+            drafts::update(conn, &d)?;
+            drafts::ensure_imap_message_id(conn, d.id, "skim-9@skim.local")?;
+            let account = crate::db::accounts::list(conn)?.remove(0);
+            let build = |conn: &rusqlite::Connection, d: &drafts::Draft| {
+                let refs = crate::mail::smtp::OutgoingRefs {
+                    quote: drafts::quote(conn, d.id).unwrap(),
+                    ..Default::default()
+                };
+                crate::mail::smtp::build_message(
+                    &account,
+                    d,
+                    &refs,
+                    &[],
+                    &draft_attachments::load_inline(conn, d.id).unwrap(),
+                    Some("skim-9@skim.local"),
+                    true,
+                )
+                .unwrap()
+            };
+            let raw = build(conn, &d);
+            crate::mail::local_store::save_draft(conn, &dir, &d, &raw).unwrap();
+            let row: i64 = conn.query_row("SELECT max(id) FROM messages", [], |r| r.get(0))?;
+            assert_ne!(row, message);
+            let again = drafts::find_by_origin(conn, row)?.expect("the same draft");
+            assert_eq!(
+                (again.id, &again.body, &again.body_html),
+                (d.id, &d.body, &d.body_html)
+            );
+            let images = |raw: &[u8]| String::from_utf8_lossy(raw).matches("Content-ID:").count();
+            assert_eq!((images(&raw), images(&build(conn, &again))), (2, 2));
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

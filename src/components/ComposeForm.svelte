@@ -353,10 +353,13 @@
   /** Pasted or dropped onto the body: pictures go into the text at the caret,
    *  anything else is attached as it always was. */
   function placeFiles(files: File[]): Promise<void> {
-    return (filing = filing.then(() => placeNow(files)).catch(notFiled));
+    // Where the caret is now: by the time a large picture is ready, the writer
+    // has gone on.
+    const spot = editor?.spot() ?? null;
+    return (filing = filing.then(() => placeNow(files, spot)).catch(notFiled));
   }
 
-  async function placeNow(files: File[]) {
+  async function placeNow(files: File[], spot: Range | null) {
     if (!draft) return;
     const others: File[] = [];
     for (const file of files) {
@@ -372,7 +375,7 @@
       try {
         const meta = await api.addDraftInlineImage(draft.id, image.name, Array.from(image.bytes));
         if (!meta.contentId) throw new Error("no content id");
-        editor?.insertImage(meta.contentId);
+        editor?.insertImage(meta.contentId, spot);
       } catch (e) {
         error = errorMessage(e);
       }
@@ -783,7 +786,10 @@
   const MOST_BYTES = 25 * 1024 * 1024;
   let tooBig = $state(0);
   /** What the files come to in a letter: a third more than on the disk. */
-  const lettersSize = () => attachments.reduce((sum, a) => sum + a.size, 0) * 1.37;
+  const lettersSize = async () => {
+    const pictures = draft ? await api.draftPicturesSize(draft.id).catch(() => 0) : 0;
+    return (attachments.reduce((sum, a) => sum + a.size, 0) + pictures) * 1.37;
+  };
 
   async function send(anyway = false) {
     // While the AI writes, what is there is half a letter.
@@ -804,8 +810,11 @@
       return;
     }
     missingAttachment = false;
-    if (!anyway && lettersSize() > MOST_BYTES) {
-      tooBig = lettersSize();
+    sending = true;
+    const size = anyway ? 0 : await lettersSize();
+    sending = false;
+    if (size > MOST_BYTES) {
+      tooBig = size;
       return;
     }
     tooBig = 0;

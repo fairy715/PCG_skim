@@ -1,7 +1,7 @@
 // Mail data store: the frontend's mirror of the Rust cache. Refreshed on
 // backend events, mutated optimistically by UI actions later.
 import { listen } from "@tauri-apps/api/event";
-import { api, errorCode, reportError, type ListFilter, type ListSort, type UnsentDraft, type WaitingSends } from "../api";
+import { api, setTrashInView, errorCode, reportError, type ListFilter, type ListSort, type UnsentDraft, type WaitingSends } from "../api";
 import { t } from "../i18n/index.svelte";
 import type { Account, Folder, SyncReason, SyncState, ThreadRow } from "../types";
 
@@ -451,7 +451,7 @@ function fetchPage(folderId: number, offset: number, limit = PAGE): Promise<Thre
 
 /** Deepest a refresh will re-read. A list scrolled thousands of rows down does
  *  not need all of them re-fetched every time a message arrives. */
-const MAX_REFRESH = 500;
+const MAX_REFRESH = 2000;
 
 async function refreshThreads() {
   const folderId = state.selectedFolderId;
@@ -473,7 +473,16 @@ async function refreshThreads() {
   const openAt = filter === "unread" ? state.threads.findIndex(isOpenRow) : -1;
   const open = openAt >= 0 ? state.threads[openAt] : null;
   const below = new Set(state.threads.slice(openAt + 1).map(rowKey));
-  const rows = await guard(() => fetchPage(folderId, 0, depth));
+  // The core hands out 200 rows a call at most.
+  const rows = await guard(async () => {
+    const all: ThreadRow[] = [];
+    while (all.length < depth) {
+      const some = await fetchPage(folderId, all.length, Math.min(200, depth - all.length));
+      all.push(...some);
+      if (some.length < 200) break;
+    }
+    return all;
+  });
   if (rows === null) return;
   // Switched folder or filter meanwhile: these rows are for the old view.
   if (state.selectedFolderId !== folderId || state.listFilter !== filter) return;
@@ -505,6 +514,7 @@ async function selectFolder(id: number) {
     const rows = await guard(() => fetchPage(id, 0));
     // A failed read must not leave the previous folder's mail under the new
     // folder's name — the list says "couldn't load" instead.
+    if (state.selectedFolderId !== id) return;
     if (rows === null) {
       state.threads = [];
       state.fetched = 0;
@@ -623,8 +633,9 @@ async function setListSort(sort: ListSort) {
   if (state.selectedFolderId !== null) {
     state.threadsLoading = true;
     try {
-      const rows = await guard(() => fetchPage(state.selectedFolderId!, 0));
-      if (rows !== null && state.listSort === sort) shown(rows);
+      const folderId = state.selectedFolderId;
+      const rows = await guard(() => fetchPage(folderId, 0));
+      if (rows !== null && state.listSort === sort && state.selectedFolderId === folderId) shown(rows);
     } finally {
       state.threadsLoading = false;
     }
@@ -716,6 +727,11 @@ export const mail = {
   get listRole(): string | null {
     return mail.selectedFolder?.role ?? state.windowRole;
   },
+  /** "Mark all read" knows what it is about: in the view of all mailboxes one
+   *  of the user's own folders is only the one of them. */
+  get canMarkFolderRead(): boolean {
+    return !isUnified() || !!mail.selectedFolder?.role;
+  },
 
   // What the keys and the buttons act on when nothing is ticked: one message
   // when one is open — grouping off, or picked out of a conversation — else
@@ -769,7 +785,14 @@ export const mail = {
    *  row stands for its conversation, in which another may be starred. */
   get highlightedFlags(): { isStarred: boolean; isRead: boolean } | null {
     const id = state.selectedMessageId;
-    if (id === null) return mail.selectedThread;
+    // Found by a search, it may not be among the rows that are loaded.
+    if (id === null)
+      return (
+        mail.selectedThread ??
+        (state.opened.length > 0
+          ? { isStarred: state.opened.some((m) => m.isStarred), isRead: state.opened.every((m) => m.isRead) }
+          : null)
+      );
     return (
       (state.groupThreads ? null : state.threads.find((t) => t.messageId === id)) ??
       state.opened.find((m) => m.id === id) ??
@@ -1193,3 +1216,5 @@ export const mail = {
     state.threads = state.threads.map((t) => (touched.has(rowKey(t)) ? { ...t, ...patch } : t));
   },
 };
+
+setTrashInView(() => mail.listRole === "trash");

@@ -10,3 +10,6 @@ pub mod mcp;
 pub mod pst;
 pub mod search;
 pub mod settings;
+
+#[cfg(test)]
+mod list_tests;

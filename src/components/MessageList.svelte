@@ -326,7 +326,7 @@
         {#if recapAvailable}
           <button class="recap-chip" onclick={openRecap}>✦ {t("ai.recap")}</button>
         {/if}
-        {#if unread > 0}
+        {#if unread > 0 && mail.canMarkFolderRead}
           <!-- The count is also the way to clear it: it is only there when
                there is something to mark. -->
           <button

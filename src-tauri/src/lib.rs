@@ -568,6 +568,7 @@ pub fn run() {
             commands::compose::add_draft_inline_image,
             commands::compose::list_draft_attachments,
             commands::compose::draft_left_out,
+            commands::compose::draft_pictures_size,
             commands::compose::remove_draft_attachment,
             commands::invites::rsvp_invite,
             commands::invites::open_invite_ics,

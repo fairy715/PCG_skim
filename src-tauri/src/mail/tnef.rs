@@ -357,6 +357,7 @@ fn as_letter(inner: &Tnef) -> TnefAttachment {
         to: Vec::new(),
         cc: Vec::new(),
         bcc: Vec::new(),
+        reply_to: None,
         is_read: true,
         is_starred: false,
         html: inner.html.clone(),
@@ -606,7 +607,7 @@ pub(crate) fn decode_page(bytes: &[u8], codepage: u32) -> String {
     text.into_owned()
 }
 
-fn encoding_for(codepage: u32) -> &'static encoding_rs::Encoding {
+pub(crate) fn encoding_for(codepage: u32) -> &'static encoding_rs::Encoding {
     use encoding_rs::*;
     match codepage {
         874 => WINDOWS_874,

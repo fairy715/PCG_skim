@@ -38,6 +38,7 @@ pub struct ExportMessage {
     pub to: Vec<Address>,
     pub cc: Vec<Address>,
     pub bcc: Vec<Address>,
+    pub reply_to: Option<String>,
     pub is_read: bool,
     pub is_starred: bool,
     pub html: Option<String>,
@@ -159,9 +160,12 @@ pub async fn export_account(
                     if a.data.is_none() {
                         a.data = a.path.as_deref().and_then(|p| std::fs::read(p).ok());
                     }
-                    if a.data.is_none() && !a.inline {
+                    if a.data.is_none() {
                         summary.missing += 1;
-                        stand_in(a);
+                        // The place of a picture in the text is seen to be empty.
+                        if !a.inline {
+                            stand_in(a);
+                        }
                     }
                 }
                 let raw = to_rfc822(&msg);
@@ -197,7 +201,7 @@ pub fn load_messages(
     let mut stmt = conn.prepare_cached(
         "SELECT m.date, m.message_id, m.in_reply_to, m.references_ids, m.subject,
                 m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.is_read, m.is_starred,
-                b.body_html, b.body_text, m.bcc_addrs
+                b.body_html, b.body_text, m.bcc_addrs, m.reply_to_addr
            FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id
           WHERE m.id = ?1",
     )?;
@@ -224,6 +228,7 @@ pub fn load_messages(
                 to: queries::addresses_from_json(r.get::<_, Option<String>>(7)?.as_deref()),
                 cc: queries::addresses_from_json(r.get::<_, Option<String>>(8)?.as_deref()),
                 bcc: queries::addresses_from_json(r.get::<_, Option<String>>(13)?.as_deref()),
+                reply_to: r.get(14)?,
                 is_read: r.get::<_, i64>(9)? != 0,
                 is_starred: r.get::<_, i64>(10)? != 0,
                 html: r.get(11)?,
@@ -272,6 +277,9 @@ pub fn to_rfc822(msg: &ExportMessage) -> Vec<u8> {
     if !msg.bcc.is_empty() {
         header(&mut h, "Bcc", &mailbox_list(&msg.bcc));
     }
+    if let Some(to) = msg.reply_to.as_deref().filter(|s| !s.trim().is_empty()) {
+        header(&mut h, "Reply-To", to.trim());
+    }
     header(
         &mut h,
         "Subject",
@@ -284,7 +292,12 @@ pub fn to_rfc822(msg: &ExportMessage) -> Vec<u8> {
         header(&mut h, "In-Reply-To", &angle(id));
     }
     if !msg.references.is_empty() {
-        let refs: Vec<String> = msg.references.iter().map(|r| angle(r)).collect();
+        let mut refs: Vec<String> = Vec::new();
+        for id in msg.references.iter().map(|r| angle(r)) {
+            if !refs.contains(&id) {
+                refs.push(id);
+            }
+        }
         header(&mut h, "References", &refs.join(" "));
     }
     // The flags as mbox readers (Thunderbird, mutt) know them.
@@ -320,24 +333,37 @@ pub fn to_rfc822(msg: &ExportMessage) -> Vec<u8> {
             .as_deref()
             .filter(|m| m.contains('/') && !m.contains(|c: char| c.is_control() || c == '"'))
             .unwrap_or("application/octet-stream");
-        let name = one_line(a.filename.as_deref().unwrap_or("attachment"));
+        // One without a name had none: a calendar next to the text, mostly.
+        let named = |key: &str| match a.filename.as_deref().map(one_line) {
+            Some(name) => param(key, &name),
+            None if a.inline => String::new(),
+            None => param(key, "attachment"),
+        };
+        // A letter in a letter must not be encoded (RFC 2046, 5.2.1): a mail
+        // program that keeps to that shows gibberish otherwise.
+        let letter = mime.eq_ignore_ascii_case("message/rfc822");
         let mut part = String::new();
-        part.push_str(&format!(
-            "Content-Type: {mime}; name=\"{}\"\n",
-            encode_word(&name).replace('"', "'")
-        ));
-        part.push_str("Content-Transfer-Encoding: base64\n");
+        part.push_str(&format!("Content-Type: {mime}{}\n", named("name")));
+        part.push_str(match letter {
+            true => "Content-Transfer-Encoding: 8bit\n",
+            false => "Content-Transfer-Encoding: base64\n",
+        });
         let disposition = if a.inline { "inline" } else { "attachment" };
         part.push_str(&format!(
-            "Content-Disposition: {disposition}; filename=\"{}\"\n",
-            encode_word(&name).replace('"', "'")
+            "Content-Disposition: {disposition}{}\n",
+            named("filename")
         ));
         if let Some(cid) = a.content_id.as_deref().filter(|c| !c.trim().is_empty()) {
             part.push_str(&format!("Content-ID: {}\n", angle(cid)));
         }
         part.push('\n');
         out.extend_from_slice(part.as_bytes());
-        out.extend_from_slice(base64_lines(a.data.as_deref().unwrap_or_default()).as_bytes());
+        let data = a.data.as_deref().unwrap_or_default();
+        if letter {
+            out.extend_from_slice(data);
+        } else {
+            out.extend_from_slice(base64_lines(data).as_bytes());
+        }
     }
     out.extend_from_slice(format!("\n--{boundary}--\n").as_bytes());
     out
@@ -409,10 +435,40 @@ fn one_line(value: &str) -> String {
     value.chars().filter(|c| !c.is_control()).collect()
 }
 
+/// A file name as a parameter of a header. Encoded words are for running text:
+/// split over several, a long Chinese name came back with gaps in it.
+fn param(key: &str, name: &str) -> String {
+    if name.is_ascii() && !name.contains(['"', '\\']) {
+        return format!("; {key}=\"{name}\"");
+    }
+    let mut value = String::new();
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+            value.push(b as char);
+        } else {
+            value.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!(";\n {key}*=UTF-8''{value}")
+}
+
 fn mailbox(a: &Address) -> String {
+    // Outlook knows people of its own company by name alone. Between the
+    // brackets the name is no address, but it is there; on its own it would be
+    // taken apart at the comma, or be nothing at all.
+    let nameless = a.name.as_deref().is_none_or(|n| n.trim().is_empty());
+    if nameless && !a.addr.contains('@') && !a.addr.trim().is_empty() {
+        let who = one_line(&a.addr).replace(['<', '>', '"', '\\'], "");
+        let shown = match who.is_ascii() {
+            true => format!("\"{who}\""),
+            false => encode_word(&who),
+        };
+        return format!("{shown} <{who}>");
+    }
     match a.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
         Some(name) if name.is_ascii() => {
-            format!("\"{}\" <{}>", name.replace(['"', '\\'], ""), a.addr)
+            let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{name}\" <{}>", a.addr)
         }
         Some(name) => format!("{} <{}>", encode_word(name), a.addr),
         None => a.addr.clone(),
@@ -510,11 +566,24 @@ fn safe_segment(name: &str) -> String {
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_end_matches('.').to_string();
-    if trimmed.is_empty() {
-        "Mail".into()
-    } else {
-        trimmed
+    // Long enough for any folder, and short enough for a path.
+    let cut: String = cleaned.trim().chars().take(100).collect();
+    let trimmed = cut.trim_end_matches(['.', ' ']);
+    // These are devices to Windows, with any ending.
+    let stem = trimmed.split('.').next().unwrap_or_default().trim_end();
+    let device = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|d| stem.eq_ignore_ascii_case(d))
+        || (stem.len() == 4
+            && stem.is_char_boundary(3)
+            && ["COM", "LPT"]
+                .iter()
+                .any(|d| stem[..3].eq_ignore_ascii_case(d))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    match trimmed {
+        "" => "Mail".into(),
+        name if device => format!("_{name}"),
+        name => name.to_string(),
     }
 }
 
@@ -566,6 +635,7 @@ mod tests {
                 name: None,
                 addr: "boss@example.com".into(),
             }],
+            reply_to: Some("office@example.com".into()),
             is_read: true,
             is_starred: true,
             html: Some("<p>您好</p>".into()),

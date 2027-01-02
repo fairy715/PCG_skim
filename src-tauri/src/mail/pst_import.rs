@@ -296,7 +296,12 @@ macro_rules! opened {
                         lost += 1;
                         None
                     }
-                    _ => None,
+                    Some(AttachmentData::Binary(_)) => None,
+                    // A link to a file elsewhere, or an object of Office.
+                    _ => {
+                        lost += 1;
+                        None
+                    }
                 };
                 lost += letter.as_ref().map_or(0, |l| l.lost);
                 attachments.push((attachment, letter));
@@ -439,6 +444,12 @@ impl Walk<'_> {
             return Ok(true);
         }
         let Some(table) = parent.hierarchy_table() else {
+            // Every folder has one: what cannot be read is a damaged one.
+            note(&format!(
+                "the list of folders in \"{}\" could not be read",
+                path.join("/")
+            ));
+            self.out.lost += 1;
             return Ok(true);
         };
         // Not `display_name()` below: it reads an old file's names as Latin-1,
@@ -455,6 +466,11 @@ impl Walk<'_> {
                 continue;
             }
             let Ok(folder) = self.source.folder(NodeId::from(id)) else {
+                note(&format!(
+                    "folder {id} in \"{}\" could not be read",
+                    path.join("/")
+                ));
+                self.out.lost += 1;
                 continue;
             };
             let name = text_of(folder.properties().get(PR_DISPLAY_NAME), ansi).unwrap_or_default();
@@ -758,6 +774,7 @@ fn attached_letter(letter: &Opened, title: Option<String>, room: &mut usize) -> 
         message_id: msg.message_id,
         in_reply_to: msg.in_reply_to,
         references: msg.references,
+        reply_to: msg.reply_to_addr,
         subject: msg.subject,
         from: Address {
             name: msg.from_name,
@@ -807,6 +824,12 @@ pub fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
            node_id    INTEGER NOT NULL,
            PRIMARY KEY (account_id, node_id)
+         ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS pst_known (
+           account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+           node_id    INTEGER NOT NULL,
+           mark       TEXT NOT NULL,
+           PRIMARY KEY (account_id, node_id, mark)
          ) WITHOUT ROWID;",
     )
 }
@@ -920,9 +943,12 @@ impl<'a> Footing<'a> {
 
 /// What an earlier import passed over is read again once the file is another:
 /// Outlook's repair tool writes a new one in its place.
-fn another_file(db: &Db, account_id: &str, path: &Path) -> Result<()> {
+///
+/// Says whether it is: two copies of one file share its identity, and go on
+/// giving the same numbers to other letters.
+fn another_file(db: &Db, account_id: &str, path: &Path) -> Result<bool> {
     let Ok(meta) = std::fs::metadata(path) else {
-        return Ok(());
+        return Ok(true);
     };
     let changed = meta
         .modified()
@@ -933,12 +959,23 @@ fn another_file(db: &Db, account_id: &str, path: &Path) -> Result<()> {
     let key = format!("pst_import_file:{account_id}");
     db.with(|conn| {
         let before = crate::db::queries::get_setting(conn, &key)?;
-        if before.is_some_and(|before| before != now) {
+        let another = before.as_ref() != Some(&now);
+        if before.is_some() && another {
             delete_setting(conn, &format!("pst_import_passed:{account_id}"))?;
             delete_setting(conn, &at_key(account_id))?;
         }
-        crate::db::queries::set_setting(conn, &key, &now)
+        crate::db::queries::set_setting(conn, &key, &now)?;
+        Ok(another)
     })
+}
+
+/// What a letter is known by, next to its number in the file.
+fn mark_of(msg: &NewMessage) -> String {
+    let subject = msg.subject.as_deref().unwrap_or_default();
+    match &msg.message_id {
+        Some(id) => format!("{id}|{subject}"),
+        None => format!("{}|{subject}", msg.date),
+    }
 }
 
 fn run_with(
@@ -950,7 +987,7 @@ fn run_with(
     report_every: u64,
     mut report: impl FnMut(&Progress),
 ) -> Result<Progress> {
-    another_file(db, account_id, path)?;
+    let another = another_file(db, account_id, path)?;
     let footing = Footing::new(db, account_id);
     if !footing.step("the file itself")? {
         return Err(SkimError::other(
@@ -988,7 +1025,7 @@ fn run_with(
 
     // The special folders first, so the sidebar is complete from the start —
     // then the standard ones for any role the file did not bring.
-    let mut already: HashSet<u32> = db.with(|conn| {
+    let already: HashMap<u32, HashSet<String>> = db.with(|conn| {
         ensure_schema(conn)?;
         conn.execute(
             "UPDATE accounts SET folder_delimiter = '/' WHERE id = ?1",
@@ -998,10 +1035,16 @@ fn run_with(
             ensure_folder(conn, account_id, &f.path)?;
         }
         local_store::ensure_folders(conn, account_id)?;
-        let mut stmt = conn.prepare("SELECT node_id FROM pst_imported WHERE account_id = ?1")?;
-        let seen = stmt
-            .query_map(rusqlite::params![account_id], |r| r.get::<_, u32>(0))?
-            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        // Up to 1.0.77 only the number was written down.
+        let mut stmt = conn.prepare(
+            "SELECT node_id, '' FROM pst_imported WHERE account_id = ?1
+             UNION ALL SELECT node_id, mark FROM pst_known WHERE account_id = ?1",
+        )?;
+        let mut seen: HashMap<u32, HashSet<String>> = HashMap::new();
+        let mut rows = stmt.query(rusqlite::params![account_id])?;
+        while let Some(row) = rows.next()? {
+            seen.entry(row.get(0)?).or_default().insert(row.get(1)?);
+        }
         Ok(seen)
     })?;
 
@@ -1028,6 +1071,7 @@ fn run_with(
     report(&progress);
 
     let mut io_failures = 0u32;
+    let mut met = HashSet::new();
     'folders: for pst_folder in &folders {
         let properties = pst_folder.folder.properties();
         if !footing.step(&format!("folder {}", u32::from(properties.node_id())))? {
@@ -1036,6 +1080,12 @@ fn run_with(
             continue;
         }
         let Some(table) = pst_folder.folder.contents_table() else {
+            note(&format!(
+                "the list of messages in {} could not be read",
+                pst_folder.path.join("/")
+            ));
+            let lost = properties.content_count().unwrap_or(0);
+            progress.failed += u64::try_from(lost).unwrap_or(0).max(1);
             continue;
         };
         // Created on the first message that lands in it, so empty folders
@@ -1054,7 +1104,11 @@ fn run_with(
             // `insert` doubles as the check: a damaged file can list one
             // message in several tables (or twice in one), and it is stored
             // once.
-            if !already.insert(node) {
+            if !met.insert(node) {
+                continue;
+            }
+            let known = already.get(&node);
+            if known.is_some_and(|marks| !another || marks.contains("")) {
                 continue;
             }
             if !footing.step(&format!("message {node}"))? {
@@ -1071,13 +1125,16 @@ fn run_with(
                     continue;
                 }
             };
-            let class = opened
-                .message
-                .properties()
-                .message_class()
-                .unwrap_or_default();
-            if !is_mail_item(&class) {
-                continue;
+            // One whose kind cannot be read is taken for mail: better an odd
+            // letter than one that is missing.
+            if let Ok(class) = opened.message.properties().message_class() {
+                if !is_mail_item(&class) {
+                    note(&format!(
+                        "{} item {node} is no mail: {class}",
+                        pst_folder.path.join("/")
+                    ));
+                    continue;
+                }
             }
             let mut incomplete = false;
             let stored = db.with(|conn| {
@@ -1088,6 +1145,10 @@ fn run_with(
                 folder_id = Some(folder);
                 let mut room = MAX_LETTERS;
                 let (msg, body) = convert(&opened, account_id, folder, &mut room);
+                let mark = mark_of(&msg);
+                if known.is_some_and(|marks| marks.contains(&mark)) {
+                    return Ok(Ok(false));
+                }
                 incomplete = opened.lost > 0 || room == 0;
                 if let Err(e) = local_store::store_message(conn, data_dir, msg, body) {
                     return Ok(Err(e));
@@ -1095,13 +1156,15 @@ fn run_with(
                 // Only once the message is safely in: an interruption costs
                 // one duplicate at worst, never a lost message.
                 conn.execute(
-                    "INSERT OR IGNORE INTO pst_imported (account_id, node_id) VALUES (?1, ?2)",
-                    rusqlite::params![account_id, node],
+                    "INSERT OR IGNORE INTO pst_known (account_id, node_id, mark)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![account_id, node, mark],
                 )?;
-                Ok(Ok(()))
+                Ok(Ok(true))
             })?;
             match stored {
-                Ok(()) => {
+                Ok(false) => {}
+                Ok(true) => {
                     progress.imported += 1;
                     progress.failed += u64::from(incomplete);
                     if incomplete {

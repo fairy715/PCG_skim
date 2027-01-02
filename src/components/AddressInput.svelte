@@ -61,6 +61,7 @@
       const res = await api.suggestAddresses(q).catch(() => []);
       if (request !== seq) return; // a newer keystroke superseded this one
       local = notYetAdded(res);
+      askedFor = q;
       directory = [];
       active = 0;
       open = items.length > 0;
@@ -72,6 +73,20 @@
       directory = notYetAdded(res);
       open = items.length > 0;
     }, DIRECTORY_DELAY);
+  }
+
+  /** What the open list was asked for. */
+  let askedFor = "";
+
+  /** Enter or Tab before the list has caught up with what is typed: the first
+   *  of the list that belongs to it. */
+  async function pickFirst(q: string) {
+    const request = ++seq;
+    if (timer) clearTimeout(timer);
+    if (dirTimer) clearTimeout(dirTimer);
+    open = false;
+    const [first] = await api.suggestAddresses(q).catch(() => []);
+    if (request === seq && first) pick(first);
   }
 
   function pick(s: AddressSuggestion) {
@@ -105,12 +120,16 @@
         // `colin@x.com` for `lin@x.com`.
         const typed = split().tail.trim().toLowerCase();
         const whole = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>.]{2,}$/.test(typed);
-        if (whole && !chosen && !items[active].addr.toLowerCase().startsWith(typed)) {
+        if (whole && !chosen && items[active].addr.toLowerCase() !== typed) {
           open = false;
           if (e.key === "Enter") e.preventDefault();
           break;
         }
         e.preventDefault();
+        if (askedFor !== split().tail.trim()) {
+          void pickFirst(split().tail.trim());
+          break;
+        }
         pick(items[active]);
         break;
       }

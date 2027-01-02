@@ -25,11 +25,12 @@ use lettre::{Address, Executor, Tokio1Executor};
 /// <kiya@x.com>`, as Outlook lists people) is put back together. Nothing else
 /// is: `王小明；林小華 <lin@x.com>` are two people, one without an address.
 pub fn parse_recipients(raw: &str) -> (Vec<Mailbox>, Vec<String>) {
+    let raw: String = raw.chars().filter(|c| !is_invisible(*c)).collect();
     let (mut found, mut bad) = (Vec::new(), Vec::new());
     // Pieces with no address in them yet: the front of a name with commas in
     // it when an address in brackets follows, not an address at all otherwise.
     let mut names: Vec<String> = Vec::new();
-    for (piece, comma) in split_recipients(raw) {
+    for (piece, comma) in split_recipients(&raw) {
         if !comma {
             bad.append(&mut names);
         }
@@ -53,9 +54,9 @@ pub fn parse_recipients(raw: &str) -> (Vec<Mailbox>, Vec<String>) {
         let words: Vec<&str> = piece.split_whitespace().collect();
         if words.iter().all(|w| w.contains('@')) {
             for word in words {
-                match word.parse::<Address>() {
-                    Ok(address) => found.push(Mailbox::new(None, address)),
-                    Err(_) => bad.push(word.to_string()),
+                match address(word) {
+                    Some(address) => found.push(Mailbox::new(None, address)),
+                    None => bad.push(word.to_string()),
                 }
             }
         } else {
@@ -66,6 +67,20 @@ pub fn parse_recipients(raw: &str) -> (Vec<Mailbox>, Vec<String>) {
     (found, bad)
 }
 
+/// What comes along when an address is copied from a web page or a table, and
+/// nobody sees.
+fn is_invisible(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// An address mail can be sent to. With any other letter in it (`王小明ann@x.com`,
+/// `ann@x。com`) it is a slip of the keyboard: hardly a server takes one, and
+/// then the letter goes to nobody at all.
+fn address(text: &str) -> Option<Address> {
+    text.parse().ok().filter(|_| text.is_ascii())
+}
+
 /// Whether the unquoted name in front of an address has another address in it.
 fn names_another(piece: &str, mailbox: &Mailbox) -> bool {
     let name = piece.rsplit_once('<').map_or("", |(name, _)| name).trim();
@@ -73,7 +88,7 @@ fn names_another(piece: &str, mailbox: &Mailbox) -> bool {
     !name.starts_with('"')
         && name.split_whitespace().any(|word| {
             let word = word.trim_matches(|c: char| "()[]'\",".contains(c));
-            word.parse::<Address>().is_ok() && !word.eq_ignore_ascii_case(&own)
+            address(word).is_some() && !word.eq_ignore_ascii_case(&own)
         })
 }
 
@@ -101,7 +116,8 @@ fn split_recipients(raw: &str) -> Vec<(String, bool)> {
                 comma = false;
             }
             c @ (',' | ';' | '，' | '；' | '、' | '\r' | '\n') => {
-                let only = matches!(c, ',' | '，');
+                // No name is written with the full-width one: it parts people.
+                let only = c == ',';
                 if piece.trim().is_empty() {
                     piece.clear();
                     comma &= only;
@@ -155,7 +171,7 @@ fn bracketed(piece: &str) -> Option<Mailbox> {
         }
         None => name.to_string(),
     };
-    Some(mailbox(&name, address.trim().parse().ok()?))
+    Some(mailbox(&name, self::address(address.trim())?))
 }
 
 /// A mailbox with a display name, whatever the name has in it: the name is
@@ -693,8 +709,12 @@ async fn deliver(
     match tokio::time::timeout(upload_time, connection.send(envelope, wire)).await {
         Ok(Ok(_)) => {
             // It is out; a server that is slow to say goodbye changes nothing.
-            let goodbye = std::time::Duration::from_secs(5);
-            let _ = tokio::time::timeout(goodbye, connection.quit()).await;
+            // Nobody waits for it: until this returns it is not noted that
+            // the letter is out, and an app that ends now would send it again.
+            tokio::spawn(async move {
+                let goodbye = std::time::Duration::from_secs(5);
+                let _ = tokio::time::timeout(goodbye, connection.quit()).await;
+            });
             Ok(())
         }
         Ok(Err(e)) => Err(delivery_error(e)),
@@ -2600,5 +2620,91 @@ mod tests {
         assert_eq!(envelope.to()[0].to_string(), "you@example.com");
         let html = parsed.body_html(0).unwrap();
         assert!(!html.contains("<script"), "{html}");
+    }
+
+    /// what a Chinese keyboard leaves beside or inside an address.
+    #[test]
+    fn an_address_the_server_cannot_take_is_named_at_send() {
+        let mut wrong = Vec::new();
+        for raw in [
+            "王小明ann@x.com",
+            "收件者：ann@x.com",
+            "ann@x.com。",
+            "ann@x。com",
+            "ａnn@x.com",
+            "王小明＜ann@x.com＞",
+            "ann@x.com）",
+            "（ann@x.com",
+            "《ann@x.com》",
+            "ann＠x.com",
+            "mailto:ann@x.com",
+            "ann@x.com\u{200b}",
+            "\u{feff}ann@x.com",
+            "ann@localhost",
+        ] {
+            let (found, _) = read(raw);
+            if let Some((_, a)) = found.first() {
+                let mut d = draft();
+                d.to = raw.into();
+                let env = build_message(&account(), &d, &no_refs(), &[], &[], None, false)
+                    .and_then(|raw| envelope_from_raw(&account(), &raw));
+                println!(
+                    "    envelope {:?}",
+                    env.as_ref()
+                        .map(|e| e.to().to_vec())
+                        .map_err(|e| e.to_string())
+                );
+                if !a.is_ascii() || a != "ann@x.com" && !a.starts_with("ann@localhost") {
+                    wrong.push(raw);
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "taken for addresses: {wrong:?}");
+    }
+
+    /// whoever is read from the field is who the letter is handed over for.
+    #[test]
+    fn everybody_in_the_field_is_in_the_envelope() {
+        let names = [
+            "王小明",
+            "林小華（採購）",
+            "Lin, Kiya (PCG)",
+            "=?utf-8?q?x?=",
+            "a\\b",
+            "O'Neil \"Q\"",
+            "IT: Support; @ HQ",
+            "ann@y.com",
+            "Budi Santoso, S.T., M.M.",
+            "🐕 柴",
+            "x".repeat(200).leak(),
+            "王".repeat(90).leak(),
+            "<b@z.com>",
+            "a  b",
+            "Group: one",
+        ];
+        for n in [1usize, 3, 40, 300] {
+            let mut d = draft();
+            let one = |i: usize| {
+                let name = names[i % names.len()]
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                format!("\"{name}\" <p{i}@example.com>")
+            };
+            d.to = (0..n).map(one).collect::<Vec<_>>().join("；");
+            d.cc = (n..2 * n).map(one).collect::<Vec<_>>().join("\n");
+            d.bcc = (2 * n..3 * n).map(one).collect::<Vec<_>>().join(", ");
+            let raw = build_message(&account(), &d, &no_refs(), &[], &[], None, false).unwrap();
+            let mut all: Vec<String> = (0..3 * n).map(|i| format!("p{i}@example.com")).collect();
+            all.sort();
+            assert_eq!(recipients(&raw), all, "{n}");
+            let wire = without_bcc(&raw);
+            assert!(!String::from_utf8_lossy(&wire).contains(&format!("p{}@", 2 * n)));
+        }
+    }
+
+    /// a full-width comma parts people, as in the changelog.
+    #[test]
+    fn a_full_width_comma_hides_nobody() {
+        assert!(!read("王小明，林小華 <lin@x.com>").1.is_empty());
     }
 }

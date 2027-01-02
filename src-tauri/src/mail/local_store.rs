@@ -27,6 +27,23 @@ pub const POP3: &str = "pop3";
 /// An archive with no server at all — mail imported from a file (PST).
 pub const ARCHIVE: &str = "local";
 
+/// The account that writes for this one: itself, or for an archive, which
+/// cannot send, the oldest that can. An archive stands for itself only while
+/// there is none.
+pub fn writes_as(conn: &Connection, account_id: &str) -> rusqlite::Result<String> {
+    let found = conn
+        .query_row(
+            "SELECT id FROM accounts
+             WHERE provider <> ?2
+               AND EXISTS (SELECT 1 FROM accounts WHERE id = ?1 AND provider = ?2)
+             ORDER BY created_at, id LIMIT 1",
+            params![account_id, ARCHIVE],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.unwrap_or_else(|| account_id.to_string()))
+}
+
 pub fn is_local_provider(provider: &str) -> bool {
     provider == POP3 || provider == ARCHIVE
 }
@@ -406,10 +423,16 @@ pub fn take_draft_copy(tx: &Connection, draft_id: i64) -> rusqlite::Result<Optio
     let Some((message, folder)) = draft_copy(tx, draft_id)? else {
         return Ok(None);
     };
-    let thread: Option<i64> = tx.query_row(
-        "SELECT thread_id FROM messages WHERE id = ?1",
+    take_message(tx, message)?;
+    Ok(Some((message, folder)))
+}
+
+/// Take one message out of the database, in a transaction there is already.
+pub fn take_message(tx: &Connection, message: i64) -> rusqlite::Result<()> {
+    let (thread, folder): (Option<i64>, i64) = tx.query_row(
+        "SELECT thread_id, folder_id FROM messages WHERE id = ?1",
         params![message],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     tx.execute(
         "DELETE FROM messages_fts WHERE rowid = ?1",
@@ -419,8 +442,7 @@ pub fn take_draft_copy(tx: &Connection, draft_id: i64) -> rusqlite::Result<Optio
     if let Some(thread) = thread {
         threading::recompute_thread(tx, thread)?;
     }
-    queries::recompute_folder_unread(tx, folder)?;
-    Ok(Some((message, folder)))
+    queries::recompute_folder_unread(tx, folder)
 }
 
 /// The body and attachment half of [`store_message`].

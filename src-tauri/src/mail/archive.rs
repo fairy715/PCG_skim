@@ -25,7 +25,10 @@ use tokio::sync::mpsc;
 
 /// Op kinds that need a server to carry them out.
 fn needs_a_mail_account(kind: &str) -> bool {
-    matches!(kind, "send" | "rsvp" | "unsubscribe")
+    matches!(
+        kind,
+        "send" | "save_draft" | "rsvp" | "receipt" | "unsubscribe"
+    )
 }
 
 /// What became of one queued op.
@@ -69,18 +72,12 @@ fn settle_next(
         return Ok(Some((kind, Outcome::Done)));
     }
     // The oldest account that can actually send. POP3 accounts can.
-    let target: Option<String> = tx
-        .query_row(
-            "SELECT id FROM accounts WHERE provider <> ?1 ORDER BY created_at, id LIMIT 1",
-            rusqlite::params![local_store::ARCHIVE],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(target) = target else {
+    let target = local_store::writes_as(&tx, account_id)?;
+    if target == account_id {
         crate::db::bodies::fail_op(&tx, op_id, NO_ACCOUNT)?;
         tx.commit()?;
         return Ok(Some((kind, Outcome::NoAccount)));
-    };
+    }
     tx.execute(
         "UPDATE pending_ops SET account_id = ?2 WHERE id = ?1",
         rusqlite::params![op_id, target],
@@ -90,7 +87,8 @@ fn settle_next(
     let draft_id = serde_json::from_str::<serde_json::Value>(&payload)
         .ok()
         .and_then(|p| p["draftId"].as_i64());
-    if let (true, Some(draft_id)) = (kind == "send", draft_id) {
+    let with_draft = matches!(kind.as_str(), "send" | "save_draft");
+    if let (true, Some(draft_id)) = (with_draft, draft_id) {
         tx.execute(
             "UPDATE drafts SET account_id = ?2 WHERE id = ?1",
             rusqlite::params![draft_id, target],
@@ -282,5 +280,60 @@ mod tests {
             .unwrap();
         assert_eq!(state, "failed");
         assert_eq!(settle(&db), None);
+    }
+
+    /// a letter begun while an archive is in view, closed with the ✕.
+    #[test]
+    fn a_draft_put_away_from_an_archive_can_be_found_again() {
+        use crate::db::drafts;
+        let db = db();
+        add_account(&db, "me@pci.co.id", "pop3", 10);
+        let draft = db
+            .with(|conn| {
+                let d = drafts::create(conn, "arc", "new", None, "ann@x.com", "Price", "Hi")?;
+                drafts::set_edited(conn, d.id)?;
+                // What `save_server_draft` does.
+                drafts::ensure_imap_message_id(conn, d.id, "skim-1@skim.local")?;
+                crate::db::bodies::enqueue_op(
+                    conn,
+                    "arc",
+                    "save_draft",
+                    &json!({"draftId": d.id}),
+                )?;
+                Ok(d)
+            })
+            .unwrap();
+        while settle(&db).is_some() {}
+        db.with(|conn| {
+            drafts::note_interrupted(conn)?;
+            let queued: i64 = conn.query_row(
+                "SELECT count(*) FROM pending_ops WHERE kind = 'save_draft'",
+                [],
+                |r| r.get(0),
+            )?;
+            let shown: i64 = conn.query_row(
+                "SELECT count(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+                 WHERE f.role = 'drafts'",
+                [],
+                |r| r.get(0),
+            )?;
+            let offered = drafts::unsent(conn)?.len();
+            assert!(drafts::get(conn, draft.id)?.is_some(), "the row is there");
+            assert!(
+                queued + shown + offered as i64 > 0,
+                "queued {queued}, in Drafts {shown}, offered in the sidebar {offered}"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// a receipt the user agreed to, for mail in an archive.
+    #[test]
+    fn a_receipt_from_an_archive_is_not_dropped() {
+        let db = db();
+        add_account(&db, "me@pci.co.id", "pop3", 10);
+        queue(&db, "receipt", r#"{"to":"boss@x.com"}"#);
+        assert_ne!(settle(&db), Some(("receipt".into(), Outcome::Done)));
     }
 }

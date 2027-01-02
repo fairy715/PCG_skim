@@ -152,6 +152,13 @@ pub fn went_out(
             .find(|field| !field.trim().is_empty())
             .unwrap_or(&draft.to);
         follow_ups::record_sent(&tx, account_id, draft.id, raw, &draft.subject, to)?;
+        // Its copy in the list of Drafts: the one on the server goes a little
+        // later, and until then this one could be opened and sent again.
+        if server_draft.is_some() {
+            if let Some(copy) = drafts::live_copy(&tx, draft.id)? {
+                crate::mail::local_store::take_message(&tx, copy)?;
+            }
+        }
         // Takes the op that sent it along.
         drafts::delete(&tx, draft.id)?;
     }
@@ -397,5 +404,55 @@ mod tests {
         assert!(once(&dir, b"raw", id, send(true)).await.is_ok());
         assert_eq!(times.get(), 7);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// a letter saved to Drafts and then sent, on an IMAP account.
+    #[test]
+    fn a_letter_that_went_out_is_not_offered_from_drafts() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a', 'me@x.com', 'custom', 'h', 'h', 0);
+                 INSERT INTO folders (id, account_id, imap_name, role, display_name)
+                 VALUES (3, 'a', 'Drafts', 'drafts', 'Drafts');",
+            )?;
+            let msg = crate::db::models::NewMessage {
+                account_id: "a".into(),
+                folder_id: 3,
+                uid: 1,
+                date: 100,
+                message_id: Some("m@skim.local".into()),
+                subject: Some("Price".into()),
+                ..Default::default()
+            };
+            let (pk, _) = crate::db::queries::insert_message(conn, &msg)?.unwrap();
+            let d = drafts::create_server_draft(
+                conn,
+                "a",
+                "new",
+                None,
+                "ann@x.com",
+                "",
+                "",
+                "Price",
+                "Hi",
+                pk,
+                "m@skim.local",
+            )?;
+            let raw = b"Message-ID: <m@skim.local>\r\nSubject: Price\r\n\r\nHi";
+            went_out(conn, "a", raw, None, false, Some(&d), Some("m@skim.local"))?;
+            let left: i64 = conn.query_row(
+                "SELECT count(*) FROM messages WHERE folder_id = 3",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                left, 0,
+                "still in the Drafts list, to be opened and sent once more"
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 }

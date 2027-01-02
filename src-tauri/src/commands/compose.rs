@@ -92,7 +92,10 @@ pub async fn create_draft(state: State<'_, AppState>, account_id: Option<String>
         .ok_or_else(|| SkimError::other("mail", "no account configured"))?;
     state
         .db
-        .call(move |conn| new_draft(conn, &account.id))
+        .call(move |conn| {
+            let account = crate::mail::local_store::writes_as(conn, &account.id)?;
+            new_draft(conn, &account)
+        })
         .await
 }
 
@@ -641,11 +644,25 @@ fn build_reply_draft(
     else {
         return Ok(None);
     };
-    let account_email: String = conn.query_row(
+    let archive = account_id;
+    let account_id = crate::mail::local_store::writes_as(conn, &archive)?;
+    let mut account_email: String = conn.query_row(
         "SELECT email FROM accounts WHERE id = ?1",
         rusqlite::params![account_id],
         |r| r.get(0),
     )?;
+    // Old mail was to or from any of the addresses there are now.
+    let mut own = vec![account_email.to_lowercase()];
+    if archive != account_id {
+        own = conn
+            .prepare("SELECT lower(email) FROM accounts")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let from = from_addr.as_deref().unwrap_or_default().to_lowercase();
+        if own.contains(&from) {
+            account_email = from;
+        }
+    }
     let sign_off = SignOff::of(conn, &account_id)?;
 
     // Recipients. To all, whoever had a copy gets a copy again.
@@ -660,7 +677,7 @@ fn build_reply_draft(
         "reply" => (answer.join(", "), String::new()),
         "reply_all" => {
             let copies = crate::db::queries::addresses_from_json(cc_json.as_deref());
-            let mut seen = std::collections::HashSet::from([account_email.to_lowercase()]);
+            let mut seen: std::collections::HashSet<String> = own.into_iter().collect();
             let mut once = |all: Vec<String>| -> Vec<String> {
                 all.into_iter()
                     .filter(|a| seen.insert(a.to_lowercase()))
@@ -2473,6 +2490,108 @@ mod tests {
                 serde_json::to_value(super::move_draft(conn, draft.id, "text", "x")?).unwrap();
             assert_eq!(told["accountId"], "text");
             assert!(told["signatureImage"].is_null());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// letters from an imported archive.
+    #[test]
+    fn an_answer_from_an_archive_is_not_to_oneself() {
+        let dir = scratch("arc-own");
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            let message = original(conn, &dir, None, Some("Hello"), &[]);
+            conn.execute_batch(
+                r#"INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                     VALUES ('real', 'me@pci.co.id', 'pop3', 'h', 'h', 0);
+                   UPDATE accounts SET provider = 'local', email = 'old.pst' WHERE id = 'a1';
+                   UPDATE messages SET from_addr = 'me@pci.co.id',
+                     to_addrs = '[{"name":null,"addr":"plant@x.com"}]', cc_addrs = '[]';"#,
+            )?;
+            let to = |mode: &str| super::build_reply_draft(conn, message, mode).unwrap().unwrap().to;
+            let own = [to("reply"), to("reply_all")];
+            conn.execute_batch(
+                r#"UPDATE messages SET from_addr = 'boss@x.com',
+                     to_addrs = '[{"name":null,"addr":"me@pci.co.id"},{"name":null,"addr":"plant@x.com"}]'"#,
+            )?;
+            let all = super::build_reply_draft(conn, message, "reply_all")?.unwrap().to;
+            assert_eq!((own, all.as_str()),
+                (["plant@x.com".to_string(), "plant@x.com".to_string()], "boss@x.com, plant@x.com"));
+            Ok(())
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// a letter closed offline on an IMAP account.
+    #[test]
+    fn a_draft_put_away_offline_can_be_found_before_the_server_is_back() {
+        use crate::db::{bodies, drafts};
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a', 'me@x.com', 'custom', 'h', 'h', 0)",
+            )?;
+            let d = drafts::create(conn, "a", "new", None, "ann@x.com", "Price", "Hi")?;
+            drafts::set_edited(conn, d.id)?;
+            drafts::ensure_imap_message_id(conn, d.id, "skim-1@skim.local")?;
+            bodies::enqueue_op(
+                conn,
+                "a",
+                "save_draft",
+                &serde_json::json!({"draftId": d.id}),
+            )?;
+            // Not while it is only on its way.
+            assert!(drafts::unsent(conn)?.is_empty());
+            conn.execute("UPDATE pending_ops SET created_at = created_at - 60", [])?;
+            assert!(
+                drafts::live_copy(conn, d.id)?.is_some() || !drafts::unsent(conn)?.is_empty(),
+                "in no folder and not offered"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// accepted, then declined; the first try of the first was broken off.
+    #[test]
+    fn the_last_answer_to_an_invitation_goes_last() {
+        use crate::db::bodies;
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a', 'me@x.com', 'custom', 'h', 'h', 0)",
+            )?;
+            bodies::enqueue_op(
+                conn,
+                "a",
+                "rsvp",
+                &serde_json::json!({"s":"accepted","eventUid":"u"}),
+            )?;
+            let first = bodies::next_op(conn, "a", false, false)?.unwrap();
+            bodies::count_failure(conn, first.0)?;
+            bodies::enqueue_op(
+                conn,
+                "a",
+                "rsvp",
+                &serde_json::json!({"s":"x","eventUid":"v"}),
+            )?;
+            bodies::forget_rsvp(conn, "a", "u")?;
+            bodies::enqueue_op(
+                conn,
+                "a",
+                "rsvp",
+                &serde_json::json!({"s":"declined","eventUid":"u"}),
+            )?;
+            let left: String = conn.query_row(
+                "SELECT group_concat(json_extract(payload, '$.s')) FROM pending_ops",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(left, "x,declined");
             Ok(())
         })
         .unwrap();

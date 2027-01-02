@@ -9,6 +9,7 @@
   import { createSlowStart } from "../lib/slow-start.svelte";
   import { ai } from "../lib/stores/ai.svelte";
   import type { Account, Draft, DraftAttachment } from "../lib/types";
+  import { isArchive } from "../lib/accounts";
   import AddressInput from "./AddressInput.svelte";
   import BodyEditor from "./BodyEditor.svelte";
   import HtmlViewer from "./HtmlViewer.svelte";
@@ -525,10 +526,10 @@
    *  a rewrite: the signature block, the quoted original, or both. The AI
    *  co-author replaces everything above the split and nothing below it. */
   function splitTail(body: string): [string, string] {
-    const quote = body.indexOf("\n\nOn ");
     const marks = [
       body.indexOf(SIG_MARK),
-      quote >= 0 && body.slice(quote).includes(" wrote:\n") ? quote : -1,
+      // The whole line: a sentence of one's own may begin with "On", too.
+      body.search(/\n\nOn [^\n]* wrote:\n/),
     ].filter((i) => i >= 0);
     if (marks.length === 0) return [body, ""];
     const idx = Math.min(...marks);
@@ -721,7 +722,7 @@
         leftOut = await api.draftLeftOut(draftId).catch(() => null);
         remindDays = await api.draftReminder(draftId).catch(() => null);
         wantReceipt = await api.draftReceipt(draftId).catch(() => false);
-        accounts = await api.listAccounts();
+        accounts = (await api.listAccounts()).filter((a) => !isArchive(a));
       } catch (e) {
         error = errorMessage(e);
       }
@@ -785,7 +786,8 @@
   const lettersSize = () => attachments.reduce((sum, a) => sum + a.size, 0) * 1.37;
 
   async function send(anyway = false) {
-    if (!draft || sending) return;
+    // While the AI writes, what is there is half a letter.
+    if (!draft || sending || aiBusy) return;
     sending = true;
     error = "";
     // More may be added while the first are read.
@@ -1214,7 +1216,7 @@
     {/if}
 
     <footer class="bar">
-      <button class="send" onclick={() => void send()} disabled={sending || !(draft.to + draft.cc + draft.bcc).trim()}>
+      <button class="send" onclick={() => void send()} disabled={sending || aiBusy || !(draft.to + draft.cc + draft.bcc).trim()}>
         {#if sending}<ShibaThinking size={16} />{t("compose.sending")}{:else}{t("compose.send")}{/if}
       </button>
       <button class="attach" onclick={() => fileInput?.click()} title={t("compose.attach")} aria-label={t("compose.attach")}>

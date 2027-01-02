@@ -969,6 +969,17 @@ pub async fn edit_draft(
             if let Some(d) = drafts::find_by_origin(conn, message_id)? {
                 return Ok(Some(d));
             }
+            // Somebody else's letter is no draft, and what would be made of it
+            // would go out to its recipients.
+            let in_drafts = conn
+                .prepare(
+                    "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.id = ?1 AND f.role = 'drafts'",
+                )?
+                .exists([message_id])?;
+            if !in_drafts {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
             let header: Option<String> = conn
                 .query_row(
                     "SELECT message_id FROM messages WHERE id = ?1",

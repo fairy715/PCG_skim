@@ -245,7 +245,8 @@
     const id = mail.selectedThreadId;
     if (id === null) return null;
     const row = mail.selectedThread;
-    return `${id}:${row?.messageCount ?? 0}:${row?.date ?? 0}`;
+    const one = mail.groupThreads ? "" : mail.selectedMessageId;
+    return `${id}:${one}:${row?.messageCount ?? 0}:${row?.date ?? 0}`;
   });
 
   $effect(() => {
@@ -289,9 +290,11 @@
       laterOpen = idx > 0 && orderedNow.slice(0, idx).some((m) => !m.isRead);
       earlierOpen = idx >= 0 && orderedNow.slice(idx + 1).some((m) => !m.isRead);
 
-      const unread = d.messages.filter((m) => !m.isRead).map((m) => m.id);
+      const only = mail.groupThreads ? null : mail.selectedMessageId;
+      const unread = d.messages.filter((m) => !m.isRead && (only === null || m.id === only)).map((m) => m.id);
       if (unread.length > 0) {
-        mail.patchThreadRow(threadId, { isRead: true });
+        if (only === null) mail.patchThreadRow(threadId, { isRead: true });
+        else mail.patchRows([only], { isRead: true });
         void api.markRead(unread, true);
       }
     } catch {

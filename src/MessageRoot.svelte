@@ -36,7 +36,7 @@
       }
       void ai.refresh();
       try {
-        await mail.openStandalone(folderId, threadId, messageId, grouped);
+        await mail.openStandalone(folderId, threadId, messageId, grouped && messageId === null);
         ready = true;
       } catch {
         failed = true;

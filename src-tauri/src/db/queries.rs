@@ -47,12 +47,14 @@ pub fn insert_message(
         .collect();
 
     tx.prepare_cached(
-        "INSERT INTO messages (account_id, folder_id, uid, thread_id, message_id, in_reply_to,
+        "INSERT INTO messages (id, account_id, folder_id, uid, thread_id, message_id, in_reply_to,
                                references_ids, subject, from_name, from_addr, to_addrs, cc_addrs,
                                date, snippet, size, is_read, is_starred, has_attachments, body_state,
                                list_unsubscribe, list_unsubscribe_one_click,
                                reply_to_addr, auth_spf, auth_dkim, auth_dmarc, bcc_addrs)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0,
+         VALUES ((SELECT max(number, (SELECT coalesce(max(id), 0) FROM messages)) + 1
+                  FROM last_numbers WHERE kind = 'message'),
+                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0,
                  ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
     )?
     .execute(params![

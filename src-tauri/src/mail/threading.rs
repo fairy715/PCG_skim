@@ -154,8 +154,9 @@ pub fn resolve_thread(conn: &Connection, msg: &NewMessage) -> rusqlite::Result<i
 
     // 3. New thread.
     conn.execute(
-        "INSERT INTO threads (account_id, subject_norm, last_date, message_count, unread_count, starred, snippet)
-         VALUES (?1, ?2, ?3, 0, 0, 0, NULL)",
+        "INSERT INTO threads (id, account_id, subject_norm, last_date, message_count, unread_count, starred, snippet)
+         VALUES ((SELECT max(number, (SELECT coalesce(max(id), 0) FROM threads)) + 1
+                  FROM last_numbers WHERE kind = 'thread'), ?1, ?2, ?3, 0, 0, 0, NULL)",
         params![msg.account_id, subject_norm, msg.date],
     )?;
     Ok(conn.last_insert_rowid())
@@ -195,6 +196,17 @@ fn subject_fallback(
     }
     for a in msg.to_addrs.iter().chain(msg.cc_addrs.iter()) {
         participants.insert(a.addr.to_lowercase());
+    }
+    // The user is in all of them, and is nobody they have in common.
+    let own: Option<String> = conn
+        .query_row(
+            "SELECT lower(email) FROM accounts WHERE id = ?1",
+            [&msg.account_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(own) = own {
+        participants.remove(&own);
     }
 
     for thread_id in candidates {

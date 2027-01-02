@@ -577,10 +577,32 @@ pub fn open_thread_in_main(
     Ok(())
 }
 
+/// Those of `ids` that are not in this folder.
+pub(crate) fn not_in_folder(
+    conn: &rusqlite::Connection,
+    ids: Vec<i64>,
+    folder_id: i64,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut there =
+        conn.prepare_cached("SELECT 1 FROM messages WHERE id = ?1 AND folder_id = ?2")?;
+    let mut others = Vec::new();
+    for id in ids {
+        if !there.exists([id, folder_id])? {
+            others.push(id);
+        }
+    }
+    Ok(others)
+}
+
 /// Deleting what is in the trash is for good. That is only meant when all of
 /// it is there: in a conversation that is being thrown away, what went before
-/// stays where it is.
-fn spare_the_trash(conn: &rusqlite::Connection, ids: Vec<i64>) -> rusqlite::Result<Vec<i64>> {
+/// stays where it is. Nor is it meant outside of the trash (`in_trash`): there
+/// it is a second press, in a window that still shows what has gone.
+pub(crate) fn spare_the_trash(
+    conn: &rusqlite::Connection,
+    ids: Vec<i64>,
+    in_trash: bool,
+) -> rusqlite::Result<Vec<i64>> {
     let mut stmt = conn.prepare_cached(
         "SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
          WHERE m.id = ?1 AND f.role = 'trash'",
@@ -591,7 +613,11 @@ fn spare_the_trash(conn: &rusqlite::Connection, ids: Vec<i64>) -> rusqlite::Resu
             others.push(*id);
         }
     }
-    Ok(if others.is_empty() { ids } else { others })
+    Ok(if others.is_empty() && in_trash {
+        ids
+    } else {
+        others
+    })
 }
 
 /// Optimistic mutation + queued server op, shared by all flag/move actions.
@@ -624,8 +650,9 @@ async fn queue_held_in_db(
 ) -> Result<Vec<(String, i64)>> {
     let message_ids = match kind {
         "delete" => {
+            let in_trash = extra["inTrash"].as_bool().unwrap_or(true);
             db.call(move |conn| {
-                let ids = spare_the_trash(conn, message_ids)?;
+                let ids = spare_the_trash(conn, message_ids, in_trash)?;
                 // While they still stand in Drafts, whosever they are.
                 crate::db::drafts::do_not_send(conn, &ids)?;
                 Ok(ids)
@@ -969,8 +996,10 @@ pub async fn delete_messages(
     app: AppHandle,
     state: State<'_, AppState>,
     message_ids: Vec<i64>,
+    in_trash: bool,
 ) -> Result<()> {
-    file_messages(&app, state.inner(), message_ids, "delete", json!({})).await?;
+    let extra = json!({ "inTrash": in_trash });
+    file_messages(&app, state.inner(), message_ids, "delete", extra).await?;
     // A letter that was not sent may have been among them.
     let _ = app.emit("drafts:updated", json!({}));
     Ok(())
@@ -1410,7 +1439,12 @@ pub async fn move_targets(
             let [account_id] = accounts[..] else {
                 return Ok(Vec::new());
             };
-            let sources: Vec<i64> = groups.iter().map(|g| g.folder_id).collect();
+            // Where all of them are already. (Of a conversation that was filed
+            // before, only the answer may be elsewhere.)
+            let sources: Vec<i64> = match groups.as_slice() {
+                [only] => vec![only.folder_id],
+                _ => Vec::new(),
+            };
             let folders = queries::list_folders(conn, account_id)?
                 .into_iter()
                 .filter(|f| !sources.contains(&f.id))
@@ -1503,7 +1537,7 @@ pub async fn move_messages(
     // Resolve the account before writing anything: creating the folder needs it,
     // and it rules out a cross-account move up front.
     let ids = message_ids.clone();
-    let (accounts, sources) = state
+    let (accounts, _) = state
         .db
         .call(move |conn| message_origin(conn, &ids))
         .await?;
@@ -1528,7 +1562,11 @@ pub async fn move_messages(
     // queue_op, whose optimistic step deletes the local rows for a move that
     // will then no-op on the server, hiding the mail until a full resync.
     // Reachable by typing the current folder's own name into the create row.
-    if sources.contains(&dest_folder_id) {
+    let message_ids = state
+        .db
+        .call(move |conn| not_in_folder(conn, message_ids, dest_folder_id))
+        .await?;
+    if message_ids.is_empty() {
         return Ok(());
     }
 

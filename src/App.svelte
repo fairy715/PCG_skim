@@ -122,8 +122,7 @@
         // thread (its latest message).
         let msgId = messageId;
         if (msgId == null) {
-          const detail = await api.getThread(threadId);
-          msgId = detail.messages[detail.messages.length - 1]?.id ?? null;
+          msgId = (await mail.idsHere([threadId])).at(-1) ?? null;
         }
         if (msgId == null) return;
         const draft = await api.editDraft(msgId);
@@ -294,8 +293,6 @@
       void bulkMove();
       return;
     }
-    const thread = mail.selectedThread;
-    if (!thread) return;
     const h = mail.highlighted;
     if (!h) return;
     const ids = await mail.idsOf(h);
@@ -304,11 +301,11 @@
   }
 
   async function replyToSelected(mode: "reply" | "reply_all" | "forward" = "reply") {
-    const thread = mail.selectedThread;
-    if (!thread) return;
-    const detail = await api.getThread(thread.id, mail.selectedMessageId, mail.selectedFolderId);
-    const latest = detail.messages[detail.messages.length - 1];
-    const draft = await api.getReplyTemplate(mail.selectedMessageId ?? latest.id, mode);
+    const h = mail.highlighted;
+    if (!h) return;
+    const id = h.messageId ?? (await api.getThread(h.threadId, null, mail.selectedFolderId)).messages.at(-1)?.id;
+    if (id === undefined) return;
+    const draft = await api.getReplyTemplate(id, mode);
     await api.openComposeWindow(draft.id);
   }
 

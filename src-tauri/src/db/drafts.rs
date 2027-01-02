@@ -831,10 +831,10 @@ mod tests {
             );
             assert_eq!(super::thread_headers(conn, draft.id)?, headers);
 
-            // Archived while the reply is held; the next message gets its row.
+            // Archived while the reply is held; the next message has its own number.
             crate::db::bodies::remove_messages_local(conn, &[original])?;
             let next = add(conn, 2, 1, "newsletter@shop.com", None);
-            assert_eq!(next, original);
+            assert_ne!(next, original);
             assert_eq!(super::thread_headers(conn, draft.id)?, headers);
             let draft = super::get(conn, draft.id)?.unwrap();
             assert_eq!(draft.reply_to_message_id, None, "not the newsletter");
@@ -864,13 +864,13 @@ mod tests {
             let plain = super::create(conn, "a", "new", None, "", "", "")?;
             assert_eq!(super::thread_headers(conn, plain.id)?, (None, vec![]));
 
-            // A save replaced the copy, and its row is another message's now.
+            // A save replaced the copy.
             assert_eq!(super::live_copy(conn, draft.id)?, None, "not in Drafts");
             conn.execute("UPDATE folders SET role = 'drafts'", [])?;
             assert_eq!(super::live_copy(conn, draft.id)?, Some(saved));
             crate::db::bodies::remove_messages_local(conn, &[saved])?;
             let other = add(conn, 4, 1, "other@x.com", None);
-            assert_eq!(other, saved);
+            assert_ne!(other, saved);
             assert_eq!(super::live_copy(conn, draft.id)?, None);
             let again = add(conn, 5, 2, "d@skim.local", None);
             assert_eq!(super::live_copy(conn, draft.id)?, Some(again));

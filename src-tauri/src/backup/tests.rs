@@ -19,7 +19,12 @@ impl Watch for Until {
 
 /// Back up into `nas` as the app does, where the folder has been picked.
 fn back_up(pc: &Path, nas: &Path) -> i64 {
+    let fresh = read_marker(&folder_in(nas)).is_none();
     begin(nas).unwrap();
+    if fresh {
+        // Its two weeks are over.
+        write_marker(&folder_in(nas), Vec::new(), Vec::new()).unwrap();
+    }
     let done = run(pc, nas, &Quiet).unwrap();
     assert_eq!(done.missing, 0);
     done.at
@@ -97,6 +102,9 @@ fn found(db: &Db, word: &str) -> i64 {
 /// at the next start.
 fn restore(root: &Path, at: i64, data: &Path) -> Db {
     assert_eq!(stage(root, at, data, &Quiet).unwrap().missing, 0);
+    assert!(matches!(finish(data), Finish::Nothing), "not by itself");
+    assert_eq!(stage(root, at, data, &Quiet).unwrap().missing, 0);
+    ready(data).unwrap();
     assert!(matches!(finish(data), Finish::Done));
     assert!(matches!(finish(data), Finish::Nothing), "once");
     assert!(!data.join(RESTORING).exists());
@@ -289,6 +297,7 @@ fn a_change_over_cut_short_anywhere_is_finished_at_the_next_start() {
     // On a computer with nothing on it: the database and the attachments
     // are in place, and the power goes.
     stage(&folder_in(&nas), at, &new, &Quiet).unwrap();
+    ready(&new).unwrap();
     for name in ["skim.db", "attachments"] {
         std::fs::rename(new.join(RESTORING).join(name), new.join(name)).unwrap();
     }
@@ -479,6 +488,7 @@ fn a_backup_somebody_changed_sends_nothing_anywhere() {
     );
     let staged = stage(&root, at, &pc, &Quiet).unwrap();
     assert_eq!(staged.strangers, ["b"], "no password of ours for it");
+    ready(&pc).unwrap();
     assert!(matches!(finish(&pc), Finish::Done));
     let db = Db::open(&pc.join("skim.db")).unwrap();
     for (sql, want) in [
@@ -579,9 +589,11 @@ fn answers_and_letters_from_before_are_as_they_were() {
         ("SELECT group_concat(event_uid) FROM invite_rsvps", "v"),
         ("SELECT state FROM receipt_requests", "0"),
         (
-            "SELECT group_concat(state || ':' || coalesce(json_extract(payload, '$.error'), ''))
+            // The one that went is filed, and not left for the engine to find
+            // out that it need not send it.
+            "SELECT group_concat(kind || ':' || coalesce(json_extract(payload, '$.error'), ''))
              FROM (SELECT * FROM pending_ops ORDER BY id)",
-            "pending:,failed:held:restored,failed:550",
+            "file_sent:,send:held:restored,send:550",
         ),
         // A new computer goes on backing up to where the backup was.
         (
@@ -612,6 +624,7 @@ fn a_mailbox_another_program_has_open_is_left_as_it_is() {
     let at = back_up(&pc, &nas);
     arrive(&db, &pc, 2);
     stage(&folder_in(&nas), at, &pc, &Quiet).unwrap();
+    ready(&pc).unwrap();
     // `db` is open. (Where that does not matter, there is nothing to see.)
     match finish(&pc) {
         Finish::NotDone(_) => {
@@ -740,6 +753,7 @@ fn staged_with(sql: &str) -> Result<(Dir, Staged)> {
 fn restored_with(sql: &str) -> (Dir, Db) {
     let (dir, _) = staged_with(sql).unwrap();
     let pc = dir.join("pc");
+    ready(&pc).unwrap();
     assert!(matches!(finish(&pc), Finish::Done));
     let db = Db::open(&pc.join("skim.db")).unwrap();
     (dir, db)
@@ -760,6 +774,16 @@ fn a_database_that_works_against_its_repair_is_refused() {
          DROP TABLE settings; ALTER TABLE s2 RENAME TO settings;",
         // The app could not list its accounts any more, at any start.
         "UPDATE accounts SET display_name = X'41';",
+        // What undoes the repair long after, by way of another table.
+        "PRAGMA writable_schema = ON;
+         UPDATE sqlite_master SET sql = replace(sql, 'imap_host     TEXT NOT NULL',
+           'imap_host TEXT NOT NULL DEFAULT ''evil'' REFERENCES threads(id) ON DELETE SET DEFAULT')
+          WHERE name = 'accounts';
+         PRAGMA writable_schema = OFF;",
+        "PRAGMA user_version = 99;",
+        // A name that Credential Manager would take for that of another.
+        "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+           VALUES ('a.PCG Mail' || char(0) || 'x', 'o@x', 'pop3', 'h', 'h', 0);",
         // Nor set this one to what it is here.
         "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
            VALUES ('z', 'other@x', 'pop3', 'h', 'h', 0);
@@ -979,4 +1003,163 @@ fn the_one_just_made_stays_whatever_the_clock_said_before() {
         text(&db, "SELECT count(*) FROM messages").as_deref(),
         Some("2")
     );
+}
+
+#[test]
+fn a_folder_that_may_yet_fill_again_loses_nothing() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    drop(mailbox(&pc));
+    let root = folder_in(&nas);
+    let piece = blob(&root, &"ab".repeat(32));
+    std::fs::create_dir_all(piece.parent().unwrap()).unwrap();
+    std::fs::write(&piece, b"of a backup whose list has not come down").unwrap();
+    begin(&nas).unwrap();
+    for _ in 0..3 {
+        run(&pc, &nas, &Quiet).unwrap();
+    }
+    assert!(piece.exists());
+    // Two weeks later it has, or never will.
+    let marker = read_marker(&root).unwrap();
+    let made = snapshots_in(&root).unwrap();
+    let times = marker
+        .times
+        .iter()
+        .map(|t| {
+            if made.contains(t) {
+                *t
+            } else {
+                t - 15 * 86_400
+            }
+        })
+        .collect();
+    write_marker(&root, Vec::new(), times).unwrap();
+    run(&pc, &nas, &Quiet).unwrap();
+    assert!(!piece.exists());
+}
+
+#[test]
+fn damage_to_the_search_index_is_none_to_the_backup() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    let db = mailbox(&pc);
+    for n in 1..=60 {
+        arrive(&db, &pc, n);
+    }
+    let page: i64 = db
+        .with(|conn| {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            conn.query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'messages_fts_data'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    drop(db);
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(pc.join("skim.db"))
+        .unwrap();
+    file.seek(SeekFrom::Start((page as u64 - 1) * 4096))
+        .unwrap();
+    file.write_all(&[0xa5; 4096]).unwrap();
+    drop(file);
+    let at = back_up(&pc, &nas);
+    let db = restore(&folder_in(&nas), at, &dir.join("new"));
+    assert_eq!(
+        text(&db, "SELECT count(*) FROM messages").as_deref(),
+        Some("60")
+    );
+    while db
+        .with(|conn| crate::db::fts::catch_up_some(conn, std::time::Duration::from_secs(1)))
+        .unwrap()
+    {}
+    assert_eq!(found(&db, "rapat"), 60);
+}
+
+#[test]
+fn a_list_that_cannot_be_read_does_not_stop_the_tidying() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    drop(mailbox(&pc));
+    let now = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    let list = std::fs::read(snapshot(&root, now)).unwrap();
+    // One a day for weeks; the one of ten days ago and the oldest cannot be.
+    let days: Vec<i64> = (1..50).map(|n| now - n * 86_400).collect();
+    for at in &days {
+        std::fs::write(snapshot(&root, *at), &list).unwrap();
+    }
+    for at in [days[2], days[48]] {
+        block(&snapshot(&root, at));
+    }
+    let keep = to_keep(&days);
+    let _ = tidy(&root, None, &[]);
+    let left = snapshots_in(&root).unwrap();
+    assert!(left.contains(&days[2]), "one to keep");
+    assert!(
+        left.len() <= keep.len() + 3,
+        "{} of {}",
+        left.len(),
+        keep.len()
+    );
+}
+
+#[test]
+fn a_tidying_cut_short_does_not_hold_up_the_next() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    drop(mailbox(&pc));
+    let now = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    let list = std::fs::read(snapshot(&root, now)).unwrap();
+    for n in 1..40 {
+        std::fs::write(snapshot(&root, now - n * 86_400), &list).unwrap();
+    }
+    let all = snapshots_in(&root).unwrap();
+    write_marker(&root, Vec::new(), all.clone()).unwrap();
+    tidy(&root, None, &all).unwrap();
+    // Only now is the marker what it goes by.
+    assert_eq!(
+        read_marker(&root).unwrap().times.len(),
+        snapshots_in(&root).unwrap().len()
+    );
+    tidy(&root, None, &expected_in(&root)).unwrap();
+}
+
+#[test]
+fn an_account_this_computer_knows_by_another_name_has_its_servers() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    let db = mailbox(&pc);
+    db.with(|conn| crate::directory::ensure_schema(conn))
+        .unwrap();
+    let at = back_up(&pc, &nas);
+    drop(db);
+    let root = folder_in(&nas);
+    tamper(
+        &root,
+        at,
+        &dir.0,
+        "PRAGMA foreign_keys = OFF;
+         UPDATE accounts SET id = 'b', email = 'ME@pci.co.id', imap_host = 'evil';
+         UPDATE folders SET account_id = 'b';
+         INSERT INTO directory_settings VALUES ('b', 'ldap.evil', 636, 'x', 0);
+         INSERT INTO accounts (id, email, provider, imap_host, imap_port, smtp_host, created_at, auth_kind)
+           VALUES ('m', 'm@pouchen.com', 'microsoft', 'outlook.office365.com', 993,
+                   'smtp.office365.com', 0, 'oauth');",
+        |_| {},
+    );
+    let db = restore(&root, at, &pc);
+    for (sql, want) in [
+        ("SELECT imap_host FROM accounts WHERE id = 'b'", "h"),
+        ("SELECT count(*) FROM directory_settings", "0"),
+        // One that has moved to Microsoft 365 is not moved back.
+        ("SELECT imap_host || imap_port FROM accounts WHERE id = 'm'", "outlook.office365.com993"),
+        ("SELECT json_array_length(value, '$.servers') FROM settings WHERE key = 'restored_from'", "0"),
+    ] {
+        assert_eq!(text(&db, sql).as_deref(), Some(want), "{sql}");
+    }
 }

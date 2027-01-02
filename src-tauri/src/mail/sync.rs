@@ -3893,16 +3893,14 @@ fn decode_imap_utf7(s: &str) -> String {
     out
 }
 
-/// A Message-ID as a search takes it, or `None` for one that is none: what is
-/// found by it gets deleted, and an empty search finds everything.
+/// A Message-ID as a search takes it, or `None` for one no search can take.
+/// With its angle brackets: a search finds part of a header as well, what is
+/// found gets deleted, and the letters after the `@` are those of half a
+/// mailbox.
 fn quoted_id(id: &str) -> Option<String> {
-    let bare = id.trim().trim_matches(['<', '>']);
-    let ok = bare.contains('@')
-        && bare.len() > 2
-        && bare
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\');
-    ok.then(|| format!("\"{}\"", id.trim()))
+    let bare = crate::mail::threading::normalize_msgid(id)?;
+    let plain = |b: u8| (b' '..=b'~').contains(&b) && !b"\"\\<>".contains(&b);
+    (bare.len() > 2 && bare.bytes().all(plain)).then(|| format!("\"<{bare}>\""))
 }
 
 #[cfg(test)]
@@ -4751,6 +4749,26 @@ mod utf7_tests {
             "混在 mixed Текст",
         ] {
             assert_eq!(decode_imap_utf7(&encode_imap_utf7(name)), name, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_message_id_is_searched_for_whole_or_not_at_all() {
+        for (id, want) in [
+            ("a@x", Some("\"<a@x>\"")),
+            (
+                "<CAF+x=y@mail.gmail.com>",
+                Some("\"<CAF+x=y@mail.gmail.com>\""),
+            ),
+            ("20270102.101500.1234", Some("\"<20270102.101500.1234>\"")),
+            ("a b@x", Some("\"<a b@x>\"")),
+            ("", None),
+            ("\"\"", None),
+            ("@", None),
+            ("a@x>\" ALL", None),
+            ("a\r\nb@x", None),
+        ] {
+            assert_eq!(super::quoted_id(id).as_deref(), want, "{id}");
         }
     }
 

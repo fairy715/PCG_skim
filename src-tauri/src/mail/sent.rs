@@ -98,6 +98,17 @@ pub fn is_out(data_dir: &Path, id: &str) -> bool {
         .any(|end| folder(data_dir).join(format!("{name}.{end}")).exists())
 }
 
+/// The copy of a letter the server has taken, as it lies under `data_dir`.
+pub fn copy_that_went(data_dir: &Path, id: &str) -> Option<PathBuf> {
+    let name = copy_name(Some(id));
+    let of = |end: &str| folder(data_dir).join(format!("{name}.{end}"));
+    let (taken, part) = (of("sent.eml"), of("part"));
+    if taken.exists() {
+        return Some(taken);
+    }
+    (of("sent").exists() && part.exists()).then_some(part)
+}
+
 /// Whether a file could not be written for want of room.
 pub fn is_full(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::{QuotaExceeded, StorageFull};

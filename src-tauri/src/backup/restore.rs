@@ -100,7 +100,8 @@ pub struct Staged {
 }
 
 /// Put the backup of `at` together beside the mailbox in `data_dir`, for the
-/// next start to change over to ([`finish`]). Nothing that is there is touched.
+/// next start to change over to ([`ready`], [`finish`]). Nothing that is there
+/// is touched.
 pub fn stage(root: &Path, at: i64, data_dir: &Path, watch: &dyn Watch) -> Result<Staged> {
     let manifest = read_manifest(root, at)?;
     if manifest.schema > crate::db::latest_version() {
@@ -114,6 +115,15 @@ pub fn stage(root: &Path, at: i64, data_dir: &Path, watch: &dyn Watch) -> Result
         .and_then(|size| size.checked_add(SPARE))
         .ok_or_else(|| damaged("its size is none a mailbox has"))?
         - SPARE;
+    // Known at once, and not after half an hour.
+    let there = blobs_in(root).map_err(outside)?;
+    if manifest
+        .db
+        .iter()
+        .any(|h| !there.contains_key(&format!("{h}.z")))
+    {
+        return Err(incomplete());
+    }
     let staged = data_dir.join(RESTORING);
     // First of all what says that it is complete: an earlier one may be held
     // open and stay in part.
@@ -140,6 +150,10 @@ pub fn stage(root: &Path, at: i64, data_dir: &Path, watch: &dyn Watch) -> Result
     result
 }
 
+fn incomplete() -> SkimError {
+    SkimError::other("backup_incomplete", "a piece of the mailbox is not there")
+}
+
 fn gather(
     root: &Path,
     manifest: &Manifest,
@@ -159,12 +173,7 @@ fn gather(
         let file = match patiently(10, || std::fs::File::open(blob(root, &format!("{hash}.z")))) {
             // Not the same as damaged: a folder that is kept in step with a
             // server may have yet to get it.
-            Err(e) if is_gone(&e) => {
-                return Err(SkimError::other(
-                    "backup_incomplete",
-                    "a piece of the mailbox is not there",
-                ))
-            }
+            Err(e) if is_gone(&e) => return Err(incomplete()),
             file => file.map_err(outside)?,
         };
         let block = inflate(std::io::BufReader::new(file)).map_err(|e| {
@@ -228,7 +237,6 @@ fn gather(
     }
 
     result.strangers = settle(&path, manifest, root, staged, data_dir, result.missing)?;
-    std::fs::write(staged.join(READY), b"").map_err(inside)?;
     Ok(result)
 }
 
@@ -298,7 +306,10 @@ impl Here {
         let mut here = Self {
             accounts: accounts::list(&conn)?,
             settings: conn
-                .prepare("SELECT key, value FROM settings")?
+                .prepare(
+                    "SELECT key, value FROM settings
+                     WHERE typeof(key) = 'text' AND typeof(value) = 'text'",
+                )?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?,
             image_senders: conn
@@ -353,7 +364,52 @@ fn doings(conn: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> 
             // without a word. None of the app's has it.
             !plain || sql.contains("virtual") || sql.contains("conflict")
         })
+        .map(|(kind, name, sql)| (kind, name, words(&sql)))
         .collect())
+}
+
+/// What the tables themselves do when something else changes, and how those
+/// are defined that say where mail and passwords go: a foreign key can set a
+/// server back long after it was put right.
+fn rules(conn: &Connection, model: &Connection) -> rusqlite::Result<Vec<String>> {
+    let tables: Vec<String> = model
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut rules = Vec::new();
+    for table in &tables {
+        let keys: Vec<String> = conn
+            .prepare(
+                "SELECT \"table\" || ' ' || \"from\" || ' ' || coalesce(\"to\", '') || ' '
+                        || on_update || ' ' || on_delete
+                 FROM pragma_foreign_key_list(?1) ORDER BY 1",
+            )?
+            .query_map([table], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        rules.push(format!("{table}: {}", keys.join("; ")));
+    }
+    for table in [
+        "accounts",
+        "settings",
+        "directory_settings",
+        "pop3_options",
+        "pending_ops",
+    ] {
+        let sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .optional()?;
+        rules.push(words(&sql.unwrap_or_default()));
+    }
+    Ok(rules)
+}
+
+/// A definition without the way its lines happen to end and be set in.
+fn words(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Make the database of a backup fit to go on from, here and now. Returns the
@@ -370,19 +426,27 @@ fn settle(
     conn.execute_batch(
         "PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;",
     )?;
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version != manifest.schema {
+        return Err(damaged("its version is not what the list says"));
+    }
     bring_up(&mut conn).map_err(damaged)?;
     let mut model = Connection::open_in_memory()?;
     bring_up(&mut model)?;
-    if doings(&conn)? != doings(&model)? {
+    if doings(&conn)? != doings(&model)? || rules(&conn, &model)? != rules(&model, &model)? {
         return Err(damaged("there is something in it this app did not make"));
     }
 
     let here = Here::of(data_dir)?;
     let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM settings WHERE typeof(key) <> 'text' OR typeof(value) <> 'text'",
+        [],
+    )?;
     let strangers = keep_ours(&tx, &here).map_err(damaged)?;
     plain_payloads(&tx).map_err(damaged)?;
     keep_paths(&tx, &manifest.data_dir, data_dir).map_err(damaged)?;
-    quiet_queue(&tx, staged).map_err(damaged)?;
+    quiet_queue(&tx, staged, data_dir).map_err(damaged)?;
 
     for key in KEYS.iter().chain(&["update_relaunch", "update_installed"]) {
         tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
@@ -403,13 +467,16 @@ fn settle(
             // Today's last one is the way back from this, and the next of the
             // same day would take its place.
             queries::set_setting(&tx, STOPPED_KEY, &now().to_string())?;
+            if let Some(last) = here.settings.get(LAST_KEY) {
+                queries::set_setting(&tx, LAST_KEY, last)?;
+            }
         }
     }
     let told = serde_json::json!({
         "at": manifest.at,
         "same": same,
         "missing": missing,
-        "servers": unknown_servers(&tx, &strangers)?,
+        "servers": unknown_servers(&tx, &strangers, &here)?,
     });
     queries::set_setting(&tx, RESTORED_KEY, &told.to_string())?;
     crate::db::fts::index_anew(&tx)?;
@@ -425,9 +492,49 @@ fn keep_ours(tx: &Connection, here: &Here) -> rusqlite::Result<Vec<String>> {
     let mut strangers = Vec::new();
     for theirs in accounts::list(tx)? {
         let id = &theirs.id;
+        // It becomes the name a password is kept under. One the app did not
+        // make could come to mean that of another account.
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(rusqlite::Error::InvalidParameterName(id.clone()));
+        }
         let Some(ours) = here.accounts.iter().find(|a| a.id == *id) else {
+            // Its directory is asked with the same password, at the first
+            // address that is typed.
+            tx.execute("DELETE FROM directory_settings WHERE account_id = ?1", [id])?;
+            // The same address, added again: the servers are known here.
+            let again = here.accounts.iter().find(|a| {
+                a.email.eq_ignore_ascii_case(&theirs.email) && a.provider == theirs.provider
+            });
+            if let Some(ours) = again {
+                let mut ours = ours.clone();
+                ours.id = id.clone();
+                tx.execute(
+                    "UPDATE accounts SET auth_kind = ?2 WHERE id = ?1",
+                    params![id, ours.auth_kind],
+                )?;
+                accounts::update_servers(tx, &ours)?;
+                strangers.push(id.clone());
+                continue;
+            }
+            // A token, which needs no typing, goes to those it is for alone.
+            if theirs.auth_kind == "oauth"
+                && ![&theirs.imap_host, &theirs.smtp_host].iter().all(|h| {
+                    [".gmail.com", ".office365.com", ".outlook.com"]
+                        .iter()
+                        .any(|of| h.to_ascii_lowercase().ends_with(of))
+                })
+            {
+                return Err(rusqlite::Error::InvalidParameterName(theirs.imap_host));
+            }
             // A company address has the company's servers, whatever it says.
-            if let Some(known) = crate::company::mail_preset(&theirs.email) {
+            // (Not one that has moved to Microsoft 365.)
+            let known = crate::company::mail_preset(&theirs.email)
+                .filter(|k| theirs.provider == k.provider && theirs.auth_kind == "password");
+            if let Some(known) = known {
                 if !crate::company::is_mail_server(&theirs.email, &theirs.imap_host)
                     || !crate::company::is_mail_server(&theirs.email, &theirs.smtp_host)
                 {
@@ -505,11 +612,26 @@ fn keep_ours(tx: &Connection, here: &Here) -> rusqlite::Result<Vec<String>> {
 
 /// The servers of accounts this computer does not know, and nobody can tell
 /// for right: to be shown before a password is typed.
-fn unknown_servers(tx: &Connection, strangers: &[String]) -> rusqlite::Result<Vec<String>> {
+fn unknown_servers(
+    tx: &Connection,
+    strangers: &[String],
+    here: &Here,
+) -> rusqlite::Result<Vec<String>> {
     let mut servers: Vec<String> = accounts::list(tx)?
         .into_iter()
         .filter(|a| strangers.contains(&a.id) && a.provider != crate::mail::local_store::ARCHIVE)
-        .filter(|a| crate::company::mail_preset(&a.email).is_none())
+        .filter(|a| a.auth_kind != "oauth")
+        .filter(|a| {
+            !here.accounts.iter().any(|ours| {
+                ours.email.eq_ignore_ascii_case(&a.email)
+                    && (&ours.imap_host, &ours.smtp_host) == (&a.imap_host, &a.smtp_host)
+            })
+        })
+        .filter(|a| {
+            ![&a.imap_host, &a.smtp_host]
+                .iter()
+                .all(|host| crate::company::is_mail_server(&a.email, host))
+        })
         .flat_map(|a| [a.imap_host, a.smtp_host])
         .filter(|host| !host.is_empty())
         .collect();
@@ -558,7 +680,7 @@ fn check(tx: &Connection, here: &Here) -> Result<()> {
         }
     }
     let waiting: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM pending_ops WHERE state = 'pending' AND kind NOT IN ('send', ?1, ?2)",
+        "SELECT COUNT(*) FROM pending_ops WHERE state = 'pending' AND kind NOT IN (?1, ?2)",
         [FILE_SENT, BRING_BACK],
         |r| r.get(0),
     )?;
@@ -637,7 +759,7 @@ fn keep_paths(tx: &Connection, old: &str, data_dir: &Path) -> rusqlite::Result<(
 
 /// Nothing that waited to be done when the backup was made is done by itself:
 /// it may have been done since, and more after it.
-fn quiet_queue(tx: &Connection, staged: &Path) -> rusqlite::Result<()> {
+fn quiet_queue(tx: &Connection, staged: &Path, data_dir: &Path) -> rusqlite::Result<()> {
     // A letter that waited to go out may have gone out. Only the user can
     // tell, and sends it — but for one whose copy says that it has: that is
     // filed, and not sent. A draft that waited to be saved may have been
@@ -650,8 +772,27 @@ fn quiet_queue(tx: &Connection, staged: &Path) -> rusqlite::Result<()> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1).ok())))?
         .collect::<rusqlite::Result<_>>()?;
     for (id, message) in letters {
-        if message.is_some_and(|m| crate::mail::sent::is_out(staged, &m)) {
-            tx.execute("UPDATE pending_ops SET not_before = 0 WHERE id = ?1", [id])?;
+        let copy = message
+            .as_deref()
+            .and_then(|m| crate::mail::sent::copy_that_went(staged, m));
+        if let (Some(message), Some(copy)) = (message, copy) {
+            // All that is left to do is to file it. It is not left to send,
+            // for the engine to find that out: what it goes by may be gone.
+            let path = data_dir
+                .join("sent")
+                .join(copy.file_name().unwrap_or_default());
+            let payload =
+                serde_json::json!({ "path": path.to_string_lossy(), "messageId": message });
+            tx.execute(
+                "DELETE FROM drafts WHERE id =
+                   (SELECT json_extract(payload, '$.draftId') FROM pending_ops WHERE id = ?1)",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE pending_ops SET kind = ?2, payload = ?3, attempts = 0, not_before = 0
+                 WHERE id = ?1",
+                params![id, FILE_SENT, payload.to_string()],
+            )?;
             continue;
         }
         tx.execute(
@@ -661,6 +802,15 @@ fn quiet_queue(tx: &Connection, staged: &Path) -> rusqlite::Result<()> {
             [id],
         )?;
     }
+    // A draft that was to be saved, and the one on the server by the same
+    // name, may be two by now: saved again, it is added and replaces nothing.
+    tx.execute(
+        "UPDATE drafts SET imap_message_id = NULL, origin_message_id = NULL
+         WHERE account_id IN (SELECT id FROM accounts WHERE provider <> ?1)
+           AND id IN (SELECT json_extract(payload, '$.draftId') FROM pending_ops
+                      WHERE kind = 'save_draft')",
+        [crate::mail::local_store::POP3],
+    )?;
     // Mail that was filed here, and perhaps not yet on the server, is gone
     // from the list and not fetched again by itself. If it is still where it
     // was there, it is shown again.
@@ -795,11 +945,15 @@ fn insist(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     f()
 }
 
+/// The next start is to change over to what has been put together. The last
+/// thing before it: until then, whatever happens, nothing will.
+pub fn ready(data_dir: &Path) -> Result<()> {
+    std::fs::write(data_dir.join(RESTORING).join(READY), b"").map_err(inside)
+}
+
 /// A restore that was put together is not to be.
 pub fn call_off(data_dir: &Path) {
-    let staged = data_dir.join(RESTORING);
-    let _ = std::fs::remove_file(staged.join(READY));
-    let _ = std::fs::remove_dir_all(staged);
+    let _ = std::fs::remove_dir_all(data_dir.join(RESTORING));
 }
 
 /// At startup: remove what restores set aside more than a month ago, and the
@@ -824,13 +978,15 @@ pub fn forget(data_dir: &Path, then: i64) {
     }
 }
 
-/// The accounts' letters that wait to go out, or for their place in Sent: a
-/// restore would leave them behind in the mailbox that is set aside.
+/// Whether letters wait to go out: a restore would leave them behind in the
+/// mailbox that is set aside. What the user cannot see, and do nothing about,
+/// counts only while it is on its way: an answer, a copy for Sent.
 pub fn letters_waiting(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(conn
         .query_row(
-            "SELECT 1 FROM pending_ops WHERE kind IN ('send', 'rsvp', 'receipt', 'file_sent')
-               AND state = 'pending' LIMIT 1",
+            "SELECT 1 FROM pending_ops WHERE state = 'pending' AND (kind = 'send'
+               OR (kind IN ('rsvp', 'receipt', 'file_sent') AND created_at > unixepoch() - 600))
+             LIMIT 1",
             [],
             |_| Ok(()),
         )

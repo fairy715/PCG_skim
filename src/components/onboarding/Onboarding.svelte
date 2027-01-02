@@ -119,7 +119,12 @@
       <p class="subtitle">{t("onb.subtitle")}</p>
       <button class="primary" disabled={!!backup.status?.restoring} onclick={toConnect}>{t("onb.get_started")}</button>
       <!-- Fork: a new computer, or one set up anew. -->
-      <div class="restore"><RestoreBackup label={t("backup.new_computer")} /></div>
+      <div class="restore">
+        {#if backup.restored?.failed}
+          <p class="not-restored" role="alert">{t("backup.not_restored")}</p>
+        {/if}
+        <RestoreBackup label={t("backup.new_computer")} />
+      </div>
 
       <div class="langs">
         <div class="microlabel">{t("onb.language")}</div>
@@ -403,6 +408,12 @@
   }
   .restore {
     margin-top: 18px;
+  }
+  .not-restored {
+    margin-bottom: 10px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--danger);
   }
   .step-label {
     margin-bottom: 4px;

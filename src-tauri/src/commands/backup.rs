@@ -524,7 +524,7 @@ pub async fn restore_backup(
         if JOB.stop.load(Ordering::SeqCst) {
             return Err(SkimError::other("backup_stopped", "stopped"));
         }
-        Ok(())
+        backup::ready(&state.data_dir)
     });
     if let Err(e) = on {
         backup::call_off(&state.data_dir);

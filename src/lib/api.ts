@@ -531,6 +531,18 @@ export function errorCode(e: unknown): string {
   return "";
 }
 
+/** Why a mail server could not be used. What went wrong with the line says
+ *  little to the user, but something to whoever they ask: it comes after. */
+export function serverErrorText(e: unknown): string {
+  const raw = errorMessage(e);
+  const code = errorCode(e);
+  const why =
+    /certificate/i.test(raw) ? t("sync.error_certificate")
+    : code === "network" || code === "tls" ? t("settings.status_network")
+    : "";
+  return why && raw !== why ? `${why} (${raw})` : raw;
+}
+
 const BACKUP_ERRORS = [
   "gone", "other", "denied", "full", "no_room", "damaged", "newer", "inside", "busy", "mailbox", "letters", "incomplete",
   "login", "address", "certificate",

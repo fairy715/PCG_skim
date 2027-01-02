@@ -151,6 +151,10 @@ pub fn run() {
                     tauri_plugin_window_state::StateFlags::all()
                         & !tauri_plugin_window_state::StateFlags::VISIBLE,
                 )
+                // Only the main window is the same one tomorrow. Every letter,
+                // draft and chat with a window of its own would leave an entry
+                // behind for good.
+                .with_filter(|label| label == "main")
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
@@ -787,15 +791,25 @@ fn tray_labels(locale: &str) -> (String, &'static str) {
     (open.replace("{}", brand::NAME), quit)
 }
 
-fn setup_tray(app: &tauri::AppHandle, locale: &str) -> tauri::Result<()> {
+fn tray_menu(app: &tauri::AppHandle, locale: &str) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     use tauri::menu::{Menu, MenuItem};
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-
     let (open_label, quit_label) = tray_labels(locale);
     let open = MenuItem::with_id(app, "open", open_label, true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
+    Menu::with_items(app, &[&open, &quit])
+}
 
+/// The language was changed: so is the tray's.
+pub(crate) fn relabel_tray(app: &tauri::AppHandle, locale: &str) {
+    if let (Some(tray), Ok(menu)) = (app.tray_by_id("main"), tray_menu(app, locale)) {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+fn setup_tray(app: &tauri::AppHandle, locale: &str) -> tauri::Result<()> {
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let menu = tray_menu(app, locale)?;
     TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().expect("bundled icon").clone())
         .tooltip(brand::NAME)

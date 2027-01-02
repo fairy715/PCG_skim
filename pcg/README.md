@@ -4,7 +4,7 @@
 
 Shiba Mail（原名 PCG Mail，1.0.41 起改名）是公司內部使用的郵件程式，以開源的 [Skim](https://github.com/nikserg/skim)（MIT 授權）為基礎修改而成。保留了 Skim 精簡、快速、可離線使用的特點，再加上公司環境需要的功能。
 
-**下載**：到 [Releases](https://github.com/fairy715/pcg_skim/releases/latest) 下載最新版的 `Shiba.Mail_x.y.z_x64-setup.exe`（一般安裝）或 `.msi`（IT 大量部署）。安裝不需要系統管理員權限，之後的新版會自動提示更新。
+**下載**：到 [Releases](https://github.com/fairy715/pcg_skim/releases/latest) 下載最新版的 `Shiba.Mail_x.y.z_x64-setup.exe`（一般安裝）或 `.msi`（IT 大量部署）。`setup.exe` 裝在自己的帳號底下，不需要系統管理員權限；`.msi` 裝到 Program Files，需要管理員權限。之後的新版會自己下載，在程式沒有人用的時候安裝；連不到 GitHub 的公司網路會改從內部位置取得。
 
 各版本的變更見 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -48,12 +48,12 @@ Shiba Mail（原名 PCG Mail，1.0.41 起改名）是公司內部使用的郵件
 - 「替這封信擬個回覆，語氣客氣一點」
 - 「把這週的廣告信都封存」「供應商的報價信都移到『報價』資料夾」
 
-<img src="screenshots/settings-claude.png" alt="設定頁最下方的 Claude 區塊" width="560">
+<img src="screenshots/settings-claude.png" alt="設定「AI 助理」裡的 Claude 區塊" width="560">
 
 #### 怎麼開啟（Claude 桌面版／Cowork）
 
 1. 先在這台電腦安裝並登入 [Claude 桌面版](https://claude.ai/download)。
-2. 開啟 Shiba Mail，按左下角的「設定」（旁邊是你信箱第一個字母的圓圈），拉到最下方。
+2. 開啟 Shiba Mail，按左下角的「設定」（旁邊是你信箱第一個字母的圓圈），選左邊的「AI 助理」，展開「進階：讓 Claude 桌面版讀取郵件」。
 3. 打開「讓這台電腦上的 Claude 讀取我的郵件」。
 4. 想讓 Claude 幫你分類、封存，再打開「也讓 Claude 幫我整理郵件」（不打開的話，Claude 只能讀信與擬草稿）。
 5. 按「加入 Claude 桌面版」。
@@ -91,13 +91,13 @@ Shiba Mail（原名 PCG Mail，1.0.41 起改名）是公司內部使用的郵件
 - **AI 功能**：保留原版全部選項，包括 Anthropic、OpenRouter，以及任何相容 OpenAI 的端點（例如公司內部架設的模型）。
   - Anthropic 可選 Claude Sonnet 5.5（預設）、Opus 5.5、Haiku 5.5。
   - 「自訂」端點會自動列出可用模型：本機 Ollama 列出已安裝的模型；Groq、OpenAI 等雲端服務填入網址與 API 金鑰後列出該服務的模型，點一下即可選用。例如 Groq 的網址是 `https://api.groq.com/openai/v1`。
-- **自動更新**：從本 repo 的 Releases 取得新版，更新檔有簽章驗證。
+- **自動更新**：從本 repo 的 Releases 取得新版，連不到時改從公司內部位置取得；更新檔一律有簽章驗證。
 
 ## 開發與發版
 
 - 開發環境、建置與 CI 檢查見 [CONTRIBUTING.md](../CONTRIBUTING.md)；修改原則見 [CLAUDE.md](../CLAUDE.md)。
 - **發新版**：
-  1. 在 [CHANGELOG.md](CHANGELOG.md) 最上面加一節 `## x.y.z（日期）`，寫這版的變更。這一節會成為 Release 頁面的說明，也是程式內更新提示顯示的內容；沒寫的話發版會停下來。
+  1. 在 [CHANGELOG.md](CHANGELOG.md) 最上面加一節 `## x.y.z（日期）`，寫這版的變更。這一節會成為 Release 頁面的說明；沒寫的話發版會停下來。
   2. 把 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json` 裡的版本號改成新版本。
   3. 合併到 main，就會自動建置、簽章並發佈到 Releases，不需要手動推標籤。
 - 自動更新的簽章私鑰（`TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）應放在 GitHub 的 **release 環境**，不要放在一般的 repository secret，這樣只有 main 分支的發版流程拿得到，別的分支改了流程也簽不了章。設定一次就好：

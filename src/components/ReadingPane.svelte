@@ -1361,6 +1361,22 @@
     white-space: nowrap;
     position: relative;
   }
+  /* Too narrow for one row: who it is from and every button stay in sight. */
+  @container (max-width: 440px) {
+    .toolbar,
+    .meta,
+    .from {
+      flex-wrap: wrap;
+    }
+    .who {
+      flex-basis: 70%;
+    }
+    .from-text {
+      flex-basis: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
   /* Overflowing: hide the native "…" so the clickable button carries it alone,
      avoiding a dead ellipsis next to a live one. */
   .who .recipients.overflowing {

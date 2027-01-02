@@ -374,6 +374,8 @@
       !isTyping() &&
       !palette.open &&
       !ui.shortcutsOpen &&
+      !ui.settingsOpen &&
+      !ui.contactsOpen &&
       ui.movePicker === null &&
       ui.folderEditor === null &&
       expandedAsk === undefined &&

@@ -4,7 +4,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
   import { openUrl } from "@tauri-apps/plugin-opener";
-  import { aiApi, aiStream, api, credentialStoreError, errorCode, errorMessage } from "../../lib/api";
+  import { aiApi, aiStream, api, credentialStoreError, errorCode, errorMessage, serverErrorText } from "../../lib/api";
   import type { AiModel, AiProvider, DirectoryView, ImportProgress, McpStatus } from "../../lib/api";
   import { copyText } from "../../lib/clipboard";
   import { prepareSignatureImage } from "../../lib/inlineImage";
@@ -392,6 +392,8 @@
 
   function orCustomKeydown(e: KeyboardEvent) {
     if (e.key === "Escape") {
+      // The first Esc is for the list; only without one does it close Settings.
+      if (orCustomOpen && orSuggestions.length) e.preventDefault();
       orCustomOpen = false;
       return;
     }
@@ -681,7 +683,7 @@
           ? t("settings.password_needed")
           : code === "auth"
             ? t("onb.err_auth")
-            : errorMessage(e);
+            : serverErrorText(e);
       s.busy = false;
     }
   }
@@ -977,32 +979,32 @@
   /** What the search box can find: the tab, the setting's name, and words
    *  people type in any language (protocol names, English terms). */
   const FIND_INDEX: [Tab, string, string][] = [
-    ["account", "settings.server", "server pop3 imap smtp port password 密碼 伺服器"],
-    ["account", "settings.pop3_keep", "keep days server pop3 delete 保留 天"],
-    ["account", "settings.directory", "ldap directory address book colleague 通訊錄"],
-    ["account", "settings.backup", "export mbox backup 匯出 備份"],
-    ["account", "backup.title", "backup restore nas disk new computer 備份 還原 換電腦 cadangan"],
-    ["account", "settings.move_house", "import pst thunderbird outlook mbox eml 匯入"],
-    ["account", "settings.add_account", "add account 新增 帳號"],
-    ["account", "settings.remove_account", "remove disconnect delete account 刪除"],
-    ["write", "settings.sender_name", "name from sender 名字"],
-    ["write", "settings.signature", "signature logo picture 簽名 圖片"],
-    ["write", "settings.write_undo", "undo send recall attachment 復原 撤回 附件"],
-    ["look", "settings.language", "language bahasa 語言 中文 english"],
-    ["look", "settings.theme", "theme dark light color 主題 深色 淺色"],
-    ["look", "settings.zoom", "font text size zoom larger 字 大小 放大"],
-    ["look", "settings.group_threads", "thread conversation group 對話"],
-    ["look", "settings.images", "images remote tracking pictures 圖片"],
-    ["look", "settings.autostart", "startup autostart windows boot 開機"],
-    ["look", "settings.notifications", "notifications notify sound 通知"],
+    ["account", "settings.server", "server pop3 imap smtp port password 密碼 伺服器 密码 服务器 kata sandi peladen"],
+    ["account", "settings.pop3_keep", "keep days server pop3 delete 保留 天 保留 天 删除 simpan hari hapus"],
+    ["account", "settings.directory", "ldap directory address book colleague 通訊錄 通讯录 公司 buku alamat rekan kontak"],
+    ["account", "settings.backup", "export mbox backup 匯出 備份 导出 备份 ekspor cadangan"],
+    ["account", "backup.title", "backup restore nas disk new computer 備份 還原 換電腦 cadangan 备份 还原 换电脑 pulihkan komputer baru"],
+    ["account", "settings.move_house", "import pst thunderbird outlook mbox eml 匯入 导入 旧邮件 impor surat lama"],
+    ["account", "settings.add_account", "add account 新增 帳號 添加 账号 tambah akun"],
+    ["account", "settings.remove_account", "remove disconnect delete account 刪除 删除 移除 账号 hapus akun"],
+    ["write", "settings.sender_name", "name from sender 名字 寄件人 发件人 nama pengirim"],
+    ["write", "settings.signature", "signature logo picture 簽名 圖片 签名 图片 tanda tangan gambar"],
+    ["write", "settings.write_undo", "undo send recall attachment 復原 撤回 附件 撤销 撤回 附件 urungkan batal lampiran"],
+    ["look", "settings.language", "language bahasa 語言 中文 english 语言 简体 繁體 印尼 indonesia"],
+    ["look", "settings.theme", "theme dark light color 主題 深色 淺色 主题 深色 浅色 暗 tema gelap terang warna"],
+    ["look", "settings.zoom", "font text size zoom larger 字 大小 放大 字体 大小 huruf ukuran besar teks"],
+    ["look", "settings.group_threads", "thread conversation group 對話 对话 會話 percakapan"],
+    ["look", "settings.images", "images remote tracking pictures 圖片 图片 gambar"],
+    ["look", "settings.autostart", "startup autostart windows boot 開機 开机 启动 自動啟動 mulai otomatis"],
+    ["look", "settings.notifications", "notifications notify sound 通知 提醒 notifikasi pemberitahuan"],
     ["ai", "settings.ai_service", "ai claude groq openai ollama openrouter provider"],
-    ["ai", "settings.ai_key", "api key token 金鑰"],
+    ["ai", "settings.ai_key", "api key token 金鑰 密钥 kunci"],
     ["ai", "settings.ai_model", "model 模型 sonnet opus haiku qwen"],
-    ["ai", "settings.ai_style", "style tone formal 風格"],
-    ["ai", "settings.ai_name", "name 名字 sign"],
-    ["ai", "settings.ai_instructions", "instructions prompt rules 指示"],
-    ["ai", "settings.claude_connector", "mcp claude desktop connector 進階"],
-    ["about", "settings.updates", "update version 更新 版本"],
+    ["ai", "settings.ai_style", "style tone formal 風格 风格 語氣 gaya"],
+    ["ai", "settings.ai_name", "name 名字 sign nama"],
+    ["ai", "settings.ai_instructions", "instructions prompt rules 指示 规则 規則 petunjuk aturan"],
+    ["ai", "settings.claude_connector", "mcp claude desktop connector 進階 连接器 連接器 konektor"],
+    ["about", "settings.updates", "update version 更新 版本 pembaruan versi"],
   ];
   const findHits = $derived.by(() => {
     const words = find.trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -1118,8 +1120,14 @@
   </svg>
 {/snippet}
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === "Escape" && !e.defaultPrevented) onclose();
+  }}
+/>
+
 <div class="overlay" use:backdropClose={onclose}>
-  <div class="panel">
+  <div class="panel" role="dialog" aria-modal="true" aria-label={t("settings.title")}>
     <nav class="side" aria-label={t("settings.title")}>
       <h2>{t("settings.title")}</h2>
       <label class="find">
@@ -2555,7 +2563,7 @@
     background: var(--bg);
   }
   .switch:focus-visible {
-    outline: 2px solid var(--accent-dim);
+    outline: 2px solid var(--text-dim);
     outline-offset: 2px;
   }
   .cell {

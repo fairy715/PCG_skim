@@ -15,7 +15,7 @@
   import type { ChatSession } from "./lib/ai-chat";
   import { api, errorCode, reportError, type Citation } from "./lib/api";
   import { bulkAct, bulkMove } from "./lib/bulk";
-  import { setLocale, t } from "./lib/i18n/index.svelte";
+  import { getLocale, setLocale, t } from "./lib/i18n/index.svelte";
   import { ai } from "./lib/stores/ai.svelte";
   import { aiSessions } from "./lib/stores/aiSession.svelte";
   import { mail, rowKey, UNIFIED } from "./lib/stores/mail.svelte";
@@ -205,7 +205,13 @@
         let settings: Record<string, string> = {};
         try {
           settings = await api.getSettings();
-          if (settings.locale) await setLocale(settings.locale as never);
+          if (settings.locale) {
+            await setLocale(settings.locale as never);
+            // Notices, the tray and the AI go by what is stored.
+            if (getLocale() !== settings.locale) {
+              void api.setSetting("locale", getLocale()).catch(() => {});
+            }
+          }
           // Apply the stored theme (migrating legacy values); persist the
           // normalized string back once if migration changed it.
           const normalized = ui.hydrate(settings.theme);

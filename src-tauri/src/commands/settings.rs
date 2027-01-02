@@ -362,6 +362,45 @@ pub(super) fn idle_secs() -> u64 {
 
 #[cfg(test)]
 mod review_tests {
+    /// Every text is there in every language that can be picked, with the same
+    /// blanks to fill in. What is missing shows up in English.
+    #[test]
+    fn every_language_on_offer_is_complete() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/lib/i18n");
+        let read = |code: &str| -> BTreeMap<String, String> {
+            let file = src.join("locales").join(format!("{code}.json"));
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap()
+        };
+        let blanks = |text: &str| -> BTreeSet<String> {
+            let parts = text.split('{').skip(1);
+            parts
+                .filter_map(|p| Some(p.split_once('}')?.0.to_string()))
+                .collect()
+        };
+        let menu = std::fs::read_to_string(src.join("index.svelte.ts")).unwrap();
+        let offered: Vec<&str> = menu
+            .split("{ code: \"")
+            .skip(1)
+            .filter_map(|part| part.split('"').next())
+            .collect();
+        assert!(offered.contains(&"zh-TW") && offered.contains(&"vi"));
+        let en = read("en");
+        for code in offered {
+            let texts = read(code);
+            for (key, english) in &en {
+                let other = format!("{key}_other");
+                let text = texts.get(key).or_else(|| texts.get(&other));
+                // Only some languages have a singular.
+                if text.is_none() && key.ends_with("_one") {
+                    continue;
+                }
+                let text = text.unwrap_or_else(|| panic!("{code} lacks {key}"));
+                assert_eq!(blanks(text), blanks(english), "{code}: {key}");
+            }
+        }
+    }
+
     /// Every key the frontend writes with `setSetting("…")` must be one the
     /// backend stores and hands back.
     #[test]

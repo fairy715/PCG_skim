@@ -69,8 +69,8 @@ pub fn parse_auth_results(raw: &str) -> AuthVerdicts {
 
 /// Whether names are registered below `sld.tld` and not as it, so that
 /// `example.co.uk` is a domain and `co.uk` is not. Countries that do so use the
-/// same few words, and two more have some of their own here: Indonesia and
-/// Taiwan, where the people who use this work. Not the whole public suffix
+/// same few words, and three more have some of their own here: Indonesia,
+/// Taiwan and Vietnam, where the people who use this work. Not the whole public suffix
 /// list: that is a dependency this heuristic doesn't earn.
 fn is_shared_suffix(sld: &str, tld: &str) -> bool {
     tld.len() == 2
@@ -80,6 +80,10 @@ fn is_shared_suffix(sld: &str, tld: &str) -> bool {
         ) || match tld {
             "id" => matches!(sld, "web" | "sch" | "my" | "biz" | "desa" | "ponpes"),
             "tw" => matches!(sld, "idv" | "game" | "ebiz" | "club"),
+            "vn" => matches!(
+                sld,
+                "name" | "info" | "biz" | "pro" | "health" | "int" | "id" | "io" | "ai"
+            ),
             _ => false,
         })
 }

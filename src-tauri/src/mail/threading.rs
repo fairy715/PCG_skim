@@ -20,12 +20,35 @@ pub fn normalize_subject(subject: &str) -> Option<String> {
     loop {
         let lower = s.to_lowercase();
         let mut stripped = false;
-        // Fork addition: the plant's mail adds Indonesian (`Bls`, `Trs`) and
+        // Fork addition: the plant's mail adds Indonesian (`Bls`, `Trs`), Vietnamese (`TL`) and
         // Traditional Chinese (`轉寄`, `答覆`) markers, and East Asian clients
         // write the colon full-width (`RE：`), sometimes after a space.
         for prefix in [
-            "re", "fwd", "fw", "aw", "sv", "vs", "odp", "antw", "回复", "回覆", "转发", "答复",
-            "res", "rif", "bls", "balas", "trs", "terusan", "轉寄", "轉發", "答覆", "回信",
+            "re",
+            "fwd",
+            "fw",
+            "aw",
+            "sv",
+            "vs",
+            "odp",
+            "antw",
+            "回复",
+            "回覆",
+            "转发",
+            "答复",
+            "res",
+            "rif",
+            "bls",
+            "balas",
+            "trs",
+            "terusan",
+            "tl",
+            "trả lời",
+            "chuyển tiếp",
+            "轉寄",
+            "轉發",
+            "答覆",
+            "回信",
         ] {
             let Some(rest) = lower.strip_prefix(prefix) else {
                 continue;

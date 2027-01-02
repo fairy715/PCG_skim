@@ -3685,7 +3685,7 @@ fn roles_of(
     listed
 }
 
-/// The role a mailbox has by its name in Chinese or Indonesian, as servers
+/// The role a mailbox has by its name in Chinese, Indonesian or Vietnamese, as servers
 /// and mail programs set up in those languages call it. Only at the top or
 /// right below the inbox: `客戶A/封存` is the user's own, and a folder taken
 /// for the trash is one where deleting is for good.
@@ -3693,13 +3693,15 @@ pub(crate) fn localized_role(imap_name: &str, delimiter: Option<&str>) -> Option
     let name = decode_imap_utf7(system_name(imap_name, delimiter)?);
     let role = match name.trim().to_lowercase().as_str() {
         "寄件備份" | "寄件匣" | "已傳送" | "已傳送的郵件" | "已寄出" | "已发送" | "已发送邮件"
-        | "terkirim" | "item terkirim" | "pesan terkirim" | "email terkirim" | "surat terkirim" => {
-            "sent"
+        | "terkirim" | "item terkirim" | "pesan terkirim" | "email terkirim" | "surat terkirim"
+        | "đã gửi" | "thư đã gửi" | "mục đã gửi" => "sent",
+        "草稿" | "草稿匣" | "草稿夾" | "草稿箱" | "draf" | "konsep" | "thư nháp" | "bản nháp" => {
+            "drafts"
         }
-        "草稿" | "草稿匣" | "草稿夾" | "草稿箱" | "draf" | "konsep" => "drafts",
         "垃圾桶" | "刪除的郵件" | "已刪除" | "已刪除的郵件" | "已删除" | "已删除邮件"
         | "废纸篓" | "回收站" | "sampah" | "tempat sampah" | "tong sampah" | "kotak sampah"
-        | "item terhapus" | "item yang dihapus" | "pesan terhapus" => "trash",
+        | "item terhapus" | "item yang dihapus" | "pesan terhapus" | "thùng rác" | "mục đã xóa"
+        | "mục đã xoá" | "thư đã xóa" | "thư đã xoá" => "trash",
         "垃圾郵件"
         | "垃圾邮件"
         | "垃圾信件"
@@ -3707,8 +3709,9 @@ pub(crate) fn localized_role(imap_name: &str, delimiter: Option<&str>) -> Option
         | "surel sampah"
         | "pesan sampah"
         | "email tidak diinginkan"
-        | "surel tidak diinginkan" => "junk",
-        "封存" | "封存郵件" | "归档" | "存档" | "arsip" => "archive",
+        | "surel tidak diinginkan"
+        | "thư rác" => "junk",
+        "封存" | "封存郵件" | "归档" | "存档" | "arsip" | "lưu trữ" => "archive",
         _ => return None,
     };
     Some(role.into())
@@ -4625,6 +4628,15 @@ mod fetch_queue_tests {
         assert_eq!(role("合約/草稿", Some("/")), None);
         assert_eq!(role("INBOX/草稿", Some("/")).as_deref(), Some("drafts"));
         assert_eq!(role("草稿", None).as_deref(), Some("drafts"));
+        for (name, is) in [
+            ("Đã gửi", "sent"),
+            ("Thư nháp", "drafts"),
+            ("Thùng rác", "trash"),
+            ("Thư rác", "junk"),
+            ("Lưu trữ", "archive"),
+        ] {
+            assert_eq!(role(name, None).as_deref(), Some(is), "{name}");
+        }
         // The same for names in English; and the server knows best.
         assert_eq!(
             roles(&[

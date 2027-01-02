@@ -727,6 +727,10 @@ fn a_damaged_list_and_a_clock_that_was_ahead_do_no_harm() {
     let ahead = first + 400 * 86_400;
     std::fs::rename(snapshot(&root, first), snapshot(&root, ahead)).unwrap();
     std::fs::write(snapshot(&root, first - 86_400), b"half").unwrap();
+    // The first is not to be waited for under its old name, as it would be if
+    // the next one is not of the same second.
+    write_marker(&root, Vec::new(), Vec::new()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     arrive(&db, &pc, 2);
     let at = back_up(&pc, &nas);
     assert!(at < ahead, "filed under the time it was made");

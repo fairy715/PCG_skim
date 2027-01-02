@@ -29,6 +29,7 @@
     type BodyPart,
     type TablePart,
   } from "../lib/bodyHtml";
+  import { t } from "../lib/i18n/index.svelte";
   import { inkOf, styledNode, tableElement } from "../lib/tableClean";
 
   let {
@@ -224,6 +225,7 @@
     if (look === "red") rich("foreColor", has("red") ? plainInk() : RED);
     else rich(look);
     read();
+    if (bar) placeBar();
   }
 
   /** What is typed next has no look, whatever the caret stands beside. */
@@ -241,7 +243,7 @@
     }
   }
 
-  // By shortcut alone: there is no toolbar. (H: 紅, hóng.)
+  // H: 紅, hóng.
   const KEYS: Record<string, Look> = { KeyB: "bold", KeyI: "italic", KeyU: "underline" };
   function onKeyDown(e: KeyboardEvent) {
     if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
@@ -250,6 +252,93 @@
     e.preventDefault();
     format(look);
   }
+
+  // The buttons for it stand by the words that were selected, and are gone
+  // with the selection.
+  const LOOKS: { look: Look; sign: string; key: string }[] = [
+    { look: "bold", sign: "B", key: " (Ctrl+B)" },
+    { look: "italic", sign: "I", key: " (Ctrl+I)" },
+    { look: "underline", sign: "U", key: " (Ctrl+U)" },
+    { look: "red", sign: "A", key: " (Ctrl+Shift+H)" },
+  ];
+  const BAR = { width: 132, height: 34 };
+  let bar = $state<{ x: number; y: number; on: Look[] } | null>(null);
+  let pressing = false;
+
+  function placeBar() {
+    const sel = window.getSelection();
+    if (
+      !el ||
+      !sel ||
+      sel.isCollapsed ||
+      composing ||
+      pressing ||
+      document.activeElement !== el ||
+      !el.contains(sel.anchorNode) ||
+      !sel.toString().trim()
+    ) {
+      bar = null;
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const only = range.cloneContents().childNodes;
+    if (only.length === 1 && only[0] instanceof HTMLTableElement) {
+      bar = null;
+      return;
+    }
+    const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0);
+    const box = el.getBoundingClientRect();
+    const seen = rects.filter((r) => r.bottom > box.top && r.top < box.bottom);
+    if (seen.length === 0) {
+      bar = null;
+      return;
+    }
+    const first = seen[0];
+    const last = seen[seen.length - 1];
+    // Over the first line of it; under the last where there is no room.
+    let y = first.top - BAR.height - 6;
+    if (y < 4) y = Math.min(last.bottom + 6, box.bottom - BAR.height - 6);
+    bar = {
+      x: Math.max(box.left + 6, Math.min(first.left, box.right - BAR.width - 6)),
+      y,
+      on: LOOKS.map((l) => l.look).filter(has),
+    };
+  }
+
+  $effect(() => {
+    const node = el;
+    if (!node) return;
+    const down = (e: PointerEvent) => {
+      if (e.target instanceof Element && e.target.closest(".looks")) return;
+      pressing = true;
+      bar = null;
+    };
+    const up = () => {
+      if (!pressing) return;
+      pressing = false;
+      // The click that ends a selection clears it only after this.
+      setTimeout(placeBar);
+    };
+    const hide = () => (bar = null);
+    const selected = () => placeBar();
+    document.addEventListener("pointerdown", down, true);
+    document.addEventListener("pointerup", up, true);
+    document.addEventListener("pointercancel", up, true);
+    document.addEventListener("selectionchange", selected);
+    node.addEventListener("blur", hide);
+    // The form around the body scrolls too.
+    document.addEventListener("scroll", hide, true);
+    window.addEventListener("resize", hide);
+    return () => {
+      document.removeEventListener("pointerdown", down, true);
+      document.removeEventListener("pointerup", up, true);
+      document.removeEventListener("pointercancel", up, true);
+      document.removeEventListener("selectionchange", selected);
+      node.removeEventListener("blur", hide);
+      document.removeEventListener("scroll", hide, true);
+      window.removeEventListener("resize", hide);
+    };
+  });
 
   /** A link in a letter being written is words to edit, not a way out. */
   function onLinkClick(e: MouseEvent) {
@@ -478,6 +567,24 @@
   }}
 ></div>
 
+{#if bar}
+  <div class="looks" role="toolbar" style:left="{bar.x}px" style:top="{bar.y}px">
+    {#each LOOKS as { look, sign, key } (look)}
+      <!-- Pressed without taking the selection away from the words. -->
+      <button
+        type="button"
+        tabindex="-1"
+        class={look}
+        class:on={bar.on.includes(look)}
+        aria-pressed={bar.on.includes(look)}
+        title={t(`compose.look_${look}`) + key}
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => format(look)}
+      >{sign}</button>
+    {/each}
+  </div>
+{/if}
+
 <style>
   .body {
     flex: 1;
@@ -507,6 +614,43 @@
     color: darkgray;
     pointer-events: none;
   }
+  .looks {
+    position: fixed;
+    z-index: 20;
+    display: flex;
+    gap: 2px;
+    padding: 3px;
+    background: var(--surface-raised);
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-s);
+    box-shadow: var(--shadow-pop);
+  }
+  .looks button {
+    width: 29px;
+    height: 26px;
+    font-size: 14px;
+    color: var(--text);
+    border-radius: var(--radius-s);
+  }
+  .looks button:hover {
+    background: var(--hover);
+  }
+  .looks button.on {
+    background: var(--selected);
+  }
+  .looks .bold {
+    font-weight: 700;
+  }
+  .looks .italic {
+    font-style: italic;
+  }
+  .looks .underline {
+    text-decoration: underline;
+  }
+  .looks .red {
+    color: #d00000;
+    font-weight: 700;
+  }
   .body :global(a) {
     color: #0b57d0;
     text-decoration: underline;
@@ -514,7 +658,8 @@
   }
   /* Colours are chosen for a white page: on a dark one they are shown
      lighter, and highlighted words dark on their own light fill. */
-  :global(:root[data-theme$="-dark"]) .body :global(font[color]) {
+  :global(:root[data-theme$="-dark"]) .body :global(font[color]),
+  :global(:root[data-theme$="-dark"]) .looks .red {
     filter: brightness(1.5);
   }
   :global(:root[data-theme$="-dark"]) .body :global(a) {

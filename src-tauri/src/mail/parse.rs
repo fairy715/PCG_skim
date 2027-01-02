@@ -48,6 +48,8 @@ pub fn parse_headers(
     is_starred: bool,
     has_attachments: bool,
 ) -> NewMessage {
+    let mended = with_words_readable(header_bytes);
+    let header_bytes = mended.as_deref().unwrap_or(header_bytes);
     let parsed = MessageParser::default().parse_headers(header_bytes);
 
     let mut msg = NewMessage {
@@ -307,7 +309,143 @@ pub struct ParsedAttachment {
     pub data: Vec<u8>,
 }
 
+/// The value of parameter `key` in a block of headers, lowercased.
+fn param_in(head: &str, key: &str) -> Option<String> {
+    let at = head.find(key)? + key.len();
+    let value = head[at..].trim_start().strip_prefix('=')?.trim_start();
+    let value = match value.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => value
+            .split(|c: char| c.is_whitespace() || c == ';')
+            .next()?,
+    };
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Older mail programs in Taiwan and China, and many machines to this day,
+/// write names, subjects and file names in the character set of their computer
+/// and say so nowhere, or only about the text. Read as UTF-8 that is rubbish,
+/// and the original is not kept: it is put into UTF-8 before anything is read.
+/// `None` when there is nothing of the kind.
+fn with_words_readable(raw: &[u8]) -> Option<Vec<u8>> {
+    if std::str::from_utf8(raw).is_ok() {
+        return None;
+    }
+    // What the letter says of itself anywhere, then this computer's own.
+    let lower = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    let mut sets: Vec<&'static encoding_rs::Encoding> = Vec::new();
+    for line in raw.split(|b| *b == b'\n').filter(|l| l.len() < 1000) {
+        if sets.len() < 4 && line.windows(8).any(|w| w.eq_ignore_ascii_case(b"charset=")) {
+            let set = param_in(&lower(line), "charset");
+            sets.extend(set.and_then(|s| encoding_rs::Encoding::for_label(s.as_bytes())));
+        }
+    }
+    sets.retain(|set| *set != encoding_rs::UTF_8);
+    sets.push(crate::mail::tnef::encoding_for(
+        crate::mail::tnef::system_code_page(),
+    ));
+    // Latin text is what programs say when they do not know, and fits anything.
+    sets.sort_by_key(|set| *set == encoding_rs::WINDOWS_1252);
+    let set_of = |bytes: &[u8]| {
+        sets.iter().copied().find(|set| {
+            set.decode_without_bom_handling_and_without_replacement(bytes)
+                .is_some()
+        })
+    };
+
+    let lines: Vec<&[u8]> = raw.split_inclusive(|b| *b == b'\n').collect();
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len() + 256);
+    let mut between: Vec<Vec<u8>> = Vec::new();
+    let mut changed = false;
+    // Where the headers being read began, in `out`; `None` in a body.
+    let mut head = Some(0);
+    let is_between = |line: &[u8], between: &[Vec<u8>]| {
+        line.starts_with(b"--")
+            && between
+                .iter()
+                .any(|b| line[2..].len() >= b.len() && line[2..][..b.len()].eq_ignore_ascii_case(b))
+    };
+    let mut at = 0;
+    for (n, line) in lines.iter().enumerate() {
+        at += line.len();
+        let bare = line.trim_ascii_end();
+        let Some(start) = head else {
+            if is_between(bare, &between) && !bare.ends_with(b"--") {
+                head = Some(out.len() + line.len());
+            }
+            out.extend_from_slice(line);
+            continue;
+        };
+        if !bare.is_empty() {
+            match (std::str::from_utf8(line), set_of(line)) {
+                (Err(_), Some(set)) => {
+                    out.extend_from_slice(set.decode_without_bom_handling(line).0.as_bytes());
+                    changed = true;
+                }
+                _ => out.extend_from_slice(line),
+            }
+            continue;
+        }
+        // The headers end here. The same for a text that names no set.
+        head = None;
+        let said = lower(&out[start..]);
+        let kind = said
+            .find("content-type:")
+            .filter(|at| *at == 0 || said.as_bytes()[at - 1] == b'\n');
+        if let Some(b) = kind.and_then(|at| param_in(&said[at..], "boundary")) {
+            if between.len() < 64 {
+                between.push(b.into_bytes());
+            }
+        }
+        let value = kind.map(|at| said[at + 13..].trim_start());
+        if value.is_some_and(|v| v.starts_with("message/rfc822")) {
+            head = Some(out.len() + line.len());
+        }
+        let encoded = ["base64", "quoted-printable"]
+            .iter()
+            .any(|e| param_after(&said, "content-transfer-encoding:", e));
+        let text = value.is_none_or(|v| v.starts_with("text/") && !v.contains("charset"));
+        if text && !encoded && !said.contains("content-disposition: attachment") {
+            let len: usize = lines[n + 1..]
+                .iter()
+                .take_while(|l| !is_between(l.trim_ascii_end(), &between))
+                .map(|l| l.len())
+                .sum();
+            let body = &raw[at..at + len];
+            let whole = std::str::from_utf8(&out[start..]).is_ok();
+            if let (Err(_), Some(set), true) = (std::str::from_utf8(body), set_of(body), whole) {
+                let name = set.name();
+                match kind {
+                    None => out.extend_from_slice(
+                        format!("Content-Type: text/plain; charset={name}\r\n").as_bytes(),
+                    ),
+                    Some(at) => {
+                        let rest = &said[at + 13..];
+                        let skip = rest.len() - rest.trim_start().len();
+                        let len = rest[skip..]
+                            .find(|c: char| c == ';' || c.is_whitespace())
+                            .unwrap_or(rest.len() - skip);
+                        let here = start + at + 13 + skip + len;
+                        out.splice(here..here, format!("; charset={name}").into_bytes());
+                    }
+                }
+                changed = true;
+            }
+        }
+        out.extend_from_slice(line);
+    }
+    changed.then_some(out)
+}
+
+/// Whether the header `name` (with its colon) says `value`.
+fn param_after(head: &str, name: &str, value: &str) -> bool {
+    head.find(name)
+        .is_some_and(|at| head[at + name.len()..].trim_start().starts_with(value))
+}
+
 pub fn parse_body(raw: &[u8]) -> ParsedBody {
+    let readable = with_words_readable(raw);
+    let raw = readable.as_deref().unwrap_or(raw);
     let mended = with_footer_packed(raw).or_else(|| with_parts_found(raw));
     let raw = mended.as_deref().unwrap_or(raw);
     let Some(parsed) = MessageParser::default().parse(raw) else {

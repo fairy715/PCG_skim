@@ -79,6 +79,17 @@ export function printDocument(
 </body></html>`;
 }
 
+/** What is between the margins of an A4 page, in CSS pixels (182 mm). */
+const PAPER_WIDTH = 688;
+
+/** Paper does not scroll: a table wider than the page is made smaller instead
+ *  of losing its last columns. */
+export function fitToPaper(doc: Document): void {
+  const mail = doc.querySelector<HTMLElement>(".mail");
+  if (!mail || mail.scrollWidth <= PAPER_WIDTH + 1) return;
+  mail.style.setProperty("zoom", String(Math.max(0.2, PAPER_WIDTH / mail.scrollWidth)));
+}
+
 /** Open the system print dialog for one message. The page lives in a hidden,
  *  script-free frame for as long as the dialog is up. */
 export function printMessage(html: string): void {
@@ -89,11 +100,12 @@ export function printMessage(html: string): void {
   frame.setAttribute("aria-hidden", "true");
   frame.tabIndex = -1;
   frame.className = "print-frame";
-  frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;";
+  frame.style.cssText = `position:fixed;left:-9999px;bottom:0;width:${PAPER_WIDTH}px;height:1px;border:0;`;
   frame.addEventListener(
     "load",
     () => {
       const win = frame.contentWindow;
+      if (frame.contentDocument) fitToPaper(frame.contentDocument);
       // Gone once the dialog closes; a dialog that never reports back can't
       // leave the frame behind for good either.
       const done = () => frame.remove();

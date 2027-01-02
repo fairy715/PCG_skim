@@ -71,14 +71,28 @@ pub fn is_pst(path: &Path) -> bool {
     }
 }
 
+/// What may stand before the first letter: a byte order mark, empty lines, and
+/// the zeros a crash leaves.
+fn without_lead(bytes: &[u8]) -> &[u8] {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let blank = |b: &u8| matches!(b, 0 | b'\r' | b'\n' | b' ' | b'\t');
+    &bytes[bytes.iter().take_while(|b| blank(b)).count()..]
+}
+
 /// Whether it is an mbox. One that cannot be opened may well be: it is taken
-/// for one, and then named among those that were not read.
-fn starts_with_from(path: &Path) -> bool {
-    let mut head = [0u8; 5];
-    match std::fs::File::open(path) {
-        Ok(mut f) => f.read_exact(&mut head).is_ok() && &head == b"From ",
-        Err(_) => true,
+/// for one, and then named among those that were not read. `sure` asks for the
+/// date as well, which no other text has there.
+fn starts_with_from(path: &Path, sure: bool) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return !sure;
+    };
+    let mut head = Vec::new();
+    if file.take(4096).read_to_end(&mut head).is_err() {
+        return !sure;
     }
+    let head = without_lead(&head);
+    let line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+    line.starts_with(b"From ") && (!sure || has_envelope_date(line))
 }
 
 /// What a file is, by its name and, for names that say nothing, its start.
@@ -86,11 +100,15 @@ fn classify(path: &Path) -> Option<Kind> {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
     match ext.as_deref() {
         Some("eml") => Some(Kind::Eml),
-        // Thunderbird's folder index, and its other bookkeeping.
-        Some("msf" | "dat" | "json" | "sqlite" | "html" | "js" | "txt") => None,
+        // Thunderbird's folder index.
+        Some("msf") => None,
         // Outlook's are imported one by one.
         Some("pst" | "ost") => None,
-        _ => starts_with_from(path).then_some(Kind::Mbox),
+        // Its other bookkeeping, or a folder somebody named "Price.txt".
+        Some("dat" | "json" | "sqlite" | "html" | "js" | "txt") => {
+            starts_with_from(path, true).then_some(Kind::Mbox)
+        }
+        _ => starts_with_from(path, false).then_some(Kind::Mbox),
     }
 }
 
@@ -184,7 +202,8 @@ fn collect(
                 continue;
             };
             let name = entry.file_name().to_string_lossy().into_owned();
-            if kind.is_symlink() || name.starts_with('.') {
+            // "._x" is what a Mac keeps about "x".
+            if kind.is_symlink() || name.starts_with("._") {
                 continue;
             }
             let path = entry.path();
@@ -223,6 +242,13 @@ fn collect(
                             rel: rel_here,
                             kind: Kind::Mbox,
                         });
+                    }
+                    // Mail that is there and not taken is said.
+                    None if is_pst(&path) => {
+                        note(&format!(
+                            "{rel_here} is an Outlook file: import it by itself"
+                        ));
+                        skipped.push(rel_here);
                     }
                     None => {}
                 }
@@ -271,6 +297,8 @@ struct Mbox<R> {
     chunk: Vec<u8>,
     /// Only find where messages start; their bytes are not kept.
     counting: bool,
+    /// The first separator has the envelope date, so the others have it too.
+    dated: bool,
 }
 
 impl<R: BufRead> Mbox<R> {
@@ -283,6 +311,7 @@ impl<R: BufRead> Mbox<R> {
             prev_blank: true,
             chunk: Vec::new(),
             counting: false,
+            dated: false,
         }
     }
 
@@ -312,11 +341,25 @@ impl<R: BufRead> Mbox<R> {
             let line_end = self.chunk.ends_with(b"\n");
             self.at_line_start = line_end;
 
+            // Nothing but blanks so far.
+            let lead = self.current.is_none() && line_start;
+            let line = match lead {
+                true => without_lead(&self.chunk),
+                false => &self.chunk,
+            };
             let separator = line_start
-                && self.chunk.starts_with(b"From ")
-                && (start == 0
-                    || has_envelope_date(&self.chunk)
-                    || (self.prev_blank && is_header_line(self.reader.peek()?)));
+                && line.starts_with(b"From ")
+                && (lead
+                    || has_envelope_date(line)
+                    || (self.prev_blank && {
+                        // "From Monday the new prices apply:" and an address
+                        // below it look like the start of a letter as well.
+                        let next = self.reader.peek()?;
+                        is_header_line(next) && (!self.dated || is_mail_header(next))
+                    }));
+            if separator && self.current.is_none() {
+                self.dated = has_envelope_date(line);
+            }
             if line_start {
                 self.prev_blank = line_end && (self.chunk == b"\n" || self.chunk == b"\r\n");
             } else {
@@ -398,6 +441,32 @@ fn is_header_line(line: &[u8]) -> bool {
         .is_some_and(|colon| colon > 0 && line[..colon].iter().all(u8::is_ascii_graphic))
 }
 
+/// One of the fields that letters start with.
+fn is_mail_header(line: &[u8]) -> bool {
+    let name = line.split(|&b| b == b':').next().unwrap_or_default();
+    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+    name.starts_with("x-")
+        || name.starts_with("content-")
+        || matches!(
+            name.as_str(),
+            "return-path"
+                | "received"
+                | "delivered-to"
+                | "message-id"
+                | "date"
+                | "from"
+                | "to"
+                | "cc"
+                | "subject"
+                | "sender"
+                | "reply-to"
+                | "mime-version"
+                | "status"
+                | "dkim-signature"
+                | "authentication-results"
+        )
+}
+
 /// The envelope date of a `From ` line (`From - Mon Jan  1 00:00:00 2024`),
 /// which running text does not have.
 fn has_envelope_date(line: &[u8]) -> bool {
@@ -408,10 +477,11 @@ fn has_envelope_date(line: &[u8]) -> bool {
         return false;
     };
     let date = rest[space..].trim_ascii_start();
+    let one_of = |word: &[u8], of: &[u8]| of.chunks(3).any(|w| w.eq_ignore_ascii_case(word));
     date.len() >= 20
-        && date[..3].iter().all(u8::is_ascii_alphabetic)
+        && one_of(&date[..3], b"MonTueWedThuFriSatSun")
         && date[3] == b' '
-        && date[4..7].iter().all(u8::is_ascii_alphabetic)
+        && one_of(&date[4..7], b"JanFebMarAprMayJunJulAugSepOctNovDec")
         && date[7] == b' '
         && date.contains(&b':')
 }
@@ -482,6 +552,24 @@ fn state_of(raw: &[u8]) -> State {
     }
 }
 
+/// What a letter without an id is known by: what it says, without the lines
+/// mail programs change about it.
+fn print_of(raw: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let head = crate::db::follow_ups::headers_of(raw).len();
+    for line in raw[..head].split_inclusive(|&b| b == b'\n') {
+        let name = line.split(|&b| b == b':').next().unwrap_or_default();
+        let name = name.to_ascii_lowercase();
+        if !name.starts_with(b"x-mozilla-") && name != b"status" && name != b"x-status" {
+            hash.update(line);
+        }
+    }
+    hash.update(&raw[head..]);
+    let hash = hash.finalize();
+    hash[..16].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// An `.eml` saved again in Notepad starts with a byte order mark, which hid
 /// its first header line, or is in UTF-16, which hid all of it.
 fn without_bom(raw: Vec<u8>) -> Vec<u8> {
@@ -533,13 +621,13 @@ impl Importer<'_> {
     }
 
     /// Whether the message `id` is here, wherever the user has put it since.
+    /// One without an id is known by its size.
     fn has(&self, id: &Option<String>, size: usize) -> Result<bool> {
-        let Some(id) = id else { return Ok(false) };
         let account = self.account_id;
         self.db.with(|conn| {
             conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM messages
-                                WHERE account_id = ?1 AND message_id = ?2 AND size = ?3)",
+                                WHERE account_id = ?1 AND message_id IS ?2 AND size = ?3)",
                 rusqlite::params![account, id, size as i64],
                 |r| r.get(0),
             )
@@ -603,6 +691,14 @@ impl Importer<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// What a letter of `item` is noted as once it is in.
+fn key_of(item: &Item, id: &Option<String>, raw: &[u8]) -> String {
+    match id {
+        Some(id) => format!("{}#{id}#{}", item.rel, raw.len()),
+        None => format!("{}#={}", item.rel, print_of(raw)),
     }
 }
 
@@ -689,10 +785,6 @@ pub fn run_with(
                     break 'items;
                 }
                 tick(&mut progress, &mut report);
-                let key = item.rel.clone();
-                if importer.already.contains(&key) {
-                    continue;
-                }
                 let too_big = std::fs::metadata(&item.path)
                     .map(|m| m.len() > MAX_MESSAGE_BYTES as u64)
                     .unwrap_or(false);
@@ -709,6 +801,15 @@ pub fn run_with(
                         continue;
                     }
                 };
+                // Webmail saves every letter as "message.eml". Up to 1.0.77 they
+                // were known by that name alone.
+                let id = crate::db::follow_ups::message_id_of(&raw);
+                let key = key_of(item, &id, &raw);
+                if importer.already.contains(&key)
+                    || (importer.already.contains(&item.rel) && importer.has(&id, raw.len())?)
+                {
+                    continue;
+                }
                 importer.store(item, key, &raw, &mut progress)?;
             }
             Kind::Mbox => {
@@ -735,27 +836,17 @@ pub fn run_with(
                         }
                     };
                     tick(&mut progress, &mut report);
-                    // Where it stands in the file is how messages were known
-                    // up to 1.0.71, and still is for one without an id.
-                    let place = format!("{}#{start}", item.rel);
-                    let known = importer.already.contains(&place);
                     let Some(raw) = raw else {
-                        if !known {
-                            note(&format!("{} message at {start} is too large", item.rel));
-                            progress.failed += 1;
-                        }
+                        note(&format!("{} message at {start} is too large", item.rel));
+                        progress.failed += 1;
                         continue;
                     };
                     let id = crate::db::follow_ups::message_id_of(&raw);
                     // Thunderbird closes the gaps deleted mail leaves in the
                     // file, and then every message stands somewhere else.
-                    let key = match &id {
-                        Some(id) => format!("{}#{id}#{}", item.rel, raw.len()),
-                        None => place,
-                    };
+                    let key = key_of(item, &id, &raw);
                     // By now another message may stand in that place.
-                    if (known && id.is_none())
-                        || importer.already.contains(&key)
+                    if importer.already.contains(&key)
                         || (by_place && importer.has(&id, raw.len())?)
                     {
                         continue;

@@ -15,8 +15,6 @@
     "core:window:allow-set-title",
     "core:webview:allow-set-webview-zoom",
     "dialog:default",
-    "opener:default",
-    "notification:default",
-    "autostart:default"
+    "opener:default"
   ]
 }

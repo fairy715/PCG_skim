@@ -366,7 +366,7 @@
         onclick={() => void mail.openWaiting()}
         title={`${why} ${t("compose.waiting_open")}`}
       >
-        {#if reason}<span class="warn-icon">⚠</span>{/if}
+        {#if reason || collapsed}<span class="warn-icon">⚠</span>{/if}
         <span class="name why">
           {t("compose.waiting", { n })}{#if reason}<br />{why}{/if}
         </span>

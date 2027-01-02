@@ -13,10 +13,15 @@
   }
 
   async function toggleMaximize() {
-    const w = await win();
-    await w.toggleMaximize();
-    maximized = await w.isMaximized();
+    await (await win()).toggleMaximize();
   }
+
+  // Win+↑, a double-click on the bar or the last session maximize it as well.
+  // (Every such change, and no other way to hear of one, resizes the page.)
+  async function lookAgain() {
+    maximized = await (await win()).isMaximized();
+  }
+  $effect(() => void lookAgain().catch(() => {}));
 
   async function close() {
     if (onclose) {
@@ -26,6 +31,8 @@
     (await win()).close();
   }
 </script>
+
+<svelte:window onresize={() => void lookAgain().catch(() => {})} />
 
 <header class="titlebar" data-tauri-drag-region>
   <span class="title" data-tauri-drag-region>{title}</span>

@@ -23,6 +23,9 @@
   --sidebar-w: 224px;
   --list-w: 372px;
 
+  /* selected text: a shade of the text's own colour, as violet is the AI's */
+  --selection: color-mix(in srgb, var(--text) 16%, transparent);
+
   /* cold · light (classic) — also the fallback when no data-theme is set yet */
   --bg: #f7f7f6;
   --surface: #ffffff;

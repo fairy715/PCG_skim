@@ -10,6 +10,8 @@ const ALLOWED: &[&str] = &[
     "active_account",
     "locale",
     "theme",
+    "zoom",
+    "list_sort",
     "images_policy",
     "notifications",
     "group_threads",
@@ -64,13 +66,19 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, 
 }
 
 #[tauri::command]
-pub async fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Result<()> {
+pub async fn set_setting(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    key: String,
+    value: String,
+) -> Result<()> {
     if !ALLOWED.contains(&key.as_str()) {
         return Err(SkimError::other(
             "settings",
             format!("unknown setting: {key}"),
         ));
     }
+    let locale = (key == "locale").then(|| value.clone());
     state
         .db
         .call(move |conn| {
@@ -85,7 +93,11 @@ pub async fn set_setting(state: State<'_, AppState>, key: String, value: String)
             }
             queries::set_setting(conn, &key, &value).map(Ok)
         })
-        .await?
+        .await??;
+    if let Some(locale) = locale {
+        crate::relabel_tray(&app, &locale);
+    }
+    Ok(())
 }
 
 /// The stored key goes to whatever server `custom_base_url` names, so that
@@ -154,7 +166,11 @@ pub fn log_frontend_error(message: String) {
 /// looking (see `update_moment`) — the new build then comes back in the tray
 /// the way the old one was, instead of popping a window up.
 #[tauri::command]
-pub async fn prepare_update(state: State<'_, AppState>, show: Option<bool>) -> Result<()> {
+pub async fn prepare_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    show: Option<bool>,
+) -> Result<()> {
     let relaunch = if show.unwrap_or(true) { "1" } else { "hidden" };
     let started = std::time::Instant::now();
 
@@ -186,6 +202,12 @@ pub async fn prepare_update(state: State<'_, AppState>, show: Option<bool>) -> R
     })
     .await;
     let parked_ms = started.elapsed().as_millis();
+
+    // The installer ends the process, which skips what an ordinary exit saves.
+    {
+        use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+        let _ = app.save_window_state(StateFlags::all() & !StateFlags::VISIBLE);
+    }
 
     // Fold the WAL back into the database. Without this the hard exit leaves
     // megabytes of journal for the freshly installed build to recover on its
@@ -328,4 +350,40 @@ pub(super) fn idle_secs() -> u64 {
 #[cfg(not(windows))]
 pub(super) fn idle_secs() -> u64 {
     0
+}
+
+#[cfg(test)]
+mod review_tests {
+    /// Every key the frontend writes with `setSetting("…")` must be one the
+    /// backend stores and hands back.
+    #[test]
+    fn every_setting_the_ui_writes_is_kept() {
+        fn walk(dir: &std::path::Path, out: &mut std::collections::BTreeSet<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "ts" || x == "svelte") {
+                    let s = std::fs::read_to_string(&p).unwrap();
+                    for part in s.split("setSetting(\"").skip(1) {
+                        out.insert(part.split('"').next().unwrap().to_string());
+                    }
+                }
+            }
+        }
+        let mut keys = Default::default();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src"),
+            &mut keys,
+        );
+        assert!(keys.contains("theme"));
+        let lost: Vec<_> = keys
+            .iter()
+            .filter(|k| !super::ALLOWED.contains(&k.as_str()))
+            .collect();
+        assert!(
+            lost.is_empty(),
+            "written by the UI, refused by the core: {lost:?}"
+        );
+    }
 }

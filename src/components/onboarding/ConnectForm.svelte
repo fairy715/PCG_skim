@@ -4,7 +4,7 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import {
     api,
-    errorMessage,
+    serverErrorText,
     errorCode,
     credentialStoreError,
     type AddAccountInput,
@@ -88,7 +88,7 @@
     else if (code === "microsoft_personal_account") error = t("onb.err_microsoft_personal");
     else if (code === "imap_disabled_work") error = t("onb.err_imap_disabled_work");
     else if (code === "pop3_disabled_work") error = t("onb.err_pop3_disabled_work");
-    else error = errorMessage(e);
+    else error = serverErrorText(e);
   }
 
   async function onEmailChange() {

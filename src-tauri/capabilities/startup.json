@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "startup",
+  "description": "Start with Windows. The switch is in Settings, which only the main window has.",
+  "windows": ["main"],
+  "permissions": ["autostart:default"]
+}

@@ -627,11 +627,11 @@ let bare: Env | undefined;
 /** How text inside an element of the body looks, in text that looks `fmt`. */
 export function fmtWithin(el: Element, fmt: Fmt): Fmt {
   bare ??= { rules: [], probe: document.implementation.createHTMLDocument("").createElement("span") };
-  return linked(within(el.tagName.toUpperCase(), el, lookOf(el, bare), fmt));
+  return within(el.tagName.toUpperCase(), el, lookOf(el, bare), fmt);
 }
 
-/** A link looks like a link: what the page it came from drew it in is not
- *  the writer's. */
+/** A pasted link looks like a link: what the page it came from drew it in is
+ *  not the writer's. */
 const linked = (fmt: Fmt): Fmt =>
   fmt.href ? { ...fmt, color: null, back: null, underline: false } : fmt;
 
@@ -788,6 +788,18 @@ let pen: OffscreenCanvasRenderingContext2D | null | undefined;
  *  what text and paper are by default wherever it was copied, and would be
  *  wrong on the other of a light and a dark screen. */
 export function inkOf(value: string | null): string | null {
+  const rgb = rgbOf(value);
+  if (!rgb) return null;
+  const most = Math.max(...rgb);
+  return most - Math.min(...rgb) >= (most < 112 ? 64 : 40)
+    ? `#${rgb.map((c) => c.toString(16).padStart(2, "0")).join("")}`
+    : null;
+}
+
+/** Near white, and not a colour. */
+const isLight = (value: string | null) => !inkOf(value) && Math.min(...(rgbOf(value) ?? [0])) > 176;
+
+function rgbOf(value: string | null): number[] | null {
   let hex = value;
   if (hex && !hex.startsWith("#")) {
     pen ??= new OffscreenCanvas(1, 1).getContext("2d");
@@ -796,10 +808,7 @@ export function inkOf(value: string | null): string | null {
     pen.fillStyle = hex;
     hex = String(pen.fillStyle);
   }
-  const rgb = /^#(..)(..)(..)$/.exec(hex ?? "")?.slice(1).map((c) => Number.parseInt(c, 16));
-  if (!rgb) return null;
-  const most = Math.max(...rgb);
-  return most - Math.min(...rgb) >= (most < 112 ? 64 : 40) ? hex : null;
+  return /^#(..)(..)(..)$/.exec(hex ?? "")?.slice(1).map((c) => Number.parseInt(c, 16)) ?? null;
 }
 
 /** What Word writes before the words of a list's item: its number, kept as it
@@ -898,6 +907,8 @@ export function pastedParts(html: string, own?: (el: Element) => TablePart | nul
       while (runs.length > 0) {
         const end = runs[runs.length - 1];
         end.text = end.text.trimEnd();
+        // The mark above a signature is known by its space.
+        if (runs.length === 1 && end.text === "--") end.text = "-- ";
         if (end.text) break;
         runs.pop();
       }
@@ -994,6 +1005,8 @@ export function pastedParts(html: string, own?: (el: Element) => TablePart | nul
       // The fill of a whole block is the page it came from; the fill of some
       // words is a highlighter.
       next.back = block ? fmt.back : inkOf(next.back);
+      // White on a dark fill goes with it: black would not be read there.
+      if (next.back && isLight(next.color)) next.back = null;
       next.color = inkOf(next.color);
       const list = tag === "UL" || tag === "OL";
       walk(el, linked(next), look.pre ?? (pre || tag === "PRE"), depth + (list ? 1 : 0), look.flex);

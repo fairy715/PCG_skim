@@ -353,8 +353,45 @@
     caretToEnd();
   }
 
-  /** Put an image staged on the draft into the text, at the caret. */
-  export function insertImage(cid: string) {
+  /** Where the caret is, or the words that are selected. It keeps its place
+   *  in the text while that is written on. */
+  export function spot(): Range | null {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0 || !el?.contains(sel.anchorNode)) return null;
+    return sel.getRangeAt(0).cloneRange();
+  }
+
+  /** Put an image staged on the draft into the text: at `at`, where the caret
+   *  was when it was pasted, or else where it is. */
+  export function insertImage(cid: string, at: Range | null = null) {
+    if (!el) return;
+    const sel = window.getSelection();
+    const now = spot();
+    const moved =
+      !!at && el.contains(at.startContainer) &&
+      (!now || document.activeElement !== el ||
+        now.compareBoundaryPoints(Range.START_TO_START, at) !== 0 ||
+        now.compareBoundaryPoints(Range.END_TO_END, at) !== 0);
+    if (!moved || !at || !sel) {
+      putImage(cid);
+      return;
+    }
+    // The writer has gone on: the picture goes where it was meant to, and
+    // they stay where they are.
+    const active = document.activeElement;
+    at.collapse(false);
+    el.focus();
+    sel.removeAllRanges();
+    sel.addRange(at);
+    putImage(cid);
+    if (active instanceof HTMLElement && active !== el) active.focus();
+    else if (now) {
+      sel.removeAllRanges();
+      sel.addRange(now);
+    }
+  }
+
+  function putImage(cid: string) {
     if (!el) return;
     needCaret();
     const img = imageNode(cid);

@@ -57,7 +57,13 @@ const STYLE_ALLOWED: &[&str] = &[
     // in `bidi_value_ok`.
     "direction",
     "unicode-bidi",
+    // Only what we write ourselves around words of another: see `filter_style`.
+    "overflow",
 ];
+
+/// Around words that are another's: what is in it stays in it, and is not
+/// drawn over what stands above.
+const KEPT_IN: &str = "overflow:auto";
 
 /// Only the values that set a direction. `bidi-override` and
 /// `isolate-override` reorder the characters on screen against their logical
@@ -137,6 +143,13 @@ fn filter_style(value: &str) -> Option<String> {
         {
             continue;
         }
+        // Nothing is pulled out of its place, over what is beside it.
+        if prop.starts_with("margin") && val_lower.contains(['-', '(']) {
+            continue;
+        }
+        if prop == "overflow" && val_lower != "auto" {
+            continue;
+        }
         // A viewport- or percentage-relative height lets email content size
         // itself to the iframe viewport, which our auto-height measurement then
         // grows — a feedback loop that ratchets the frame up to its cap. Email
@@ -151,6 +164,14 @@ fn filter_style(value: &str) -> Option<String> {
             continue;
         }
         kept.push(format!("{prop}:{val}"));
+    }
+    // With a size to it, a box could cut words off that are then quoted unseen.
+    if kept.iter().any(|decl| {
+        ["width", "height", "max-", "min-"]
+            .iter()
+            .any(|p| decl.starts_with(p))
+    }) {
+        kept.retain(|decl| !decl.starts_with("overflow"));
     }
     if kept.is_empty() {
         None
@@ -290,9 +311,8 @@ pub fn by_itself(html: &str) -> String {
     if crate::mail::html_budget::too_costly(html) {
         return text_to_html(&crate::mail::parse::html_to_text(html));
     }
-    email_cleaner(|value| Some(value.to_string()))
-        .clean(html)
-        .to_string()
+    let clean = email_cleaner(|value| Some(value.to_string())).clean(html);
+    format!("<div style=\"{KEPT_IN}\">{clean}</div>")
 }
 
 /// Sanitize an HTML email body.
@@ -888,10 +908,52 @@ fn hides(tag: &str) -> bool {
 fn zero_size(tag: &str) -> Option<bool> {
     styles_of(tag)
         .filter(|(prop, _)| *prop == "font-size")
-        .filter_map(|(_, val)| unreadable_size(&val.to_ascii_lowercase()))
+        .filter_map(|(_, val)| size_of_text(&val.to_ascii_lowercase()))
         .last()
         // `<font size="3">` is a size of its own.
-        .or_else(|| (tag.starts_with("<font") && tag.contains(" size=\"")).then_some(false))
+        .or_else(|| {
+            let own = tag.starts_with("<font") && attribute(tag, "size").is_some();
+            own.then_some(Seen::Yes)
+        })
+        .and_then(Seen::by_itself)
+}
+
+/// Whether a value makes text that can be seen.
+#[derive(Clone, Copy)]
+enum Seen {
+    Yes,
+    No,
+    /// As much as that of the element around it.
+    AsAround,
+}
+impl Seen {
+    /// Whether it hides the text, if it says so without the one around it.
+    fn by_itself(self) -> Option<bool> {
+        match self {
+            Seen::Yes => Some(false),
+            Seen::No => Some(true),
+            Seen::AsAround => None,
+        }
+    }
+}
+
+/// Values that take over what the element around it has.
+const TAKEN_OVER: [&str; 4] = ["inherit", "unset", "revert", "revert-layer"];
+
+/// The same of a font size; `None` for what is not one.
+fn size_of_text(val: &str) -> Option<Seen> {
+    let of_around = ["smaller", "larger"];
+    if TAKEN_OVER.contains(&val) || of_around.contains(&val) {
+        return Some(Seen::AsAround);
+    }
+    let unseen = unreadable_size(val)?;
+    let unit = val.trim_start_matches(|c: char| c.is_ascii_digit() || "+-.".contains(c));
+    Some(match (unseen, unit) {
+        (true, _) => Seen::No,
+        // One and a half times nothing is nothing.
+        (false, "em" | "ex" | "ch" | "%") => Seen::AsAround,
+        _ => Seen::Yes,
+    })
 }
 
 /// Whether a font size is too small to see; `None` for what is not a size.
@@ -907,7 +969,7 @@ fn unreadable_size(val: &str) -> Option<bool> {
     }
     let unit = val.trim_start_matches(|c: char| c.is_ascii_digit() || "+-.".contains(c));
     let Ok(number) = val[..val.len() - unit.len()].parse::<f32>() else {
-        let named = ["small", "medium", "large", "inherit", "initial", "unset"];
+        let named = ["small", "medium", "large", "initial"];
         return named
             .iter()
             .any(|name| val.ends_with(name))
@@ -929,9 +991,14 @@ fn clear_color(tag: &str) -> Option<bool> {
         .filter(|(prop, _)| *prop == "color")
         .map(|(_, val)| {
             let val = val.to_ascii_lowercase();
+            if TAKEN_OVER.contains(&val.as_str()) || val == "currentcolor" {
+                return None;
+            }
             if let Some(hex) = val.strip_prefix('#') {
-                return matches!(hex.len(), 4 | 8)
-                    && hex[hex.len() / 4 * 3..].bytes().all(|b| b == b'0');
+                return Some(
+                    matches!(hex.len(), 4 | 8)
+                        && hex[hex.len() / 4 * 3..].bytes().all(|b| b == b'0'),
+                );
             }
             let alpha = || {
                 let inside = val.split_once('(')?.1.trim_end_matches(')');
@@ -941,17 +1008,35 @@ fn clear_color(tag: &str) -> Option<bool> {
                     .collect();
                 parts.get(3)?.trim_end_matches('%').parse::<f32>().ok()
             };
-            val == "transparent" || alpha().is_some_and(|a| a < 0.02)
+            Some(val == "transparent" || alpha().is_some_and(|a| a < 0.02))
         })
         .last()
-        .or_else(|| (tag.starts_with("<font") && tag.contains(" color=\"")).then_some(false))
+        .or_else(|| {
+            let own = tag.starts_with("<font") && attribute(tag, "color").is_some();
+            own.then_some(Some(false))
+        })
+        .flatten()
+}
+
+/// What an attribute of a serialized tag says, as it is written there.
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = tag;
+    // Each value is in quotes, with those in it written as entities: what
+    // looks like an attribute inside of one is none.
+    while let Some((before, after)) = rest.split_once("=\"") {
+        let (value, next) = after.split_once('"')?;
+        if before.rsplit(char::is_whitespace).next() == Some(name) {
+            return Some(value);
+        }
+        rest = next;
+    }
+    None
 }
 
 /// The declarations [`filter_style`] left on a serialized tag.
 fn styles_of(tag: &str) -> impl Iterator<Item = (&str, &str)> {
-    tag.split_once(" style=\"")
-        .and_then(|(_, rest)| rest.split_once('"'))
-        .map_or("", |(style, _)| style)
+    attribute(tag, "style")
+        .unwrap_or_default()
         .split(';')
         .filter_map(|decl| decl.split_once(':'))
         .map(|(prop, val)| (prop.trim(), val.trim()))
@@ -1185,7 +1270,7 @@ pub fn outgoing_html_quoting(
         inside.push_str(&format!("<div style=\"{OUTGOING_FONT}\">{gap}{head}</div>"));
     }
     inside.push_str(&format!(
-        "<blockquote style=\"{OUTGOING_QUOTE_STYLE}\">{}</blockquote>",
+        "<blockquote style=\"{OUTGOING_QUOTE_STYLE};{KEPT_IN}\">{}</blockquote>",
         quoted.html
     ));
     for id in quoted.images {
@@ -1225,7 +1310,11 @@ fn next_address(text: &str, from: usize) -> Option<std::ops::Range<usize>> {
             continue;
         }
         let end = tail
-            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<')
+            .find(|c: char| {
+                // Chinese is written without a space after an address.
+                let chinese_mark = matches!(c, '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}');
+                c.is_whitespace() || c == '"' || c == '\'' || c == '<' || chinese_mark
+            })
             .unwrap_or(tail.len());
         // The text is already escaped, so the `>` that closes
         // `<https://example.com>` reads `&gt;` here — and a hard space
@@ -2307,7 +2396,7 @@ mod tests {
                  see <a href=\"https://example.com/a\" rel=\"noopener noreferrer\">https://example.com/a</a> \
                  &amp; &lt;b&gt;<br><br>-- <br>Alex</div>\
                  <div style=\"{OUTGOING_FONT}\"><br>On 2026-12-23 09:14, Kiya &lt;kiya@asics.com&gt; wrote:</div>\
-                 <blockquote style=\"margin:0 0 0 0.8ex;border-left:1px solid #cccccc;padding-left:1ex;{OUTGOING_FONT}\">\
+                 <blockquote style=\"margin:0 0 0 0.8ex;border-left:1px solid #cccccc;padding-left:1ex;{OUTGOING_FONT};{KEPT_IN}\">\
                  <p>Schedule <b>confirmed</b>.</p></blockquote></body></html>\r\n"
             )
         );
@@ -2571,5 +2660,149 @@ mod tests {
         assert_eq!(count("<div"), count("</div"));
         assert_eq!(count("<td"), count("</td"));
         assert!(quote("<div style=\"display:none\">all of it</div>").is_none());
+    }
+
+    /// An address in Chinese text ends where the Chinese does.
+    #[test]
+    fn an_address_ends_at_chinese_punctuation() {
+        let mut wrong = Vec::new();
+        for (text, address) in [
+            ("請看https://pci.co.id/a。謝謝", "https://pci.co.id/a"),
+            (
+                "請看 https://pci.co.id/a，明天前回覆",
+                "https://pci.co.id/a",
+            ),
+            ("（https://pci.co.id/a）", "https://pci.co.id/a"),
+            ("「https://pci.co.id/a」", "https://pci.co.id/a"),
+            (
+                "https://pci.co.id/a；https://pci.co.id/b",
+                "https://pci.co.id/a",
+            ),
+            ("https://pci.co.id/a、b", "https://pci.co.id/a"),
+            ("https://pci.co.id/a\u{3000}ok", "https://pci.co.id/a"),
+        ] {
+            let typed = text_as_html(text);
+            for (from, html) in [
+                ("read", text_to_html(text)),
+                (
+                    "sent",
+                    outgoing_html(&format!("<b>x</b><br>{typed}"), &[])
+                        .unwrap()
+                        .html,
+                ),
+            ] {
+                if !html.contains(&format!("<a href=\"{address}\"")) {
+                    wrong.push(format!(
+                        "{from}: {}",
+                        html.split("<a href=").nth(1).unwrap_or("none")
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A quoted original cannot be drawn over the words of whoever quotes it.
+    #[test]
+    fn a_quote_stays_below_the_reply() {
+        for style in [
+            "margin-top:-400px",
+            "margin:-400px 0 0 0",
+            "margin-bottom:-400px",
+            "margin-top:calc(0px - 400px)",
+            "margin-left:-9999px",
+        ] {
+            let q = quote_html(
+                &format!("<p>hi</p><div style=\"{style}\"><span style=\"display:inline-block;background:#fff;width:600px;height:300px\">Pay 111-222</span></div>"),
+                &HashMap::new(),
+            )
+            .unwrap();
+            assert!(
+                !q.html.contains("400px") && !q.html.contains("-9999px"),
+                "{style}: {}",
+                q.html
+            );
+        }
+    }
+
+    /// More ways of hiding text that the quote passes on.
+    #[test]
+    fn hidden_text_is_not_quoted() {
+        let mut kept = Vec::new();
+        for html in [
+            "<p>a<a title=\"x style=\" style=\"display:none\">secret</a></p>",
+            "<p>a<a title=\"x style=\" style=\"font-size:0\">secret</a></p>",
+            "<p>a</p><div style=\"font-size:0\"><span style=\"font-size:1em\">secret</span></div>",
+            "<p>a</p><div style=\"font-size:0\"><span style=\"font-size:100%\">secret</span></div>",
+            "<p>a</p><div style=\"font-size:0\"><span style=\"font-size:inherit\">secret</span></div>",
+            "<p>a</p><div style=\"color:transparent\"><span style=\"color:inherit\">secret</span></div>",
+            "<p>a</p><div style=\"color:transparent\"><span style=\"color:currentcolor\">secret</span></div>",
+            "<p>a</p><div style=\"color:transparent\"><font face=\"x color=\">secret</font></div>",
+            "<p>a<span style=\"color:hsla(0,0%,0%,0)\">secret</span></p>",
+            "<p>a<span style=\"color:hsl(0 0% 0% / 0%)\">secret</span></p>",
+        ] {
+            let q = quote_html(html, &HashMap::new()).unwrap();
+            if q.html.contains("secret") {
+                kept.push(q.html);
+            }
+        }
+        assert!(kept.is_empty(), "{kept:#?}");
+    }
+
+    /// The gateway's part cannot be covered by the part beside it.
+    #[test]
+    fn a_part_by_itself_does_not_reach_over_another() {
+        let part = by_itself("<div style=\"margin-top:-90px\"><span style=\"display:inline-block;background:#fff;width:900px;height:90px\"></span></div>");
+        assert!(!part.contains("-90px"), "{part}");
+    }
+
+    /// Nothing typed is lost or changed on the way out: marks, spaces,
+    /// right-to-left and Asian text, whatever it looks like.
+    #[test]
+    fn nothing_typed_is_lost_on_the_way_out() {
+        let words = |html: &str| -> String {
+            pieces(html)
+                .iter()
+                .filter_map(|p| match p {
+                    Piece::Text(t) => Some(*t),
+                    Piece::Tag(_) => None,
+                })
+                .collect::<String>()
+                .replace("&nbsp;", " ")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&")
+        };
+        for text in [
+            "  two  spaces ",
+            "a & b < c > d \" ' &amp; &nbsp;",
+            "中文　全形　空格",
+            "مرحبا بالعالم 123",
+            "👨‍👩‍👧 é e\u{301}",
+            "tab\tx",
+            "\u{a0}hard",
+            "http:// no https://x.com/a?b=1&c=2#d.",
+        ] {
+            for html in [
+                format!("<b>{}</b>", text_as_html(text)),
+                format!(
+                    "<span style=\"color:#d00000\">{}</span>",
+                    text_as_html(text)
+                ),
+                format!(
+                    "<table><tr><td>{0}</td><td>{0}</td></tr></table>",
+                    text_as_html(text)
+                ),
+            ] {
+                let out = outgoing_body(&html, &[]).unwrap().body;
+                let want = text.replace('\u{a0}', " ");
+                let want = if html.starts_with("<table") {
+                    want.repeat(2)
+                } else {
+                    want.replace('\t', "    ")
+                };
+                assert_eq!(words(&out), want, "{out}");
+            }
+        }
     }
 }

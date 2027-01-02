@@ -1126,11 +1126,9 @@ mod tests {
             let (before, _) = shown.split_once("<p>External sender</p>").expect(open);
             for tag in ["<div", "<a "] {
                 let end = tag.trim().replace('<', "</");
-                assert_eq!(
-                    before.matches(tag).count(),
-                    before.matches(&end).count(),
-                    "{shown}"
-                );
+                // In a box of its own, and nothing else open.
+                let open = before.matches(tag).count() - before.matches(&end).count();
+                assert_eq!(open, usize::from(tag == "<div"), "{shown}");
             }
         }
         // A file that happens to be text is still a file.

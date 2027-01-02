@@ -124,6 +124,20 @@ pub fn remove(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// How many bytes of pictures are shown in the text of a draft and in what it
+/// quotes: they go along like the files do.
+pub fn inline_bytes(conn: &Connection, draft_id: i64) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT coalesce(sum(length(a.data)), 0)
+         FROM draft_attachments a JOIN drafts d ON d.id = a.draft_id
+         WHERE a.draft_id = ?1 AND a.content_id IS NOT NULL
+           AND (instr(coalesce(d.body_html, ''), a.content_id)
+                OR (d.quote_on = 1 AND instr(coalesce(d.quote_html, ''), a.content_id)))",
+        [draft_id],
+        |r| r.get(0),
+    )
+}
+
 /// Load full attachment payloads (filename, MIME type, bytes) for the send
 /// path. Ordinary attachments only — images inside the body travel with the
 /// HTML that shows them, see [`load_inline`].

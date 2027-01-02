@@ -325,6 +325,8 @@ export const api = {
   listDraftAttachments: (draftId: number) =>
     invoke<DraftAttachment[]>("list_draft_attachments", { draftId }),
   /** What a forward could not take along; null when it has everything. */
+  /** Bytes of the pictures in the text and in the quote. */
+  draftPicturesSize: (draftId: number) => invoke<number>("draft_pictures_size", { draftId }),
   draftLeftOut: (draftId: number) =>
     invoke<{ original: boolean; files: string[] } | null>("draft_left_out", { draftId }),
   removeDraftAttachment: (attachmentId: number) =>

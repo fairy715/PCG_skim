@@ -70,6 +70,11 @@ const BUSY: std::time::Duration = std::time::Duration::from_secs(5);
 /// connector may be the one that is bringing a large database up to date.
 const OPENING: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The version this build brings a database to.
+pub fn latest_version() -> i64 {
+    MIGRATIONS.len() as i64
+}
+
 /// The version of the database at `path`, when it can be read at all.
 pub fn version_of(path: &Path) -> Option<i64> {
     let conn =

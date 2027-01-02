@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod backup;
 pub mod badge;
 pub mod brand;
 pub mod commands;
@@ -261,6 +262,11 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir).ok();
             notify::register_aumid();
             notify::register_url_scheme();
+            // Fork: a restore that has been put together takes effect here.
+            let restored = backup::finish(&data_dir).unwrap_or_else(|e| {
+                append_log("skim-backup.log", &format!("cannot change over: {e}"));
+                false
+            });
             let db = match open_database(&data_dir) {
                 Ok(db) => db,
                 Err(e) => cannot_start(&data_dir, &e),
@@ -331,7 +337,7 @@ pub fn run() {
                 );
             }
             let minimized = std::env::args().any(|a| a == "--minimized");
-            if (!minimized && !update_hidden) || update_relaunch {
+            if (!minimized && !update_hidden) || update_relaunch || restored {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.show();
                     let _ = window.set_focus();
@@ -383,11 +389,16 @@ pub fn run() {
             // paints it after its first inbox sync attempt (cached counts are
             // the fallback when that attempt fails), see `Engine::sync_inbox`.
 
+            // Fork: the daily backup, if a folder for it has been picked.
+            tauri::async_runtime::spawn(commands::backup::daily(app.handle().clone()));
+
             // Attachments opened yesterday or before.
             let opened = data_dir.join(OPENED_DIR);
+            let aside = data_dir.clone();
             std::thread::spawn(move || {
                 let day = std::time::Duration::from_secs(86_400);
                 mail::attachment_files::sweep_opened(&opened, day);
+                backup::sweep(&aside);
             });
             // A successful self-update leaves the installer behind in
             // `%TEMP%\Skim-{version}-updater-{rand}\` — the updater plugin
@@ -539,6 +550,14 @@ pub fn run() {
             commands::settings::prepare_update,
             commands::settings::update_not_installed,
             commands::settings::update_moment,
+            commands::backup::backup_status,
+            commands::backup::choose_backup_folder,
+            commands::backup::turn_backup_off,
+            commands::backup::backup_now,
+            commands::backup::stop_backup,
+            commands::backup::find_backups,
+            commands::backup::restore_backup,
+            commands::backup::restored_from,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

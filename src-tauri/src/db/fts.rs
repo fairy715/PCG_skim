@@ -48,10 +48,21 @@ pub fn spaced(text: &str) -> Cow<'_, str> {
 /// The id below which messages may still be indexed the old way; 0 when none
 /// are left.
 const BELOW_KEY: &str = "fts_cjk_below";
+/// Set while the index is made again from nothing.
+const EMPTY_KEY: &str = "fts_empty_below";
+
+/// The index is empty, after a restore: everything is to be indexed.
+pub fn index_anew(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", [BELOW_KEY])?;
+    queries::set_setting(conn, EMPTY_KEY, "1")
+}
 
 /// Index some of the older messages anew, newest first, for at most `budget`.
 /// Returns whether there are more.
-fn catch_up_some(conn: &mut Connection, budget: std::time::Duration) -> rusqlite::Result<bool> {
+pub(crate) fn catch_up_some(
+    conn: &mut Connection,
+    budget: std::time::Duration,
+) -> rusqlite::Result<bool> {
     let started = std::time::Instant::now();
     let below: i64 = match queries::get_setting(conn, BELOW_KEY)?.and_then(|v| v.parse().ok()) {
         Some(0) => return Ok(false),
@@ -61,6 +72,7 @@ fn catch_up_some(conn: &mut Connection, budget: std::time::Duration) -> rusqlite
         })?,
     };
     let tx = conn.transaction()?;
+    let all = queries::get_setting(&tx, EMPTY_KEY)?.is_some();
     let mut next = below;
     loop {
         type Row = (
@@ -92,9 +104,10 @@ fn catch_up_some(conn: &mut Connection, budget: std::time::Duration) -> rusqlite
             next = 0;
             break;
         };
-        if [&subject, &from, &to, &cc, &body]
-            .iter()
-            .any(|t| t.as_deref().is_some_and(|t| t.contains(is_cjk)))
+        if all
+            || [&subject, &from, &to, &cc, &body]
+                .iter()
+                .any(|t| t.as_deref().is_some_and(|t| t.contains(is_cjk)))
         {
             queries::fts_index_body(&tx, id, body.as_deref().unwrap_or(""))?;
         }
@@ -104,6 +117,9 @@ fn catch_up_some(conn: &mut Connection, budget: std::time::Duration) -> rusqlite
         }
     }
     queries::set_setting(&tx, BELOW_KEY, &next.to_string())?;
+    if next == 0 {
+        tx.execute("DELETE FROM settings WHERE key = ?1", [EMPTY_KEY])?;
+    }
     tx.commit()?;
     Ok(next > 0)
 }

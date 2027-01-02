@@ -16,6 +16,7 @@
   import { ui, ZOOMS } from "../../lib/stores/ui.svelte";
   import { updater } from "../../lib/stores/update.svelte";
   import type { Account, Lightness, Temperature, SyncReason } from "../../lib/types";
+  import BackupCard from "./BackupCard.svelte";
   import ConnectForm from "../onboarding/ConnectForm.svelte";
   import { isArchive, isLocalMailbox } from "../../lib/accounts";
   import ShibaThinking from "../ShibaThinking.svelte";
@@ -970,6 +971,7 @@
     ["account", "settings.pop3_keep", "keep days server pop3 delete 保留 天"],
     ["account", "settings.directory", "ldap directory address book colleague 通訊錄"],
     ["account", "settings.backup", "export mbox backup 匯出 備份"],
+    ["account", "backup.title", "backup restore nas disk new computer 備份 還原 換電腦 cadangan"],
     ["account", "settings.move_house", "import pst thunderbird outlook mbox eml 匯入"],
     ["account", "settings.add_account", "add account 新增 帳號"],
     ["account", "settings.remove_account", "remove disconnect delete account 刪除"],
@@ -1432,6 +1434,8 @@
                 <button class="ghost" onclick={() => (addingAccount = true)}>＋ {t("settings.add_account")}</button>
               </div>
             </div>
+
+            <BackupCard restorable={mail.accounts.length > 0} />
 
             <div class="rare">
               {#each mail.accounts as account (account.id)}

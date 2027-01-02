@@ -298,13 +298,13 @@ pub async fn update_moment(app: AppHandle, state: State<'_, AppState>) -> Result
     Ok(UpdateMoment {
         idle_secs: idle_secs(),
         hidden,
-        busy: composing || moving_mail || sending,
+        busy: composing || moving_mail || sending || super::backup::is_restoring(),
         exporting,
     })
 }
 
 #[cfg(windows)]
-fn idle_secs() -> u64 {
+pub(super) fn idle_secs() -> u64 {
     use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut info = LASTINPUTINFO {
@@ -321,6 +321,6 @@ fn idle_secs() -> u64 {
 }
 
 #[cfg(not(windows))]
-fn idle_secs() -> u64 {
+pub(super) fn idle_secs() -> u64 {
     0
 }

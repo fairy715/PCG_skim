@@ -336,6 +336,18 @@ export const api = {
   /** Everything unread in a folder (or, by role, the unified view's folder) read. */
   markFolderRead: (folderId: number | null, role: string | null) =>
     invoke<number>("mark_folder_read", { folderId, role }),
+  backupStatus: () => invoke<BackupStatus>("backup_status"),
+  /** False when no folder was picked. The first backup begins at once. */
+  chooseBackupFolder: () => invoke<boolean>("choose_backup_folder"),
+  turnBackupOff: () => invoke<void>("turn_backup_off"),
+  backupNow: () => invoke<void>("backup_now"),
+  stopBackup: () => invoke<void>("stop_backup"),
+  /** Null when no folder was picked. */
+  findBackups: () => invoke<FoundBackup[] | null>("find_backups"),
+  /** Comes back only if it failed: the app starts again with the backup. */
+  restoreBackup: (path: string, at: number) => invoke<void>("restore_backup", { path, at }),
+  /** The moment a restore brought the mailbox back to, until it was `seen`. */
+  restoredFrom: (seen: boolean) => invoke<number | null>("restored_from", { seen }),
   exportMbox: (accountId: string) =>
     invoke<{ path: string; folders: number; messages: number; missing: number } | null>("export_mbox", { accountId }),
   /** A folder at the top level, or inside `parentId`. "/" in `name` nests further. */
@@ -404,6 +416,32 @@ export interface AddressSuggestion {
   detail?: string | null;
 }
 
+/** How the automatic backup stands (fork addition). */
+export interface BackupStatus {
+  /** The folder the user picked; null while there is no backup. */
+  dir: string | null;
+  /** Unix seconds of the last one. */
+  last: number | null;
+  /** Why the last try failed: a code, see `backupErrorText`. */
+  error: string | null;
+  /** It has failed for so long that the user is to know. */
+  overdue: boolean;
+  /** The folder is on the disk the mail is on. */
+  sameDisk: boolean;
+  running: boolean;
+  percent: number;
+}
+
+/** Backups of one computer, in a folder the user picked. */
+export interface FoundBackup {
+  path: string;
+  computer: string;
+  user: string;
+  accounts: string[];
+  /** Unix seconds, newest first. */
+  times: number[];
+}
+
 /** A letter given up on after several tries: nobody got it. */
 export interface UnsentDraft {
   draftId: number;
@@ -450,6 +488,20 @@ export function errorMessage(e: unknown): string {
 export function errorCode(e: unknown): string {
   if (e && typeof e === "object" && "code" in e) return String(e.code);
   return "";
+}
+
+const BACKUP_ERRORS = ["gone", "denied", "full", "no_room", "damaged", "newer", "inside", "busy", "mailbox"];
+
+/** Why a backup or a restore failed, in the user's words. */
+export function backupErrorText(code: string): string {
+  const known = code.replace(/^backup_/, "");
+  return t(BACKUP_ERRORS.includes(known) ? `backup.error_${known}` : "backup.error_io");
+}
+
+/** The same for a failure just caught; nothing when the user stopped it. */
+export function backupError(e: unknown): string {
+  const code = errorCode(e);
+  return code === "backup_stopped" ? "" : backupErrorText(code);
 }
 
 /** Windows refused to store the secret: which kind of refusal, or null if the

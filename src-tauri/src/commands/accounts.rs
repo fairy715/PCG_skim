@@ -677,6 +677,8 @@ pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> R
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         local_store::sweep_leftovers(&data_dir);
+        // What a restore set aside has this account's mail in it too.
+        crate::backup::forget(&data_dir, i64::MAX);
         let opened = data_dir.join(crate::OPENED_DIR);
         attachment_files::sweep_opened(&opened, std::time::Duration::ZERO);
     });

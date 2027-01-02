@@ -2,7 +2,7 @@
 //! how it went, and the way back. What a backup is made of is in
 //! [`crate::backup`].
 
-use crate::backup::{self, Found};
+use crate::backup::{self, Done, Found};
 use crate::db::{queries, Db};
 use crate::error::{Result, SkimError};
 use crate::state::AppState;
@@ -10,6 +10,8 @@ use serde::Serialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const HOUR: i64 = 3600;
@@ -22,6 +24,8 @@ const OVERDUE: i64 = 2 * 24 * HOUR;
 const AGAIN: i64 = HOUR;
 /// Without a backup for this long, the user is told.
 const TELL_AFTER: i64 = 7 * 24 * HOUR;
+/// After weeks away the next one gets this long to succeed first.
+const GRACE: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
 /// Nobody at the keyboard for this long.
 const AWAY_SECS: u64 = 300;
 
@@ -87,6 +91,8 @@ struct Saved {
     last: Option<i64>,
     error: Option<String>,
     tried: i64,
+    stopped: i64,
+    missing: i64,
 }
 
 fn saved(conn: &rusqlite::Connection) -> rusqlite::Result<Saved> {
@@ -99,6 +105,8 @@ fn saved(conn: &rusqlite::Connection) -> rusqlite::Result<Saved> {
         last: number(backup::LAST_KEY)?,
         error: queries::get_setting(conn, backup::ERROR_KEY)?.filter(|e| !e.is_empty()),
         tried: number(backup::TRIED_KEY)?.unwrap_or(0),
+        stopped: number(backup::STOPPED_KEY)?.unwrap_or(0),
+        missing: number(backup::MISSING_KEY)?.unwrap_or(0),
     })
 }
 
@@ -115,7 +123,13 @@ pub struct BackupStatus {
     overdue: bool,
     /// The folder is on the disk the mail is on.
     same_disk: bool,
+    /// Attachments the last one could not read.
+    missing: i64,
     running: bool,
+    /// What is running is a restore.
+    restoring: bool,
+    /// It has been told to stop, and has yet to come to a place where it can.
+    stopping: bool,
     /// 0 to 100.
     percent: u64,
 }
@@ -132,16 +146,31 @@ pub async fn backup_status(state: State<'_, AppState>) -> Result<BackupStatus> {
         None => false,
     };
     Ok(BackupStatus {
-        overdue: s.error.is_some() && now - s.last.unwrap_or(0).max(s.since) > TELL_AFTER,
+        overdue: is_overdue(&s, now, UP_SINCE.get_or_init(Instant::now).elapsed()),
         dir: s.dir,
         last: s.last,
         error: s.error,
         same_disk,
+        missing: s.missing,
         running: JOB.running.load(Ordering::SeqCst),
+        restoring: is_restoring(),
+        stopping: JOB.stop.load(Ordering::SeqCst),
         percent: (JOB.done.load(Ordering::Relaxed) * 100)
             .checked_div(JOB.total.load(Ordering::Relaxed))
             .unwrap_or(0),
     })
+}
+
+static UP_SINCE: OnceLock<Instant> = OnceLock::new();
+
+/// Whether there has been no backup for so long that the user is to know, for
+/// whatever reason: a computer switched off in the middle of every one leaves
+/// no error either.
+fn is_overdue(s: &Saved, now: i64, up: std::time::Duration) -> bool {
+    // A time to come is that of a clock that was wrong.
+    let last = s.last.filter(|t| *t <= now).unwrap_or(0);
+    let since = if s.since <= now { s.since } else { 0 };
+    s.dir.is_some() && now - last.max(since) > TELL_AFTER && (s.error.is_some() || up >= GRACE)
 }
 
 /// A folder OneDrive keeps is on this disk and elsewhere.
@@ -169,6 +198,7 @@ async fn pick(app: &AppHandle) -> Result<Option<PathBuf>> {
 /// did not pick one.
 #[tauri::command]
 pub async fn choose_backup_folder(app: AppHandle, state: State<'_, AppState>) -> Result<bool> {
+    not_restoring()?;
     let Some(mut dir) = pick(&app).await? else {
         return Ok(false);
     };
@@ -183,17 +213,21 @@ pub async fn choose_backup_folder(app: AppHandle, state: State<'_, AppState>) ->
             "the folder is where the mail itself is",
         ));
     }
+    // The one into the folder there was.
+    stop_and_wait().await?;
+    let made = dir.clone();
+    tokio::task::spawn_blocking(move || backup::begin(&made)).await??;
     let dir = dir.to_string_lossy().into_owned();
     state
         .db
         .call(move |conn| {
             let tx = conn.transaction()?;
-            queries::set_setting(&tx, backup::DIR_KEY, &dir)?;
             let now = chrono::Utc::now().timestamp().to_string();
-            queries::set_setting(&tx, backup::SINCE_KEY, &now)?;
-            for key in [backup::LAST_KEY, backup::ERROR_KEY, backup::TRIED_KEY] {
+            for key in backup::KEYS {
                 tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
             }
+            queries::set_setting(&tx, backup::DIR_KEY, &dir)?;
+            queries::set_setting(&tx, backup::SINCE_KEY, &now)?;
             tx.commit()
         })
         .await?;
@@ -206,20 +240,15 @@ pub async fn choose_backup_folder(app: AppHandle, state: State<'_, AppState>) ->
 /// No more backups. Those that are there stay.
 #[tauri::command]
 pub async fn turn_backup_off(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
+    not_restoring()?;
     JOB.stop.store(true, Ordering::SeqCst);
     state
         .db
         .call(|conn| {
-            conn.execute(
-                "DELETE FROM settings WHERE key IN (?1, ?2, ?3, ?4, ?5)",
-                [
-                    backup::DIR_KEY,
-                    backup::SINCE_KEY,
-                    backup::LAST_KEY,
-                    backup::ERROR_KEY,
-                    backup::TRIED_KEY,
-                ],
-            )
+            for key in backup::KEYS {
+                conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+            }
+            Ok(())
         })
         .await?;
     let _ = app.emit("backup:updated", json!({}));
@@ -233,8 +262,28 @@ pub async fn backup_now(app: AppHandle) -> Result<()> {
 
 /// Stop the backup or the restore that is running.
 #[tauri::command]
-pub fn stop_backup() {
+pub fn stop_backup(app: AppHandle) {
     JOB.stop.store(true, Ordering::SeqCst);
+    let _ = app.emit("backup:updated", json!({}));
+}
+
+fn not_restoring() -> Result<()> {
+    if is_restoring() {
+        return Err(SkimError::other("backup_busy", "a restore is running"));
+    }
+    Ok(())
+}
+
+/// Stop the backup that is running, if one is, and wait until it has.
+async fn stop_and_wait() -> Result<()> {
+    for _ in 0..600 {
+        if !JOB.running.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        JOB.stop.store(true, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err(SkimError::other("backup_busy", "a backup is running"))
 }
 
 /// Back up into the folder the user picked, and note how it went. Quietly:
@@ -257,11 +306,15 @@ async fn back_up(app: &AppHandle, quietly: bool) -> Result<()> {
     result.map(|_| ())
 }
 
-async fn note(db: &Db, dir: String, result: &Result<i64>) -> Result<()> {
-    let (last, error) = match result {
-        Ok(at) => (Some(*at), None),
+async fn note(db: &Db, dir: String, result: &Result<Done>) -> Result<()> {
+    let mut stopped = false;
+    let (done, error) = match result {
+        Ok(done) => (Some(*done), None),
         // Nothing went wrong.
-        Err(e) if e.code() == "backup_stopped" => return Ok(()),
+        Err(e) if e.code() == "backup_stopped" => {
+            stopped = true;
+            (None, None)
+        }
         Err(e) => {
             crate::append_log("skim-backup.log", &format!("{}: {e}", e.code()));
             (None, Some(e.code()))
@@ -273,9 +326,13 @@ async fn note(db: &Db, dir: String, result: &Result<i64>) -> Result<()> {
             return Ok(());
         }
         let now = chrono::Utc::now().timestamp().to_string();
+        if stopped {
+            return queries::set_setting(conn, backup::STOPPED_KEY, &now);
+        }
         queries::set_setting(conn, backup::TRIED_KEY, &now)?;
-        if let Some(at) = last {
-            queries::set_setting(conn, backup::LAST_KEY, &at.to_string())?;
+        if let Some(done) = done {
+            queries::set_setting(conn, backup::LAST_KEY, &now)?;
+            queries::set_setting(conn, backup::MISSING_KEY, &done.missing.to_string())?;
         }
         queries::set_setting(conn, backup::ERROR_KEY, error.unwrap_or(""))
     })
@@ -284,15 +341,19 @@ async fn note(db: &Db, dir: String, result: &Result<i64>) -> Result<()> {
 
 /// Whether a backup is to begin now.
 fn is_due(s: &Saved, now: i64, away: bool) -> bool {
-    let waited = now - s.last.unwrap_or(0);
+    // A time to come is that of a clock that was wrong, and has passed.
+    let ago = |at: i64| if at > now { i64::MAX } else { now - at };
+    let waited = ago(s.last.unwrap_or(0));
     s.dir.is_some()
         && waited >= EVERY
-        && (s.error.is_none() || now - s.tried >= AGAIN)
+        && ago(s.stopped) >= EVERY
+        && (s.error.is_none() || ago(s.tried) >= AGAIN)
         && (away || waited >= OVERDUE)
 }
 
 /// Once a day, at a moment nobody is at the computer if there is one.
 pub async fn daily(app: AppHandle) {
+    UP_SINCE.get_or_init(Instant::now);
     // Starting up, and the first sync, come first.
     let mut wait = 300;
     loop {
@@ -345,9 +406,35 @@ pub async fn find_backups(app: AppHandle) -> Result<Option<Vec<Found>>> {
     let Some(dir) = pick(&app).await? else {
         return Ok(None);
     };
-    tokio::task::spawn_blocking(move || backup::find(&dir))
-        .await?
-        .map(Some)
+    let found = tokio::task::spawn_blocking(move || backup::find(&dir)).await??;
+    let paths = found.iter().map(|f| f.path.clone()).collect();
+    *OFFERED.lock().unwrap_or_else(|e| e.into_inner()) = paths;
+    Ok(Some(found))
+}
+
+/// The backups last found in a folder the user picked: only these are
+/// restored. A path from anywhere else would be the word of a script.
+static OFFERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A letter on its way or being written would be left behind in the mailbox
+/// that is set aside.
+async fn nothing_half_done(app: &AppHandle) -> Result<()> {
+    let state = app.state::<AppState>();
+    let waiting = state
+        .db
+        .read("letters_waiting", |conn| backup::letters_waiting(conn))
+        .await?;
+    let writing = app
+        .webview_windows()
+        .keys()
+        .any(|label| label.starts_with("compose-"));
+    if waiting || writing {
+        return Err(SkimError::other(
+            "backup_letters",
+            "letters are not out yet",
+        ));
+    }
+    Ok(())
 }
 
 /// Put a backup together and start again with it. Returns only if that failed.
@@ -358,31 +445,47 @@ pub async fn restore_backup(
     path: String,
     at: i64,
 ) -> Result<()> {
-    struct Restoring;
+    struct Restoring(AppHandle);
     impl Drop for Restoring {
         fn drop(&mut self) {
             RESTORING.store(false, Ordering::Relaxed);
+            let _ = self.0.emit("backup:updated", json!({}));
         }
     }
+    let offered = OFFERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&path);
+    if !offered {
+        return Err(SkimError::other("backup_io", "not a backup that was found"));
+    }
+    nothing_half_done(&app).await?;
     let Some(running) = Running::start(&app) else {
         return Err(SkimError::other("backup_busy", "a backup is running"));
     };
     RESTORING.store(true, Ordering::Relaxed);
-    let _restoring = Restoring;
+    let _restoring = Restoring(app.clone());
+    let _ = app.emit("backup:updated", json!({}));
     let data_dir = state.data_dir.clone();
     let (result, _running) = tokio::task::spawn_blocking(move || {
         let result = backup::stage(Path::new(&path), at, &data_dir, &running);
         (result, running)
     })
     .await?;
-    let missing = result.inspect_err(|e| {
+    let staged = result.inspect_err(|e| {
         crate::append_log("skim-backup.log", &format!("restore: {}: {e}", e.code()));
     })?;
-    if missing > 0 {
+    if staged.missing > 0 {
         crate::append_log(
             "skim-backup.log",
-            &format!("restored without {missing} files that are not in the backup"),
+            &format!("restored without {} files", staged.missing),
         );
+    }
+    // No account here has them: left from one that was removed, or meant to
+    // be taken for one.
+    for id in &staged.strangers {
+        let _ = crate::secrets::delete(&crate::secrets::mail_key(id));
+        let _ = crate::secrets::delete(&crate::directory::password_key(id));
     }
     // Nothing is to go out, or come in, on the way: it would be in the
     // mailbox that is set aside.
@@ -400,12 +503,22 @@ pub async fn restore_backup(
         }
     })
     .await;
+    // It took a while: something may have been written meanwhile.
+    if let Err(e) = nothing_half_done(&app).await {
+        backup::call_off(&state.data_dir);
+        crate::mail::spawn_all(&app).await?;
+        return Err(e);
+    }
     app.restart()
 }
 
-/// The moment the mailbox was brought back to, once after a restore.
+/// What a restore did (`{at, same, missing}`, or `{failed}`), until the user
+/// has seen it.
 #[tauri::command]
-pub async fn restored_from(state: State<'_, AppState>, seen: bool) -> Result<Option<i64>> {
+pub async fn restored_from(
+    state: State<'_, AppState>,
+    seen: bool,
+) -> Result<Option<serde_json::Value>> {
     state
         .db
         .call(move |conn| {
@@ -416,7 +529,7 @@ pub async fn restored_from(state: State<'_, AppState>, seen: bool) -> Result<Opt
                     [backup::RESTORED_KEY],
                 )?;
             }
-            Ok(at.and_then(|v| v.parse().ok()))
+            Ok(at.and_then(|v| serde_json::from_str(&v).ok()))
         })
         .await
 }
@@ -434,6 +547,7 @@ mod tests {
             last,
             error: error.map(Into::into),
             tried,
+            ..Default::default()
         };
         assert!(!is_due(&Saved::default(), now, true), "no folder");
         assert!(!is_due(&s(Some(now - 19 * HOUR), None, 0), now, true));
@@ -444,5 +558,37 @@ mod tests {
         let gone = Some("backup_gone");
         assert!(!is_due(&s(None, gone, now - 600), now, true));
         assert!(is_due(&s(None, gone, now - 2 * HOUR), now, true));
+        // Stopped by the user: not again the next minute.
+        let mut stopped = s(Some(now - 72 * HOUR), None, 0);
+        stopped.stopped = now - 600;
+        assert!(!is_due(&stopped, now, true) && !is_due(&stopped, now, false));
+        stopped.stopped = now - 21 * HOUR;
+        assert!(is_due(&stopped, now, false));
+        // The clock was years ahead once.
+        assert!(is_due(&s(Some(now + 9999 * HOUR), None, 0), now, true));
+        assert!(is_due(&s(None, gone, now + 9999 * HOUR), now, true));
+    }
+
+    #[test]
+    fn a_week_without_a_backup_is_told_whatever_the_reason() {
+        let (now, day) = (1_000_000_000, 24 * HOUR);
+        let hour = std::time::Duration::from_secs(3600);
+        let mut s = Saved {
+            dir: Some("N:\\".into()),
+            since: now - 30 * day,
+            last: Some(now - 8 * day),
+            ..Default::default()
+        };
+        // Back from a holiday: the next one has yet to be tried.
+        assert!(!is_overdue(&s, now, hour));
+        assert!(is_overdue(&s, now, 4 * hour), "cut short every time");
+        s.error = Some("backup_gone".into());
+        assert!(is_overdue(&s, now, hour));
+        s.last = Some(now - 6 * day);
+        assert!(!is_overdue(&s, now, 4 * hour));
+        s.last = Some(now + 999 * day);
+        assert!(is_overdue(&s, now, hour), "the clock was ahead");
+        s.since = now - day;
+        assert!(!is_overdue(&s, now, 4 * hour), "only just picked");
     }
 }

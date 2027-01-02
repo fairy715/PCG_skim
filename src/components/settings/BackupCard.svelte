@@ -14,6 +14,7 @@
 
   backup.init();
   const s = $derived(backup.status);
+  // What is not in the status: a folder that cannot be used, for one.
   let error = $state("");
 
   async function act(what: () => Promise<unknown>) {
@@ -23,7 +24,9 @@
     } catch (e) {
       error = backupError(e);
     }
-    void backup.refresh();
+    await backup.refresh();
+    // One that is, is said once, and for as long as it holds.
+    if (backup.status?.error) error = "";
   }
 </script>
 
@@ -34,10 +37,11 @@
       {#if s?.dir}
         <div class="dir" title={s.dir}>{s.dir}</div>
         <div class="line" role="status">
-          {#if s.running}
-            {t("backup.running", { n: s.percent })}
+          {#if s.running && !s.restoring}
+            {s.stopping ? t("backup.stopping") : t("backup.running", { n: s.percent })}
           {:else if s.last}
             {t("backup.last", { time: dayOf(s.last, { hour: "2-digit", minute: "2-digit" }) })}
+            {#if s.missing > 0}<br />{t("backup.missing", { n: s.missing })}{/if}
           {:else if !s.error}
             {t("backup.never")}
           {/if}
@@ -47,8 +51,12 @@
       {/if}
     </div>
     <div class="acts">
-      {#if s?.dir}
-        {#if s.running}
+      {#if s?.restoring}
+        <!-- One thing at a time. -->
+      {:else if s?.dir}
+        {#if s.stopping && s.running}
+          <!-- On its way. -->
+        {:else if s.running}
           <button class="ghost" onclick={() => void act(api.stopBackup)}>{t("backup.stop")}</button>
         {:else}
           <button class="ghost" onclick={() => void act(api.backupNow)}>{t("backup.now")}</button>
@@ -65,7 +73,7 @@
     <div class="warn" role="alert">{error || backupErrorText(s?.error ?? "")}</div>
   {/if}
   <div class="more">
-    {#if s?.dir}
+    {#if s?.dir && !s.restoring}
       <button class="link" onclick={() => void act(api.chooseBackupFolder)}>{t("backup.change")}</button>
       <button class="link" onclick={() => void act(api.turnBackupOff)}>{t("backup.off")}</button>
     {/if}

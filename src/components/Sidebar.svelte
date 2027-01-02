@@ -376,16 +376,25 @@
       <button
         class="sync error microlabel"
         onclick={() => ui.openSettings()}
-        title={backupErrorText(backup.status.error ?? "")}
+        title={t("backup.overdue")}
       >
         <span class="warn-icon">⚠</span>
-        <span class="name why">{t("backup.overdue")}<br />{backupErrorText(backup.status.error ?? "")}</span>
+        <span class="name why">
+          {t("backup.overdue")}{#if backup.status.error}<br />{backupErrorText(backup.status.error)}{/if}
+        </span>
       </button>
     {/if}
-    {#if backup.restoredFrom}
-      <div class="sync update microlabel">
+    {#if backup.restored}
+      {@const r = backup.restored}
+      <div class="sync update microlabel" class:error={r.failed}>
         <span class="update-go installed name why">
-          {t("backup.restored", { time: dayOf(backup.restoredFrom, { hour: "2-digit", minute: "2-digit" }) })}
+          {#if r.failed}
+            {t("backup.not_restored")}
+          {:else}
+            {t("backup.restored", { time: dayOf(r.at, { hour: "2-digit", minute: "2-digit" }) })}
+            {#if !r.same}{t("backup.old_computer")}{/if}
+            {#if r.missing > 0}{t("backup.missing", { n: r.missing })}{/if}
+          {/if}
         </span>
         <button
           class="update-dismiss"

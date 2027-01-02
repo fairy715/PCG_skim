@@ -263,14 +263,37 @@ pub fn run() {
             notify::register_aumid();
             notify::register_url_scheme();
             // Fork: a restore that has been put together takes effect here.
-            let restored = backup::finish(&data_dir).unwrap_or_else(|e| {
+            let restored = backup::finish(&data_dir);
+            if let backup::Finish::NotDone(e) | backup::Finish::Halfway(e) = &restored {
                 append_log("skim-backup.log", &format!("cannot change over: {e}"));
-                false
-            });
+            }
+            if let backup::Finish::Halfway(e) = &restored {
+                let text = format!(
+                    "備份還沒有還原完，因為有別的程式正在使用信件資料。\n\
+                     請關閉其他程式（例如 Claude）或重新開機，再打開一次，就會接著做完。\
+                     信都還在，不要刪除下面的資料夾。\n\n\
+                     The backup has not been restored completely: another program is using \
+                     the mail. Close other programs (Claude, for example) or restart the \
+                     computer, then open this again, and it goes on. Nothing is lost; do not \
+                     delete the folder below.\n\n\
+                     Cadangan belum selesai dipulihkan karena program lain sedang memakai \
+                     data email. Tutup program lain (misalnya Claude) atau mulai ulang \
+                     komputer, lalu buka lagi untuk melanjutkan. Tidak ada yang hilang; \
+                     jangan hapus folder di bawah ini.\n\n{}\n{e}",
+                    data_dir.display()
+                );
+                say_and_end(&text);
+            }
             let db = match open_database(&data_dir) {
                 Ok(db) => db,
                 Err(e) => cannot_start(&data_dir, &e),
             };
+            if let backup::Finish::NotDone(_) = &restored {
+                let failed = json!({ "failed": true }).to_string();
+                let _ =
+                    db.with(|conn| db::queries::set_setting(conn, backup::RESTORED_KEY, &failed));
+            }
+            let restored = !matches!(restored, backup::Finish::Nothing);
             app.manage(AppState::new(db.clone(), data_dir.clone()));
 
             let locale = db
@@ -600,6 +623,11 @@ fn cannot_start(data_dir: &std::path::Path, error: &error::SkimError) -> ! {
          semua email Anda ada di dalamnya.\n\n{}\n{error}",
         data_dir.display()
     );
+    say_and_end(&text)
+}
+
+/// A message on its own, before there is a window, and then the end.
+fn say_and_end(text: &str) -> ! {
     #[cfg(windows)]
     {
         use windows::core::HSTRING;
@@ -610,7 +638,7 @@ fn cannot_start(data_dir: &std::path::Path, error: &error::SkimError) -> ! {
         unsafe {
             MessageBoxW(
                 None,
-                &HSTRING::from(text.as_str()),
+                &HSTRING::from(text),
                 &HSTRING::from(brand::NAME),
                 // Started with the computer, it would come up behind the rest.
                 MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,

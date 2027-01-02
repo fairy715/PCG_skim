@@ -346,8 +346,8 @@ export const api = {
   findBackups: () => invoke<FoundBackup[] | null>("find_backups"),
   /** Comes back only if it failed: the app starts again with the backup. */
   restoreBackup: (path: string, at: number) => invoke<void>("restore_backup", { path, at }),
-  /** The moment a restore brought the mailbox back to, until it was `seen`. */
-  restoredFrom: (seen: boolean) => invoke<number | null>("restored_from", { seen }),
+  /** What a restore did, until it was `seen`. */
+  restoredFrom: (seen: boolean) => invoke<Restored | null>("restored_from", { seen }),
   exportMbox: (accountId: string) =>
     invoke<{ path: string; folders: number; messages: number; missing: number } | null>("export_mbox", { accountId }),
   /** A folder at the top level, or inside `parentId`. "/" in `name` nests further. */
@@ -428,9 +428,20 @@ export interface BackupStatus {
   overdue: boolean;
   /** The folder is on the disk the mail is on. */
   sameDisk: boolean;
+  /** Attachments the last one could not read. */
+  missing: number;
   running: boolean;
+  /** What is running is a restore. */
+  restoring: boolean;
+  stopping: boolean;
   percent: number;
 }
+
+export type Restored =
+  | { failed: true }
+  /** Unix seconds; whether the backup was this computer's own; how many
+   *  attachments it lacked. */
+  | { failed?: undefined; at: number; same: boolean; missing: number };
 
 /** Backups of one computer, in a folder the user picked. */
 export interface FoundBackup {
@@ -490,7 +501,9 @@ export function errorCode(e: unknown): string {
   return "";
 }
 
-const BACKUP_ERRORS = ["gone", "denied", "full", "no_room", "damaged", "newer", "inside", "busy", "mailbox"];
+const BACKUP_ERRORS = [
+  "gone", "other", "denied", "full", "no_room", "damaged", "newer", "inside", "busy", "mailbox", "letters",
+];
 
 /** Why a backup or a restore failed, in the user's words. */
 export function backupErrorText(code: string): string {
@@ -498,10 +511,15 @@ export function backupErrorText(code: string): string {
   return t(BACKUP_ERRORS.includes(known) ? `backup.error_${known}` : "backup.error_io");
 }
 
-/** The same for a failure just caught; nothing when the user stopped it. */
-export function backupError(e: unknown): string {
+/** The same for a failure just caught; nothing when the user stopped it.
+ *  `restoring`: nothing is written to the folder then, nor tried again. */
+export function backupError(e: unknown, restoring = false): string {
   const code = errorCode(e);
-  return code === "backup_stopped" ? "" : backupErrorText(code);
+  if (code === "backup_stopped") return "";
+  const text = backupErrorText(code);
+  if (!restoring) return text;
+  if (text === t("backup.error_io")) return t("backup.error_restore");
+  return code === "backup_denied" ? t("backup.error_read") : text;
 }
 
 /** Windows refused to store the secret: which kind of refusal, or null if the

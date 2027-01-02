@@ -117,7 +117,7 @@
         <em>{t("onb.tagline_2")}</em>
       </h1>
       <p class="subtitle">{t("onb.subtitle")}</p>
-      <button class="primary" onclick={toConnect}>{t("onb.get_started")}</button>
+      <button class="primary" disabled={!!backup.status?.restoring} onclick={toConnect}>{t("onb.get_started")}</button>
       <!-- Fork: a new computer, or one set up anew. -->
       <div class="restore"><RestoreBackup label={t("backup.new_computer")} /></div>
 

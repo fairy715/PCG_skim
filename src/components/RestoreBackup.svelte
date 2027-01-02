@@ -16,7 +16,9 @@
   let found = $state<FoundBackup[] | null>(null);
   let which = $state(0);
   let at = $state(0);
-  let busy = $state(false);
+  let looking = $state(false);
+  let begun = $state(false);
+  const busy = $derived(begun || !!backup.status?.restoring);
   let error = $state("");
 
   const time = (unix: number) => dayOf(unix, { hour: "2-digit", minute: "2-digit" });
@@ -27,7 +29,9 @@
   }
 
   async function look() {
+    if (looking) return;
     error = "";
+    looking = true;
     try {
       const list = await api.findBackups();
       if (!list) return;
@@ -35,32 +39,35 @@
       found = list.length > 0 ? list : null;
       choose(0);
     } catch (e) {
-      error = backupError(e);
+      error = backupError(e, true);
+    } finally {
+      looking = false;
     }
   }
 
   async function restore() {
     if (!found || busy) return;
-    busy = true;
+    begun = true;
     error = "";
-    try {
-      // The app starts again: this does not come back unless it failed.
-      await api.restoreBackup(found[which].path, at);
-    } catch (e) {
-      busy = false;
-      error = backupError(e);
-    }
+    await backup.restore(found[which].path, at);
+    begun = false;
   }
 </script>
 
 <div class="restore">
-  {#if !found}
-    <button class="link" onclick={() => void look()}>{label}</button>
-  {:else if busy}
+  {#if busy}
     <div class="row">
-      <span class="grow" role="status">{t("backup.restoring", { n: backup.status?.percent ?? 0 })}</span>
-      <button class="link" onclick={() => void api.stopBackup()}>{t("backup.stop")}</button>
+      <span role="status">
+        {backup.status?.stopping ? t("backup.stopping") : t("backup.restoring", { n: backup.status?.percent ?? 0 })}
+      </span>
+      {#if !backup.status?.stopping}
+        <button class="link" onclick={() => void api.stopBackup()}>{t("backup.stop")}</button>
+      {/if}
     </div>
+  {:else if !found}
+    <button class="link" disabled={looking} onclick={() => void look()}>
+      {looking ? t("backup.looking") : label}
+    </button>
   {:else}
     {#if found.length > 1}
       <select value={which} onchange={(e) => choose(Number(e.currentTarget.value))} aria-label={t("backup.whose")}>
@@ -82,7 +89,9 @@
       <button class="link" onclick={() => ((found = null), (error = ""))}>{t("settings.cancel")}</button>
     </div>
   {/if}
-  {#if error}<div class="error" role="alert">{error}</div>{/if}
+  {#if !busy && (error || backup.restoreError)}
+    <div class="error" role="alert">{error || backup.restoreError}</div>
+  {/if}
 </div>
 
 <style>

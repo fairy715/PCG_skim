@@ -2,13 +2,13 @@
 //! how it went, and the way back. What a backup is made of is in
 //! [`crate::backup`].
 
-use crate::backup::{self, Done, Found};
+use crate::backup::{self, Done, Found, Place};
 use crate::db::{queries, Db};
 use crate::error::{Result, SkimError};
 use crate::state::AppState;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -24,6 +24,9 @@ const OVERDUE: i64 = 2 * 24 * HOUR;
 const AGAIN: i64 = HOUR;
 /// Without a backup for this long, the user is told.
 const TELL_AFTER: i64 = 7 * 24 * HOUR;
+/// What only the user can put right. It is not tried again every hour: a NAS
+/// shuts out who comes too often with the wrong password.
+const LOGIN: &str = "backup_login";
 /// After weeks away the next one gets this long to succeed first.
 const GRACE: std::time::Duration = std::time::Duration::from_secs(3 * 3600);
 /// Nobody at the keyboard for this long.
@@ -92,6 +95,7 @@ static RESTORING: AtomicBool = AtomicBool::new(false);
 #[derive(Debug, Default, Clone)]
 struct Saved {
     dir: Option<String>,
+    user: String,
     since: i64,
     last: Option<i64>,
     error: Option<String>,
@@ -106,6 +110,7 @@ fn saved(conn: &rusqlite::Connection) -> rusqlite::Result<Saved> {
     };
     Ok(Saved {
         dir: queries::get_setting(conn, backup::DIR_KEY)?.filter(|d| !d.is_empty()),
+        user: queries::get_setting(conn, backup::USER_KEY)?.unwrap_or_default(),
         since: number(backup::SINCE_KEY)?.unwrap_or(0),
         last: number(backup::LAST_KEY)?,
         error: queries::get_setting(conn, backup::ERROR_KEY)?.filter(|e| !e.is_empty()),
@@ -120,6 +125,8 @@ fn saved(conn: &rusqlite::Connection) -> rusqlite::Result<Saved> {
 pub struct BackupStatus {
     /// The folder the user picked; `null` while there is no backup.
     dir: Option<String>,
+    /// Who signs in there, if it is on a NAS.
+    user: String,
     /// Unix seconds of the last backup.
     last: Option<i64>,
     /// Why the last try failed, as the code of the error.
@@ -145,14 +152,15 @@ pub async fn backup_status(state: State<'_, AppState>) -> Result<BackupStatus> {
     let now = chrono::Utc::now().timestamp();
     let (data, dir) = (state.data_dir.clone(), s.dir.clone());
     let same_disk = match dir {
-        Some(dir) => {
+        Some(dir) if !backup::is_dav(&dir) => {
             tokio::task::spawn_blocking(move || on_the_same_disk(&data, Path::new(&dir))).await?
         }
-        None => false,
+        _ => false,
     };
     Ok(BackupStatus {
         overdue: is_overdue(&s, now, UP_SINCE.get_or_init(Instant::now).elapsed()),
         dir: s.dir,
+        user: s.user,
         last: s.last,
         error: s.error,
         same_disk,
@@ -187,32 +195,78 @@ fn on_the_same_disk(data_dir: &Path, dir: &Path) -> bool {
     !synced && backup::same_disk(data_dir, dir) == Some(true)
 }
 
-async fn pick(app: &AppHandle) -> Result<Option<PathBuf>> {
+/// A folder on a NAS, as the user types it in.
+#[derive(Deserialize)]
+pub struct Nas {
+    address: String,
+    user: String,
+    password: String,
+}
+
+/// To be called on the runtime, which then makes the requests.
+fn on_nas(address: &str, user: &str, password: &str) -> Result<Place> {
+    let url = backup::address(address)
+        .ok_or_else(|| SkimError::other("backup_address", "this is no https address"))?;
+    let runtime = tokio::runtime::Handle::current();
+    Ok(Place::Dav(backup::Dav::new(
+        url,
+        user.trim(),
+        password,
+        runtime,
+    )?))
+}
+
+/// The place that is in the settings.
+fn saved_place(s: &Saved) -> Result<Option<Place>> {
+    let Some(dir) = &s.dir else {
+        return Ok(None);
+    };
+    if !backup::is_dav(dir) {
+        return Ok(Some(Path::new(dir).into()));
+    }
+    let password = crate::secrets::get(backup::PASSWORD)?
+        .ok_or_else(|| SkimError::other(LOGIN, "there is no password for the NAS"))?;
+    on_nas(dir, &s.user, &password).map(Some)
+}
+
+/// What the user typed, or else a folder they pick now.
+async fn typed_or_picked(app: &AppHandle, nas: Option<&Nas>) -> Result<Option<Place>> {
+    match nas {
+        Some(nas) => on_nas(&nas.address, &nas.user, &nas.password).map(Some),
+        None => pick(app).await,
+    }
+}
+
+async fn pick(app: &AppHandle) -> Result<Option<Place>> {
     use tauri_plugin_dialog::DialogExt;
     let dialog = app.dialog().file();
     let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_folder()).await?;
     picked
         .map(|p| {
             p.into_path()
+                .map(Place::Folder)
                 .map_err(|e| SkimError::other("io", e.to_string()))
         })
         .transpose()
 }
 
-/// Let the user pick the folder, and make the first backup. `false` when they
-/// did not pick one.
+/// Let the user pick the folder, or take the one on a NAS they typed in, and
+/// make the first backup. `false` when they did not pick one.
 #[tauri::command]
-pub async fn choose_backup_folder(app: AppHandle, state: State<'_, AppState>) -> Result<bool> {
+pub async fn choose_backup_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    nas: Option<Nas>,
+) -> Result<bool> {
     not_restoring()?;
-    let Some(mut dir) = pick(&app).await? else {
+    let Some(mut place) = typed_or_picked(&app, nas.as_ref()).await? else {
         return Ok(false);
     };
     // The folder of an earlier backup itself: the one it is in was meant.
-    let own = backup::folder_in(Path::new("x"));
-    if dir.file_name() == own.file_name() {
-        dir.pop();
+    if place.name() == Some(backup::folder_name()) {
+        place = place.parent().unwrap_or(place);
     }
-    if dir.starts_with(&state.data_dir) {
+    if matches!(&place, Place::Folder(dir) if dir.starts_with(&state.data_dir)) {
         return Err(SkimError::other(
             "backup_inside",
             "the folder is where the mail itself is",
@@ -220,9 +274,15 @@ pub async fn choose_backup_folder(app: AppHandle, state: State<'_, AppState>) ->
     }
     // The one into the folder there was.
     stop_and_wait().await?;
-    let made = dir.clone();
+    let made = place.clone();
     tokio::task::spawn_blocking(move || backup::begin(&made)).await??;
-    let dir = dir.to_string_lossy().into_owned();
+    match &nas {
+        Some(nas) => crate::secrets::set(backup::PASSWORD, &nas.password)?,
+        None => {
+            let _ = crate::secrets::delete(backup::PASSWORD);
+        }
+    }
+    let (dir, user) = (place.shown(), place.user().unwrap_or("").to_string());
     state
         .db
         .call(move |conn| {
@@ -232,6 +292,7 @@ pub async fn choose_backup_folder(app: AppHandle, state: State<'_, AppState>) ->
                 tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
             }
             queries::set_setting(&tx, backup::DIR_KEY, &dir)?;
+            queries::set_setting(&tx, backup::USER_KEY, &user)?;
             queries::set_setting(&tx, backup::SINCE_KEY, &now)?;
             tx.commit()
         })
@@ -256,6 +317,7 @@ pub async fn turn_backup_off(app: AppHandle, state: State<'_, AppState>) -> Resu
             Ok(())
         })
         .await?;
+    let _ = crate::secrets::delete(backup::PASSWORD);
     let _ = app.emit("backup:updated", json!({}));
     Ok(())
 }
@@ -300,10 +362,20 @@ async fn back_up(app: &AppHandle, quietly: bool) -> Result<()> {
         return Ok(());
     };
     let state = app.state::<AppState>();
-    let Some(dir) = state.db.read("backup_dir", |conn| saved(conn)).await?.dir else {
+    let s = state.db.read("backup_dir", |conn| saved(conn)).await?;
+    let Some(dir) = s.dir.clone() else {
         return Ok(());
     };
-    let (data_dir, picked) = (state.data_dir.clone(), PathBuf::from(&dir));
+    let picked = match saved_place(&s) {
+        Ok(Some(picked)) => picked,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            let result = Err(e);
+            note(&state.db, dir, &result).await?;
+            return result.map(|_| ());
+        }
+    };
+    let data_dir = state.data_dir.clone();
     let (result, _running) = tokio::task::spawn_blocking(move || {
         let _behind = quietly.then(Behind::start);
         (backup::run(&data_dir, &picked, &running), running)
@@ -360,7 +432,7 @@ fn is_due(s: &Saved, now: i64, away: bool) -> bool {
         && match s.error.as_deref() {
             None => true,
             // Nothing makes room by itself within the hour.
-            Some("backup_full") => ago(s.tried) >= EVERY,
+            Some("backup_full" | LOGIN) => ago(s.tried) >= EVERY,
             Some(_) => ago(s.tried) >= AGAIN,
         }
         && (away || waited >= OVERDUE)
@@ -414,22 +486,33 @@ impl Drop for Behind {
     }
 }
 
-/// Let the user pick where backups are, and list those found. `null` when
-/// they did not pick.
+/// Let the user pick where backups are, or look on the NAS they typed in, or
+/// (`here`) where this computer's go. Lists those found; `null` when they did
+/// not pick.
 #[tauri::command]
-pub async fn find_backups(app: AppHandle) -> Result<Option<Vec<Found>>> {
-    let Some(dir) = pick(&app).await? else {
+pub async fn find_backups(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    nas: Option<Nas>,
+    here: bool,
+) -> Result<Option<Vec<Found>>> {
+    let place = if here {
+        saved_place(&state.db.read("backup_dir", |conn| saved(conn)).await?)?
+    } else {
+        typed_or_picked(&app, nas.as_ref()).await?
+    };
+    let Some(place) = place else {
         return Ok(None);
     };
-    let found = tokio::task::spawn_blocking(move || backup::find(&dir)).await??;
-    let paths = found.iter().map(|f| f.path.clone()).collect();
-    *OFFERED.lock().unwrap_or_else(|e| e.into_inner()) = paths;
+    let found = tokio::task::spawn_blocking(move || backup::find(&place)).await??;
+    let places = found.iter().map(|f| f.place.clone()).collect();
+    *OFFERED.lock().unwrap_or_else(|e| e.into_inner()) = places;
     Ok(Some(found))
 }
 
 /// The backups last found in a folder the user picked: only these are
 /// restored. A path from anywhere else would be the word of a script.
-static OFFERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static OFFERED: Mutex<Vec<Place>> = Mutex::new(Vec::new());
 
 /// A letter on its way or being written would be left behind in the mailbox
 /// that is set aside.
@@ -470,10 +553,12 @@ pub async fn restore_backup(
     let offered = OFFERED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains(&path);
-    if !offered {
+        .iter()
+        .find(|place| place.shown() == path)
+        .cloned();
+    let Some(root) = offered else {
         return Err(SkimError::other("backup_io", "not a backup that was found"));
-    }
+    };
     nothing_half_done(&app).await?;
     let Some(running) = Running::start(&app) else {
         return Err(SkimError::other("backup_busy", "a backup is running"));
@@ -483,10 +568,11 @@ pub async fn restore_backup(
     let _ = app.emit("backup:updated", json!({}));
     let data_dir = state.data_dir.clone();
     let (result, _running) = tokio::task::spawn_blocking(move || {
-        let result = backup::stage(Path::new(&path), at, &data_dir, &running);
-        (result, running)
+        let result = backup::stage(&root, at, &data_dir, &running);
+        ((result, root), running)
     })
     .await?;
+    let (result, root) = result;
     let staged = result.inspect_err(|e| {
         crate::append_log("skim-backup.log", &format!("restore: {}: {e}", e.code()));
     })?;
@@ -501,6 +587,10 @@ pub async fn restore_backup(
     for id in &staged.strangers {
         let _ = crate::secrets::delete(&crate::secrets::mail_key(id));
         let _ = crate::secrets::delete(&crate::directory::password_key(id));
+    }
+    if let (true, Some(password)) = (staged.goes_on, root.password()) {
+        // Without it the next backup asks, which is no reason to stop here.
+        let _ = crate::secrets::set(backup::PASSWORD, password);
     }
     // Nothing is to go out, or come in, on the way: it would be in the
     // mailbox that is set aside.
@@ -586,6 +676,13 @@ mod tests {
         assert!(!is_due(&stopped, now, true) && !is_due(&stopped, now, false));
         stopped.stopped = now - 21 * HOUR;
         assert!(is_due(&stopped, now, false));
+        // A wrong password is not tried until the NAS shuts the door.
+        let login = |tried| Saved {
+            error: Some(LOGIN.into()),
+            ..s(Some(now - 72 * HOUR), None, tried)
+        };
+        assert!(!is_due(&login(now - 19 * HOUR), now, true));
+        assert!(is_due(&login(now - 20 * HOUR), now, true));
         // The clock was years ahead once.
         assert!(is_due(&s(Some(now + 9999 * HOUR), None, 0), now, true));
         assert!(is_due(&s(None, gone, now + 9999 * HOUR), now, true));

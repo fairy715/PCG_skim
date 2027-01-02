@@ -35,40 +35,43 @@ pub struct Found {
     pub accounts: Vec<String>,
     /// Unix seconds, newest first.
     pub times: Vec<i64>,
+    /// Not for the window, which has no business with what is in it.
+    #[serde(skip)]
+    pub place: Place,
 }
 
 /// The backups in a folder the user picked: it may be the folder itself, or
 /// one up to two levels above it.
-pub fn find(picked: &Path) -> Result<Vec<Found>> {
-    fn here(dir: &Path) -> Option<Found> {
+pub fn find(picked: &Place) -> Result<Vec<Found>> {
+    fn here(dir: &Place) -> Option<Found> {
         let m = read_marker(dir)?;
         let times = snapshots_in(dir).ok()?;
         (!times.is_empty()).then(|| Found {
-            path: dir.to_string_lossy().into_owned(),
+            path: dir.shown(),
             computer: m.computer,
             user: m.user,
             accounts: m.accounts,
             times,
+            place: dir.clone(),
         })
     }
-    fn look(dir: &Path, deeper: bool, out: &mut Vec<Found>) {
+    fn look(dir: &Place, deeper: bool, out: &mut Vec<Found>) {
         // Others' folders on a shared drive cannot be read, and need not be.
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
+        for item in dir.list("").into_iter().flatten().filter(|item| item.dir) {
             // Only by name: a shared drive has thousands of others.
-            if entry.file_name().to_string_lossy().starts_with(FOLDER) {
-                out.extend(here(&entry.path()));
+            if item.name.starts_with(FOLDER) {
+                out.extend(here(&dir.below(&item.name)));
             } else if deeper {
-                look(&entry.path(), false, out);
+                look(&dir.below(&item.name), false, out);
             }
         }
     }
-    std::fs::read_dir(picked).map_err(outside)?;
+    picked.reach().map_err(outside)?;
     let mut out: Vec<Found> = here(picked).into_iter().collect();
     if out.is_empty() {
-        look(picked, true, &mut out);
+        // On a server the address is one that was given, and looking about costs
+        // a question a folder.
+        look(picked, matches!(picked, Place::Folder(_)), &mut out);
     }
     out.sort_by_key(|f| std::cmp::Reverse(f.times[0]));
     Ok(out)
@@ -97,12 +100,14 @@ pub struct Staged {
     /// Accounts this computer does not have now: a password kept under one of
     /// their names is not to be used with what the backup says of them.
     pub strangers: Vec<String>,
+    /// This computer, a new one, backs up to where this came from from now on.
+    pub goes_on: bool,
 }
 
 /// Put the backup of `at` together beside the mailbox in `data_dir`, for the
 /// next start to change over to ([`ready`], [`finish`]). Nothing that is there
 /// is touched.
-pub fn stage(root: &Path, at: i64, data_dir: &Path, watch: &dyn Watch) -> Result<Staged> {
+pub fn stage(root: &Place, at: i64, data_dir: &Path, watch: &dyn Watch) -> Result<Staged> {
     let manifest = read_manifest(root, at)?;
     if manifest.schema > crate::db::latest_version() {
         return Err(SkimError::other(
@@ -155,14 +160,15 @@ fn incomplete() -> SkimError {
 }
 
 fn gather(
-    root: &Path,
+    root: &Place,
     manifest: &Manifest,
     staged: &Path,
     data_dir: &Path,
     total: u64,
     watch: &dyn Watch,
 ) -> Result<Staged> {
-    let is_gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound && root.is_dir();
+    let is_gone =
+        |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound && root.has("").is_ok();
     let mut done = 0;
     let path = staged.join("skim.db");
     let mut db = std::fs::File::create(&path).map_err(inside)?;
@@ -170,7 +176,7 @@ fn gather(
         if watch.stopped() {
             return Err(stopped());
         }
-        let file = match patiently(10, || std::fs::File::open(blob(root, &format!("{hash}.z")))) {
+        let file = match root.open(&blob(&format!("{hash}.z"))) {
             // Not the same as damaged: a folder that is kept in step with a
             // server may have yet to get it.
             Err(e) if is_gone(&e) => return Err(incomplete()),
@@ -216,7 +222,7 @@ fn gather(
         }
         // One attachment less is better than no mailbox: one that is not
         // there, cannot be read, or that a virus scanner takes away.
-        let whole = match patiently(10, || std::fs::File::open(blob(root, &part.hash))) {
+        let whole = match root.open(&blob(&part.hash)) {
             Ok(from) => copy(from.take(part.size), &to)?,
             Err(_) => None,
         };
@@ -226,7 +232,7 @@ fn gather(
                 // and did not come along.
                 crate::mail::attachment_files::mark_from_internet(&to);
             }
-        } else if std::fs::metadata(root.join(MARKER)).is_err() {
+        } else if root.has(MARKER).is_err() {
             return Err(SkimError::other("backup_gone", "the folder is gone"));
         } else {
             let _ = std::fs::remove_file(&to);
@@ -236,7 +242,8 @@ fn gather(
         watch.at(done, total);
     }
 
-    result.strangers = settle(&path, manifest, root, staged, data_dir, result.missing)?;
+    (result.strangers, result.goes_on) =
+        settle(&path, manifest, root, staged, data_dir, result.missing)?;
     Ok(result)
 }
 
@@ -420,15 +427,16 @@ fn words(sql: &str) -> String {
 }
 
 /// Make the database of a backup fit to go on from, here and now. Returns the
-/// accounts in it that this computer does not have.
+/// accounts in it that this computer does not have, and whether the next
+/// backups go to where it came from.
 fn settle(
     path: &Path,
     manifest: &Manifest,
-    root: &Path,
+    root: &Place,
     staged: &Path,
     data_dir: &Path,
     missing: usize,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, bool)> {
     let mut conn = Connection::open(path)?;
     conn.execute_batch(
         "PRAGMA trusted_schema = OFF; PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;",
@@ -461,14 +469,21 @@ fn settle(
     // Where this computer backs up to, if it does. On a new one, where the
     // backup was found.
     let new = here.accounts.is_empty();
-    let same = root.file_name() == folder_in(Path::new("")).file_name();
-    let to = here.settings.get(DIR_KEY).cloned().or_else(|| {
-        let picked = root.parent().filter(|_| new)?;
-        begin(picked).ok()?;
-        Some(picked.to_string_lossy().into_owned())
-    });
-    if let Some(dir) = to {
+    let same = root.name() == Some(folder_name());
+    let set_up = here.settings.contains_key(DIR_KEY);
+    let to = match here.settings.get(DIR_KEY) {
+        Some(dir) => Some((dir.clone(), here.settings.get(USER_KEY).cloned())),
+        None => root
+            .parent()
+            .filter(|picked| new && begin(picked).is_ok())
+            .map(|picked| (picked.shown(), picked.user().map(str::to_string))),
+    };
+    let goes_on = to.is_some() && !set_up;
+    if let Some((dir, user)) = to {
         queries::set_setting(&tx, DIR_KEY, &dir)?;
+        if let Some(user) = user {
+            queries::set_setting(&tx, USER_KEY, &user)?;
+        }
         queries::set_setting(&tx, SINCE_KEY, &now().to_string())?;
         if !new || same {
             // Today's last one is the way back from this, and the next of the
@@ -490,7 +505,7 @@ fn settle(
     // It reads as it has to for the app to start with it.
     check(&tx, &here).map_err(damaged)?;
     tx.commit()?;
-    Ok(strangers)
+    Ok((strangers, goes_on))
 }
 
 /// Whether a server is one of those of an address's company, or at least in

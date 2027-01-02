@@ -338,12 +338,13 @@ export const api = {
     invoke<number>("mark_folder_read", { folderId, role }),
   backupStatus: () => invoke<BackupStatus>("backup_status"),
   /** False when no folder was picked. The first backup begins at once. */
-  chooseBackupFolder: () => invoke<boolean>("choose_backup_folder"),
+  chooseBackupFolder: (nas?: BackupNas) => invoke<boolean>("choose_backup_folder", { nas: nas ?? null }),
   turnBackupOff: () => invoke<void>("turn_backup_off"),
   backupNow: () => invoke<void>("backup_now"),
   stopBackup: () => invoke<void>("stop_backup"),
-  /** Null when no folder was picked. */
-  findBackups: () => invoke<FoundBackup[] | null>("find_backups"),
+  /** Null when no folder was picked. `here`: where this computer's backups go. */
+  findBackups: (nas?: BackupNas, here = false) =>
+    invoke<FoundBackup[] | null>("find_backups", { nas: nas ?? null, here }),
   /** Comes back only if it failed: the app starts again with the backup. */
   restoreBackup: (path: string, at: number) => invoke<void>("restore_backup", { path, at }),
   /** What a restore did, until it was `seen`. */
@@ -420,6 +421,8 @@ export interface AddressSuggestion {
 export interface BackupStatus {
   /** The folder the user picked; null while there is no backup. */
   dir: string | null;
+  /** Who signs in there, if it is on a NAS. */
+  user: string;
   /** Unix seconds of the last one. */
   last: number | null;
   /** Why the last try failed: a code, see `backupErrorText`. */
@@ -443,6 +446,16 @@ export type Restored =
    *  attachments it lacked; servers of accounts new to this computer that
    *  nobody has vouched for. */
   | { failed?: undefined; at: number; same: boolean; missing: number; servers: string[] };
+
+/** A folder on a NAS, over WebDAV. */
+export interface BackupNas {
+  address: string;
+  user: string;
+  password: string;
+}
+
+/** Whether backups go to a NAS by themselves, and not to a folder. */
+export const isNas = (dir: string | null | undefined) => !!dir?.startsWith("https://");
 
 /** Backups of one computer, in a folder the user picked. */
 export interface FoundBackup {
@@ -504,6 +517,7 @@ export function errorCode(e: unknown): string {
 
 const BACKUP_ERRORS = [
   "gone", "other", "denied", "full", "no_room", "damaged", "newer", "inside", "busy", "mailbox", "letters", "incomplete",
+  "login", "address", "certificate",
 ];
 
 /** Why a backup or a restore failed, in the user's words. */

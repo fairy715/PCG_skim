@@ -2,10 +2,11 @@
   // The way back from a backup (fork addition): on a new computer's first
   // screen, and in Settings. Pick where it is, pick which, and the app starts
   // again with it.
-  import { api, backupError, type FoundBackup } from "../lib/api";
+  import { api, backupError, isNas, type BackupNas, type FoundBackup } from "../lib/api";
   import { dayOf } from "../lib/dates";
   import { t } from "../lib/i18n/index.svelte";
   import { backup } from "../lib/stores/backup.svelte";
+  import NasForm from "./NasForm.svelte";
 
   let { replaces = false, label }: {
     /** There is a mailbox here already, which the backup takes the place of. */
@@ -18,6 +19,9 @@
   let at = $state(0);
   let looking = $state(false);
   let begun = $state(false);
+  let asked = $state(false);
+  // Where this computer's own go, nothing has to be asked.
+  const here = $derived(isNas(backup.status?.dir));
   const busy = $derived(begun || !!backup.status?.restoring);
   let error = $state("");
 
@@ -28,17 +32,18 @@
     at = found?.[index]?.times[0] ?? 0;
   }
 
-  async function look() {
+  async function look(nas?: BackupNas) {
     if (looking) return;
     error = "";
     backup.forgetRestoreError();
     looking = true;
     try {
-      const list = await api.findBackups();
+      const list = await api.findBackups(nas, here);
       if (!list) return;
       if (list.length === 0) error = t("backup.none_found");
       found = list.length > 0 ? list : null;
       choose(0);
+      if (found) asked = false;
     } catch (e) {
       error = backupError(e, true);
     } finally {
@@ -65,10 +70,18 @@
         <button class="link" onclick={() => void api.stopBackup()}>{t("backup.stop")}</button>
       {/if}
     </div>
+  {:else if asked}
+    <NasForm go={look} cancel={() => {
+        asked = false;
+        error = "";
+      }} />
   {:else if !found}
     <button class="link" disabled={looking} onclick={() => void look()}>
       {looking ? t("backup.looking") : label}
     </button>
+    {#if !here && !looking}
+      <button class="link" onclick={() => (asked = true)}>{t("backup.restore_nas")}</button>
+    {/if}
   {:else}
     {#if found.length > 1}
       <select value={which} onchange={(e) => choose(Number(e.currentTarget.value))} aria-label={t("backup.whose")}>

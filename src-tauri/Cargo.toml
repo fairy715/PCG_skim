@@ -68,6 +68,9 @@ url = "2"
 sha2 = "0.11"
 # Already in the tree through lopdf: the pieces of a backup.
 flate2 = "1"
+# Already in the tree: what a NAS answers over WebDAV, and its addresses.
+quick-xml = "0.41"
+percent-encoding = "2"
 getrandom = "0.3"
 ammonia = "4"
 # The parser ammonia uses, run once over a counting sink (mail/html_budget.rs).

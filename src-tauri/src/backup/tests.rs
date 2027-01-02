@@ -4,6 +4,50 @@ use crate::db::queries;
 use crate::db::Db;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// The folders of a test are looked into from outside, as paths.
+fn blob(root: &Path, name: &str) -> PathBuf {
+    root.join(super::blob(name))
+}
+fn snapshot(root: &Path, at: i64) -> PathBuf {
+    root.join(super::snapshot(at))
+}
+fn folder_in(picked: &Path) -> PathBuf {
+    picked.join(folder_name())
+}
+fn blobs_in(root: &Path) -> std::io::Result<HashMap<String, u64>> {
+    super::blobs_in(&root.into())
+}
+fn snapshots_in(root: &Path) -> std::io::Result<Vec<i64>> {
+    super::snapshots_in(&root.into())
+}
+fn read_manifest(root: &Path, at: i64) -> Result<Manifest> {
+    super::read_manifest(&root.into(), at)
+}
+fn read_marker(root: &Path) -> Option<Marker> {
+    super::read_marker(&root.into())
+}
+fn write_marker(root: &Path, accounts: Vec<String>, times: Vec<i64>) -> Result<()> {
+    super::write_marker(&root.into(), accounts, times)
+}
+fn expected_in(root: &Path) -> Vec<i64> {
+    super::expected_in(&root.into())
+}
+fn tidy(root: &Path, made: Option<i64>, expected: &[i64]) -> Result<()> {
+    super::tidy(&root.into(), made, expected)
+}
+fn begin(picked: &Path) -> Result<()> {
+    super::begin(&picked.into())
+}
+fn run(pc: &Path, picked: &Path, watch: &dyn Watch) -> Result<Done> {
+    super::run(pc, &picked.into(), watch)
+}
+fn stage(root: &Path, at: i64, data: &Path, watch: &dyn Watch) -> Result<Staged> {
+    super::stage(&root.into(), at, data, watch)
+}
+fn find(picked: &Path) -> Result<Vec<Found>> {
+    super::find(&picked.into())
+}
+
 struct Quiet;
 impl Watch for Quiet {}
 /// Stops once `after` bytes are done.
@@ -61,7 +105,7 @@ fn raw(n: u32) -> Vec<u8> {
     .into_bytes()
 }
 
-fn mailbox(data: &Path) -> Db {
+pub(super) fn mailbox(data: &Path) -> Db {
     let db = Db::open(&data.join("skim.db")).unwrap();
     db.with(|conn| {
         conn.execute_batch(
@@ -76,7 +120,7 @@ fn mailbox(data: &Path) -> Db {
     db
 }
 
-fn arrive(db: &Db, data: &Path, n: u32) -> i64 {
+pub(super) fn arrive(db: &Db, data: &Path, n: u32) -> i64 {
     db.with(|conn| {
         Ok(
             crate::mail::local_store::store_raw(conn, data, "a", 1, &raw(n), false)
@@ -426,7 +470,7 @@ fn tamper(root: &Path, at: i64, work: &Path, sql: &str, and: impl FnOnce(&mut Ma
         .chunks(BLOCK)
         .map(|block| {
             let hash = hex(&Sha256::digest(block));
-            put_block(root, &format!("{hash}.z"), block).unwrap();
+            put_block(&root.into(), &format!("{hash}.z"), block).unwrap();
             hash
         })
         .collect();
@@ -662,7 +706,7 @@ fn a_piece_that_went_bad_is_written_again() {
     let name = format!("{}.z", manifest.db[0]);
     let todays = u32::from_str_radix(&name[..4], 16).unwrap() % ROUNDS
         == ((now() / 86_400) % i64::from(ROUNDS)) as u32;
-    look_over(&root, &mut there, &Quiet).unwrap();
+    look_over(&root.as_path().into(), &mut there, &Quiet).unwrap();
     assert_eq!(there.contains_key(&name), !todays);
     assert_eq!(piece.exists(), !todays);
 }
@@ -942,7 +986,7 @@ fn a_piece_that_cannot_be_read_just_now_is_not_thrown_away() {
     let day = u32::from_str_radix(&manifest.files[0].hash[..4], 16).unwrap() % ROUNDS;
     let mut there = blobs_in(&root).unwrap();
     there.insert(manifest.files[0].hash.clone(), 6);
-    look_over_on(&root, &mut there, &Quiet, day).unwrap();
+    look_over_on(&root.as_path().into(), &mut there, &Quiet, day).unwrap();
     assert!(piece.exists(), "an older backup may need it");
     assert!(!there.contains_key(&manifest.files[0].hash));
 

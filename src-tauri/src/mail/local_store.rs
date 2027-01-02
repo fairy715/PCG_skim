@@ -596,6 +596,37 @@ pub fn sweep_leftovers(data_dir: &Path) {
     }
 }
 
+/// Put the files of messages that are not here any more with the
+/// [`LEFTOVERS`]: those filed or deleted on an IMAP account, where the copy on
+/// the server is the one that counts. To be done at the start, before anything
+/// is stored: a number that is free is given out again.
+pub fn put_aside_files_of_none(conn: &Connection, data_dir: &Path) -> rusqlite::Result<()> {
+    let here: HashSet<i64> = conn
+        .prepare("SELECT id FROM messages")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let files = data_dir.join("attachments");
+    let Ok(entries) = std::fs::read_dir(&files) else {
+        return Ok(());
+    };
+    let orphans: Vec<_> = entries
+        .flatten()
+        .filter(|entry| {
+            let id = entry.file_name().to_string_lossy().parse::<i64>();
+            id.is_ok_and(|id| !here.contains(&id))
+        })
+        .collect();
+    // A database without any mail is a new one, or not the right one.
+    let aside = files.join(format!("{LEFTOVERS}{}", uuid::Uuid::new_v4().simple()));
+    if here.is_empty() || orphans.is_empty() || std::fs::create_dir_all(&aside).is_err() {
+        return Ok(());
+    }
+    for entry in orphans {
+        let _ = std::fs::rename(entry.path(), aside.join(entry.file_name()));
+    }
+    Ok(())
+}
+
 /// Split message ids into those owned by local accounts and the rest.
 fn partition(conn: &Connection, message_ids: &[i64]) -> rusqlite::Result<(Vec<i64>, Vec<i64>)> {
     let mut stmt = conn.prepare_cached(
@@ -1168,7 +1199,7 @@ Content-Disposition: attachment; filename=\"a.csv\"\r\n\r\na,b\r\n--b--\r\n";
                     [first[0].0],
                     |r| r.get(0),
                 )?;
-                crate::db::bodies::get_thread(conn, thread)
+                crate::db::bodies::get_thread(conn, thread, Default::default())
             })
             .unwrap()
             .unwrap();

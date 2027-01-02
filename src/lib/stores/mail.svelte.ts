@@ -1150,7 +1150,7 @@ export const mail = {
     state.groupThreads = grouped;
     state.selectedFolderId = folderId;
     state.windowRole = (await api.folderRef(folderId).catch(() => null))?.role ?? null;
-    const detail = await api.getThread(threadId);
+    const detail = await api.getThread(threadId, messageId, folderId);
     const last = detail.messages[detail.messages.length - 1];
     if (last) {
       const about = grouped ? detail.messages : detail.messages.filter((m) => m.id === messageId);

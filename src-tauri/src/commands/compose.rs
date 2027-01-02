@@ -1798,7 +1798,7 @@ mod tests {
             }
             let thread: i64 = conn.query_row("SELECT thread_id FROM messages", [], |r| r.get(0))?;
             let shown = |conn: &rusqlite::Connection| {
-                let thread = crate::db::bodies::get_thread(conn, thread)
+                let thread = crate::db::bodies::get_thread(conn, thread, Default::default())
                     .unwrap()
                     .unwrap();
                 thread.messages[0].reply_to.clone()

@@ -376,8 +376,10 @@ impl<S: Stream> Pop3<S> {
     }
 
     /// End the session; this is when the server removes what DELE marked.
-    pub async fn quit(&mut self) {
-        let _ = self.command("QUIT").await;
+    /// Whether the server has done what it was asked to: only now does it
+    /// remove anything.
+    pub async fn quit(&mut self) -> bool {
+        self.command("QUIT").await.is_ok()
     }
 }
 

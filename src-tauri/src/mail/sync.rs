@@ -1415,6 +1415,9 @@ impl Engine {
             }
         }
 
+        // A connection that is closed half-way reads as a list that ends there.
+        self.still_there().await?;
+
         // Pruning below deletes cached mail, so a listing that plainly didn't
         // come through in full must never look like "the server dropped every
         // folder". Every account has an inbox.
@@ -1487,7 +1490,8 @@ impl Engine {
                 let ops_pending: bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM pending_ops
                                     WHERE account_id = ?1 AND state = 'pending'
-                                      AND kind IN ('move', 'rename_folder', 'delete_folder'))",
+                                      AND kind IN ('move', 'create_folder', 'rename_folder',
+                                                   'delete_folder'))",
                     rusqlite::params![account_id],
                     |r| r.get(0),
                 )?;
@@ -1630,6 +1634,17 @@ impl Engine {
                 self.seen_all(folder_id).await;
             }
             if exists > 0 {
+                // One that was empty until now is known in full no longer.
+                self.db
+                    .call(move |conn| {
+                        conn.execute(
+                            "UPDATE folders SET backfill_done = 0, backfill_seq_floor = NULL
+                             WHERE id = ?1",
+                            [folder_id],
+                        )
+                        .map(|_| ())
+                    })
+                    .await?;
                 let window = if is_inbox {
                     INBOX_WINDOW
                 } else {
@@ -1772,6 +1787,9 @@ impl Engine {
         // on the first pass from just below the newest cached run — the cache
         // is always a newest-first suffix of the folder, so that's the boundary.
         let mut floor = match floor {
+            // Migration 0029: not known to be whole. Most are.
+            Some(0) if self.cached_count(folder_id).await? >= exists => 1,
+            Some(0) => exists + 1,
             Some(f) => f,
             None => initial_floor(exists, self.cached_count(folder_id).await?),
         };
@@ -1870,17 +1888,44 @@ impl Engine {
         above_uid: i64,
     ) -> Result<Vec<(i64, bool)>> {
         const QUERY: &str = "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER])";
-        let session = self.session().await?;
         let mut fetched = Vec::new();
         if by_uid {
+            let session = self.session().await?;
             let mut stream = session.uid_fetch(set, QUERY).await.map_err(imap_err)?;
             while let Some(item) = stream.next().await {
                 fetched.push(item.map_err(imap_err)?);
             }
         } else {
-            let mut stream = session.fetch(set, QUERY).await.map_err(imap_err)?;
-            while let Some(item) = stream.next().await {
-                fetched.push(item.map_err(imap_err)?);
+            // A refusal and a connection that closes both read as an answer
+            // that ends. What is not in it would never be asked for again.
+            let asked = set
+                .split_once(':')
+                .and_then(|(low, high)| Some((low.parse::<u32>().ok()?, high.parse::<u32>().ok()?)))
+                .map_or(0, |(low, high)| high.saturating_sub(low) as usize + 1);
+            for again in [false, true] {
+                fetched.clear();
+                let mut stream = self
+                    .session()
+                    .await?
+                    .fetch(set, QUERY)
+                    .await
+                    .map_err(imap_err)?;
+                while let Some(item) = stream.next().await {
+                    fetched.push(item.map_err(imap_err)?);
+                }
+                drop(stream);
+                let came = fetched.iter().filter(|f| f.uid.is_some()).count();
+                if came >= asked {
+                    break;
+                }
+                self.still_there().await?;
+                if again && came == 0 {
+                    return Err(SkimError::other(
+                        "network",
+                        "the mail server does not hand these messages over",
+                    ));
+                }
+                // Some of them, twice: the others are not to be had.
             }
         }
 
@@ -2180,14 +2225,23 @@ impl Engine {
                 a.filename.as_deref().unwrap_or("attachment"),
             );
             let path = dir.join(format!("{i}_{safe_name}"));
-            crate::mail::attachment_files::write(&path, &a.data)?;
+            // As in `local_store::write_body`: a file a virus scanner will not
+            // have costs that file, and not the text it came with.
+            let written = match crate::mail::attachment_files::write(&path, &a.data) {
+                Ok(()) => true,
+                Err(e) if sent::is_full(&e) => return Err(e.into()),
+                Err(e) => {
+                    tracing::warn!(message_pk, error = %e, "cannot write an attachment");
+                    false
+                }
+            };
             stored.push(bodies::StoredAttachment {
                 filename: a.filename.clone(),
                 mime_type: a.mime_type.clone(),
                 size: a.size,
                 content_id: a.content_id.clone(),
                 is_inline: a.is_inline,
-                cache_path: Some(path.to_string_lossy().into_owned()),
+                cache_path: written.then(|| path.to_string_lossy().into_owned()),
             });
         }
 
@@ -2386,13 +2440,18 @@ impl Engine {
                                         let _ = self
                                             .db
                                             .call(move |conn| {
-                                                conn.execute(
-                                                    "UPDATE folders
-                                                        SET imap_name = ?2, display_name = ?3
-                                                      WHERE id = ?1",
-                                                    rusqlite::params![id, imap, display],
+                                                let now: (String, String) = conn.query_row(
+                                                    "SELECT imap_name, display_name
+                                                     FROM folders WHERE id = ?1",
+                                                    [id],
+                                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                                )?;
+                                                crate::commands::mail::rename_with_what_is_in_it(
+                                                    conn,
+                                                    id,
+                                                    (&now.0, &now.1),
+                                                    (&imap, &display),
                                                 )
-                                                .map(|_| ())
                                             })
                                             .await;
                                         let _ = self.app.emit("folders:updated", json!({}));
@@ -2598,6 +2657,7 @@ impl Engine {
                         item.map_err(imap_err)?;
                     }
                 }
+                self.still_there().await?;
             }
             "archive" => {
                 let is_gmail_inbox =
@@ -3115,6 +3175,12 @@ impl Engine {
         }
     }
 
+    /// That the connection still is: one that is closed in the middle of an
+    /// answer reads as if the answer ended there.
+    async fn still_there(&mut self) -> Result<()> {
+        self.session().await?.noop().await.map_err(imap_err)
+    }
+
     async fn delete_and_expunge(&mut self, uids: &[u32]) -> Result<()> {
         for set in uid_sets(uids) {
             self.delete_and_expunge_set(&set).await?;
@@ -3133,6 +3199,8 @@ impl Engine {
                 item.map_err(imap_err)?;
             }
         }
+        self.still_there().await?;
+        let session = self.session().await?;
         // UID EXPUNGE (UIDPLUS) only touches our messages; fall back to a
         // full EXPUNGE on servers without it.
         let uidplus_failed = {

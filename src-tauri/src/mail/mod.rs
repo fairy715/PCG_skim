@@ -48,6 +48,8 @@ pub fn spawn_engine(
 }
 
 #[cfg(test)]
+mod receive_tests;
+#[cfg(test)]
 mod server_tests;
 
 #[cfg(test)]

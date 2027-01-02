@@ -261,11 +261,20 @@ pub async fn folder_ref(state: State<'_, AppState>, folder_id: i64) -> Result<Fo
 }
 
 #[tauri::command]
-pub async fn get_thread(state: State<'_, AppState>, thread_id: i64) -> Result<ThreadDetail> {
+pub async fn get_thread(
+    state: State<'_, AppState>,
+    thread_id: i64,
+    message_id: Option<i64>,
+    folder_id: Option<i64>,
+) -> Result<ThreadDetail> {
+    let wanted = bodies::Wanted {
+        message: message_id,
+        folder: folder_id,
+    };
     state
         .db
         .read("get_thread", move |conn| {
-            bodies::get_thread(conn, thread_id)
+            bodies::get_thread(conn, thread_id, wanted)
         })
         .await?
         .ok_or_else(|| SkimError::other("mail", "thread not found"))
@@ -1066,6 +1075,43 @@ pub async fn folder_message_count(state: State<'_, AppState>, folder_id: i64) ->
         .await
 }
 
+/// Give a folder another name (on the server, and as it is shown), and the new
+/// path to those under it: a server does the same of its own accord.
+pub(crate) fn rename_with_what_is_in_it(
+    conn: &mut rusqlite::Connection,
+    folder_id: i64,
+    from: (&str, &str),
+    to: (&str, &str),
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    // Clearing the STATUS snapshot makes the next sweep actually open the
+    // folder once, so a UIDVALIDITY the server changed during RENAME is
+    // noticed instead of skipped.
+    tx.execute(
+        "UPDATE folders
+            SET imap_name = ?2, display_name = ?3, status_uidvalidity = NULL
+          WHERE id = ?1",
+        rusqlite::params![folder_id, to.0, to.1],
+    )?;
+    let (account, delimiter): (String, String) = tx.query_row(
+        "SELECT a.id, coalesce(nullif(a.folder_delimiter, ''), '/')
+         FROM folders f JOIN accounts a ON a.id = f.account_id WHERE f.id = ?1",
+        [folder_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    tx.execute(
+        "UPDATE folders
+            SET imap_name = ?3 || substr(imap_name, length(?2) + 1),
+                display_name = CASE
+                  WHEN substr(display_name, 1, length(?4 || ?6)) = ?4 || ?6
+                  THEN ?5 || substr(display_name, length(?4) + 1) ELSE display_name END,
+                status_uidvalidity = NULL
+          WHERE account_id = ?1 AND substr(imap_name, 1, length(?2 || ?6)) = ?2 || ?6",
+        rusqlite::params![account, from.0, to.0, from.1, to.1, delimiter],
+    )?;
+    tx.commit()
+}
+
 /// Rename one of the user's own folders. Applied locally at once and queued for
 /// the server, like every other mutation.
 #[tauri::command]
@@ -1089,14 +1135,11 @@ pub async fn rename_folder(
             if to_imap == from_imap {
                 return Ok(None); // nothing to do
             }
-            conn.execute(
-                // Clearing the STATUS snapshot makes the next sweep actually
-                // open the folder once, so a UIDVALIDITY the server changed
-                // during RENAME is noticed instead of skipped.
-                "UPDATE folders
-                    SET imap_name = ?2, display_name = ?3, status_uidvalidity = NULL
-                  WHERE id = ?1",
-                rusqlite::params![folder_id, to_imap, to_display],
+            rename_with_what_is_in_it(
+                conn,
+                folder_id,
+                (&from_imap, &from_display),
+                (&to_imap, &to_display),
             )?;
             Ok(Some((
                 account_id,

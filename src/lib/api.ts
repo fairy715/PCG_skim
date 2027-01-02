@@ -182,7 +182,9 @@ export const api = {
   ) => invoke<ThreadRow[]>("list_unified_messages", { role, label, offset, limit, sort, filter }),
   folderRef: (folderId: number) =>
     invoke<{ role: string | null; displayName: string }>("folder_ref", { folderId }),
-  getThread: (threadId: number) => invoke<ThreadDetail>("get_thread", { threadId }),
+  /** `messageId`, or else what is in `folderId`, is shown of a message that is there several times. */
+  getThread: (threadId: number, messageId: number | null = null, folderId: number | null = null) =>
+    invoke<ThreadDetail>("get_thread", { threadId, messageId, folderId }),
   /** `translated: false` asks for the original even when a translation is cached. */
   getMessageBody: (messageId: number, showImages?: boolean, translated?: boolean) =>
     invoke<RenderedBody>("get_message_body", {

@@ -272,7 +272,7 @@
     // The chat is not reset here: it belongs to the message, and the dock
     // follows whichever message the pane settles on.
     try {
-      const d = await api.getThread(threadId);
+      const d = await api.getThread(threadId, mail.selectedMessageId, mail.selectedFolderId);
       if (mail.selectedThreadId !== threadId) return;
       detail = d;
       // Opened is read, as is done further down.

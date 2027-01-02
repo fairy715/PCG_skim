@@ -90,7 +90,7 @@
     const stamp = stampOf(thread);
     if (children.get(thread.id)?.stamp === stamp) return;
     try {
-      const detail = await api.getThread(thread.id);
+      const detail = await api.getThread(thread.id, null, mail.selectedFolderId);
       const msgs = [...detail.messages].sort((a, b) => b.date - a.date || b.id - a.id);
       children.set(thread.id, { stamp, msgs });
     } catch {

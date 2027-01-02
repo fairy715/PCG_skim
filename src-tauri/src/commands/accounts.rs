@@ -190,7 +190,9 @@ pub async fn add_account(
         // POP3 account (fork addition): the host/port fields carry the POP3
         // server, and the login is verified over POP3 instead.
         match pop3_client::login(&input.imap_host, input.imap_port, user, &password).await {
-            Ok(mut session) => session.quit().await,
+            Ok(mut session) => {
+                session.quit().await;
+            }
             Err(refused) => {
                 // A company can have a second server for the colleagues the
                 // first one does not take (PCI: `zext`, then `zint`). The

@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0026_draft_left_out.sql"),
     include_str!("migrations/0027_bcc_and_interrupted.sql"),
     include_str!("migrations/0028_seen_all_and_origin.sql"),
+    include_str!("migrations/0029_look_for_gaps.sql"),
 ];
 
 /// A read the user is waiting on has this long to answer before it is worth
@@ -486,5 +487,53 @@ mod tests {
             )
             .unwrap();
         assert_eq!(leftover, 0);
+    }
+
+    /// Mail that is only on this computer, from the first version of the fork
+    /// (step 16) through every later step.
+    #[test]
+    fn local_mail_survives_every_step() {
+        for from in 16..=MIGRATIONS.len() {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            migrate(&mut conn, &MIGRATIONS[..from]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at) VALUES ('a', 'me@x.com', 'pop3', 'h', 'h', 0);
+                 INSERT INTO folders (id, account_id, imap_name, display_name, role) VALUES (1, 'a', 'INBOX', 'INBOX', 'inbox'), (2, 'a', '&XyBc-', 'x', NULL);
+                 INSERT INTO threads (id, account_id, subject_norm, last_date) VALUES (1, 'a', '', 0);
+                 INSERT INTO messages (id, account_id, folder_id, uid, thread_id, date, subject, body_state) VALUES (1,'a',1,1,1,0,'\u{FFFD}',1), (2,'a',2,1,1,0,'中文',1);
+                 INSERT INTO messages_fts (rowid, subject, from_text, to_text, body) VALUES (1,'x','','','b'), (2,'中文','','','b');
+                 INSERT INTO message_bodies (message_id, body_text) VALUES (1,'one'), (2,'two');
+                 INSERT INTO attachments (message_id, part_id, filename, is_inline, cache_path) VALUES (1,'','a.pdf',0,'C:/a');
+                 INSERT INTO drafts (id, account_id, body_text, updated_at) VALUES (1,'a','draft',0);
+                 INSERT INTO pending_ops (account_id, kind, payload, created_at) VALUES ('a','send','{\"draftId\":1}',0);",
+            ).unwrap_or_else(|e| panic!("from {from}: {e}"));
+            crate::mail::pop3::ensure_schema(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO pop3_seen (account_id, uidl, seen_at) VALUES ('a','u',5)",
+                [],
+            )
+            .unwrap();
+            migrate(&mut conn, MIGRATIONS).unwrap_or_else(|e| panic!("from {from}: {e}"));
+            crate::mail::pop3::ensure_schema(&conn).unwrap();
+            for (table, n) in [
+                ("messages", 2),
+                ("message_bodies", 2),
+                ("attachments", 1),
+                ("drafts", 1),
+                ("pending_ops", 1),
+                ("pop3_seen", 1),
+                ("folders", 2),
+            ] {
+                let got: i64 = conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(got, n, "{table} from step {from}");
+            }
+            let ok: String = conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ok, "ok");
+        }
     }
 }

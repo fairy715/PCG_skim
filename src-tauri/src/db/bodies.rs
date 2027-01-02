@@ -5,6 +5,7 @@ use super::queries::{self, addresses_from_json};
 use crate::error::SkimError;
 use crate::mail::threading;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 pub struct StoredAttachment {
@@ -527,10 +528,24 @@ fn row_to_meta(r: &rusqlite::Row) -> rusqlite::Result<MessageMeta> {
     })
 }
 
-/// All messages of a thread, oldest first, deduplicated by Message-ID
-/// (Gmail label folders store copies of the same message under several
-/// mailboxes).
-pub fn get_thread(conn: &Connection, thread_id: i64) -> rusqlite::Result<Option<ThreadDetail>> {
+/// Of several copies of one message, which one is shown.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Wanted {
+    /// The one that was clicked.
+    pub message: Option<i64>,
+    /// Or else the one in the folder that is open.
+    pub folder: Option<i64>,
+}
+
+/// All messages of a thread, oldest first. Of a message that is there several
+/// times (under each label of Gmail, or sent and received) one is shown. It
+/// takes more than one Message-ID to be the same message: there are machines
+/// that write the same one on everything, and anyone can write another's.
+pub fn get_thread(
+    conn: &Connection,
+    thread_id: i64,
+    wanted: Wanted,
+) -> rusqlite::Result<Option<ThreadDetail>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id, folder_id, thread_id, subject, from_name, from_addr, to_addrs, cc_addrs,
                 date, snippet, is_read, is_starred, has_attachments, body_state,
@@ -538,8 +553,16 @@ pub fn get_thread(conn: &Connection, thread_id: i64) -> rusqlite::Result<Option<
                 (SELECT email FROM accounts WHERE accounts.id = messages.account_id), bcc_addrs
          FROM messages WHERE thread_id = ?1 ORDER BY date, id",
     )?;
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut messages = Vec::new();
+    let mut seen: HashMap<_, usize> = HashMap::new();
+    let mut messages: Vec<MessageMeta> = Vec::new();
+    // An unread one that is not shown would stay unread for good.
+    let rank = |m: &MessageMeta| {
+        (
+            Some(m.id) == wanted.message,
+            Some(m.folder_id) == wanted.folder,
+            !m.is_read,
+        )
+    };
     let rows = stmt.query_map(params![thread_id], |r| {
         let meta = row_to_meta(r)?;
         let msgid: Option<String> = r.get(16)?;
@@ -547,9 +570,27 @@ pub fn get_thread(conn: &Connection, thread_id: i64) -> rusqlite::Result<Option<
     })?;
     for row in rows {
         let (meta, msgid) = row?;
-        let key = msgid.unwrap_or_else(|| format!("pk:{}", meta.id));
-        if seen.insert(key) {
+        let Some(msgid) = msgid else {
             messages.push(meta);
+            continue;
+        };
+        let key = (
+            msgid,
+            meta.from.addr.to_lowercase(),
+            meta.subject.clone(),
+            meta.date,
+        );
+        match seen.entry(key) {
+            Entry::Vacant(place) => {
+                place.insert(messages.len());
+                messages.push(meta);
+            }
+            Entry::Occupied(twin) => {
+                let shown = &mut messages[*twin.get()];
+                if rank(&meta) > rank(shown) {
+                    *shown = meta;
+                }
+            }
         }
     }
     if messages.is_empty() {

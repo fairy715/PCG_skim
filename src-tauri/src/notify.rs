@@ -102,6 +102,7 @@ fn mark_read_label(locale: &str) -> &'static str {
         "zh" => "标为已读",
         "zh-TW" => "標示為已讀",
         "id" => "Tandai dibaca",
+        "vi" => "Đánh dấu đã đọc",
         "ja" => "既読にする",
         "ko" => "읽음",
         _ => "Mark read",
@@ -274,6 +275,7 @@ fn no_reply_label(locale: &str) -> &'static str {
         "zh-TW" => "還沒收到回覆",
         "zh" => "还没收到回复",
         "id" => "Belum ada balasan",
+        "vi" => "Chưa có trả lời",
         _ => "No reply yet",
     }
 }
@@ -390,6 +392,10 @@ pub async fn notify_signed_out(app: &AppHandle, db: &Db, account: &crate::db::mo
         "id" => (
             "Email tidak bisa diterima: perlu masuk lagi",
             "Kata sandi mungkin sudah diganti. Klik untuk membuka aplikasi.",
+        ),
+        "vi" => (
+            "Không nhận được thư: cần đăng nhập lại",
+            "Có thể mật khẩu đã được đổi. Nhấp để mở ứng dụng.",
         ),
         _ => (
             "No mail comes in: sign in again",

@@ -246,6 +246,7 @@ fn normalize_subject_strips_prefixes() {
         "RE： CEK MEMO 1011C487",
         "轉寄: Re : cek memo 1011C487",
         "答覆：FW: CEK MEMO 1011C487",
+        "TL: Trả lời: CEK MEMO 1011C487",
     ] {
         assert_eq!(
             normalize_subject(subject),

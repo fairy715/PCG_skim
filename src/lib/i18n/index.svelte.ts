@@ -1,51 +1,24 @@
 import en from "./locales/en.json";
 
 export type MsgKey = keyof typeof en;
-export type Locale =
-  | "en"
-  | "ru"
-  | "sr"
-  | "fr"
-  | "de"
-  | "es"
-  | "it"
-  | "pl"
-  | "zh"
-  | "zh-TW"
-  | "id"
-  | "ja"
-  | "ko";
+/** The languages on offer: those kept complete. The other files in `locales/`
+ *  came with Skim and lack about half of the texts; they are not built in. */
+export type Locale = "en" | "zh-TW" | "zh" | "id" | "vi";
 
 export const LOCALES: { code: Locale; label: string }[] = [
-  { code: "en", label: "English" },
-  { code: "ru", label: "Русский" },
-  { code: "sr", label: "Srpski" },
-  { code: "fr", label: "Français" },
-  { code: "de", label: "Deutsch" },
-  { code: "es", label: "Español" },
-  { code: "it", label: "Italiano" },
-  { code: "pl", label: "Polski" },
-  { code: "zh", label: "简体中文" },
   { code: "zh-TW", label: "繁體中文" },
+  { code: "zh", label: "简体中文" },
+  { code: "en", label: "English" },
   { code: "id", label: "Bahasa Indonesia" },
-  { code: "ja", label: "日本語" },
-  { code: "ko", label: "한국어" },
+  { code: "vi", label: "Tiếng Việt" },
 ];
 
 const loaders: Record<Locale, () => Promise<Record<string, string>>> = {
   en: async () => en,
-  ru: () => import("./locales/ru.json").then((m) => m.default),
-  sr: () => import("./locales/sr.json").then((m) => m.default),
-  fr: () => import("./locales/fr.json").then((m) => m.default),
-  de: () => import("./locales/de.json").then((m) => m.default),
-  es: () => import("./locales/es.json").then((m) => m.default),
-  it: () => import("./locales/it.json").then((m) => m.default),
-  pl: () => import("./locales/pl.json").then((m) => m.default),
-  zh: () => import("./locales/zh.json").then((m) => m.default),
   "zh-TW": () => import("./locales/zh-TW.json").then((m) => m.default),
+  zh: () => import("./locales/zh.json").then((m) => m.default),
   id: () => import("./locales/id.json").then((m) => m.default),
-  ja: () => import("./locales/ja.json").then((m) => m.default),
-  ko: () => import("./locales/ko.json").then((m) => m.default),
+  vi: () => import("./locales/vi.json").then((m) => m.default),
 };
 
 const state = $state({
@@ -55,7 +28,9 @@ const state = $state({
 
 let pluralRules = new Intl.PluralRules("en");
 
-export async function setLocale(locale: Locale): Promise<void> {
+/** One that is no longer on offer, from an earlier version, becomes English. */
+export async function setLocale(wanted: Locale): Promise<void> {
+  const locale = wanted in loaders ? wanted : "en";
   const messages = await loaders[locale]();
   state.locale = locale;
   state.messages = messages;

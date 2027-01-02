@@ -87,7 +87,7 @@ Shiba Mail（原名 PCG Mail，1.0.41 起改名）是公司內部使用的郵件
 
 - **名稱與資料位置**：程式名稱是 Shiba Mail，吉祥物是戴郵差帽的柴犬「柴柴」。名稱、資料與密碼都和原版 Skim 分開存放。資料放在 `%LOCALAPPDATA%\com.pcg.mail`；密碼與 API 金鑰存在 Windows 認證管理員（名稱為「PCG Mail」），不會寫進資料庫或設定檔。這兩個內部名稱沿用舊名，改名後資料、密碼與自動更新都不受影響。
 - **從 PCG Mail 升級**：安裝 Shiba Mail（或由舊版自動更新）時，會先靜默移除舊的「PCG Mail」程式，再裝到新的資料夾；信件、帳號、密碼與設定原樣保留，開始功能表與桌面捷徑會換成新名稱。
-- **語言**：新增繁體中文與印尼文（原版已有英文、簡體中文等 11 種）。
+- **語言**：繁體中文、簡體中文、英文、印尼文、越南文。
 - **AI 功能**：保留原版全部選項，包括 Anthropic、OpenRouter，以及任何相容 OpenAI 的端點（例如公司內部架設的模型）。
   - Anthropic 可選 Claude Sonnet 5.5（預設）、Opus 5.5、Haiku 5.5。
   - 「自訂」端點會自動列出可用模型：本機 Ollama 列出已安裝的模型；Groq、OpenAI 等雲端服務填入網址與 API 金鑰後列出該服務的模型，點一下即可選用。例如 Groq 的網址是 `https://api.groq.com/openai/v1`。

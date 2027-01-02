@@ -514,6 +514,7 @@ fn receipt_words(locale: &str) -> (&'static str, &'static str, &'static str) {
         "zh-TW" => ("已讀：", "您寄給 ", " 的郵件已開啟："),
         "zh" => ("已读：", "您发给 ", " 的邮件已打开："),
         "id" => ("Dibaca: ", "Email Anda kepada ", " telah dibuka:"),
+        "vi" => ("Đã đọc: ", "Thư bạn gửi cho ", " đã được mở:"),
         _ => ("Read: ", "Your message to ", " has been opened:"),
     }
 }

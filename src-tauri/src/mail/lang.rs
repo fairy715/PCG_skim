@@ -55,6 +55,7 @@ const ALLOWED: &[Lang] = &[
     Lang::Heb,
     Lang::Hin,
     Lang::Ind,
+    Lang::Vie,
 ];
 
 fn detector() -> &'static Detector {
@@ -133,9 +134,8 @@ fn writes(lang: &str, script: Script) -> bool {
         "ar" => script == Script::Arabic,
         "he" => script == Script::Hebrew,
         "hi" => script == Script::Devanagari,
-        "cs" | "de" | "en" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "sv" | "tr" => {
-            script == Script::Latin
-        }
+        "cs" | "de" | "en" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "sv" | "tr"
+        | "vi" => script == Script::Latin,
         _ => true,
     }
 }
@@ -193,6 +193,7 @@ fn iso1(lang: Lang) -> Option<&'static str> {
         Lang::Heb => "he",
         Lang::Hin => "hi",
         Lang::Ind => "id",
+        Lang::Vie => "vi",
         _ => return None,
     })
 }
@@ -336,6 +337,17 @@ mod tests {
         assert!(is_foreign(MIXED, "ru"));
         assert!(!is_foreign(MIXED, "en"));
         assert!(is_foreign(EN, "ja"));
+    }
+
+    #[test]
+    fn vietnamese_is_known() {
+        const VI: &str = "Kính gửi anh, chúng tôi đã nhận được đơn đặt hàng và sẽ giao hàng vào \
+            thứ Hai tuần sau. Vui lòng xác nhận số lượng và địa chỉ nhận hàng giúp chúng tôi.";
+        assert!(!is_foreign(VI, "vi"));
+        for reader in ["zh-TW", "en", "id"] {
+            assert!(is_foreign(VI, reader), "{reader}");
+        }
+        assert!(is_foreign(DE, "vi") && is_foreign(JA, "vi"));
     }
 
     #[test]

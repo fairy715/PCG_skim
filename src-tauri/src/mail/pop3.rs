@@ -237,6 +237,13 @@ fn not_received_words(locale: &str) -> (&'static str, &'static str) {
              Email aslinya tidak dihapus dari server. Silakan buka lewat webmail.\r\n\r\n\
              (Keterangan ini ditulis oleh program email, bukan oleh pengirim.)\r\n",
         ),
+        "vi" => (
+            "[Không nhận được]",
+            "Đã thử nhiều lần nhưng không tải được thư này. Có thể thư quá lớn, kết nối bị ngắt giữa \
+             chừng, hoặc bị phần mềm diệt virus chặn.\r\n\r\n\
+             Thư gốc vẫn còn trên máy chủ, chưa bị xóa. Vui lòng mở bằng webmail.\r\n\r\n\
+             (Ghi chú này do chương trình thư viết, không phải người gửi.)\r\n",
+        ),
         _ => (
             "[Not received]",
             "This message could not be downloaded after several tries. It may be too large, the \

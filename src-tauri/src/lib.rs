@@ -724,6 +724,11 @@ fn quit_question(locale: &str, letters: usize) -> (String, &'static str, &'stati
             "Jangan keluar dulu",
             "Tetap keluar",
         ),
+        "vi" => (
+            "Còn {} thư chưa gửi. Nếu thoát bây giờ, thư sẽ được gửi khi mở ứng dụng lần sau.",
+            "Chưa thoát",
+            "Vẫn thoát",
+        ),
         _ => (
             "Messages still to be sent: {}. If you quit now, they go out the next time the app is opened.",
             "Don't quit yet",
@@ -784,6 +789,7 @@ fn tray_labels(locale: &str) -> (String, &'static str) {
         "zh" => ("打开 {}", "退出"),
         "zh-TW" => ("開啟 {}", "結束"),
         "id" => ("Buka {}", "Keluar"),
+        "vi" => ("Mở {}", "Thoát"),
         "ja" => ("{} を開く", "終了"),
         "ko" => ("{} 열기", "종료"),
         _ => ("Open {}", "Quit"),

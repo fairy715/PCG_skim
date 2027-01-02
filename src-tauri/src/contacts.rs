@@ -424,6 +424,7 @@ pub fn legacy_encoding(locale: &str) -> &'static encoding_rs::Encoding {
         "ko" => EUC_KR,
         "ru" | "sr" => WINDOWS_1251,
         "pl" => WINDOWS_1250,
+        "vi" => WINDOWS_1258,
         _ => WINDOWS_1252,
     }
 }

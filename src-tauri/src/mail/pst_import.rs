@@ -503,20 +503,18 @@ impl Walk<'_> {
 }
 
 /// The special-use role of a top-level folder, by the names Outlook gives it
-/// in English, Chinese and Indonesian.
+/// in English, Chinese, Indonesian and Vietnamese.
 pub(crate) fn role_for(path: &[String]) -> Option<&'static str> {
     let [name] = path else { return None };
     let role = match name.to_lowercase().as_str() {
-        "inbox" | "收件匣" | "收件箱" | "kotak masuk" => "inbox",
+        "inbox" | "收件匣" | "收件箱" | "kotak masuk" | "hộp thư đến" => "inbox",
         "sent items" | "sent" | "sent mail" | "寄件備份" | "已傳送的郵件" | "已发送邮件"
-        | "item terkirim" => "sent",
-        "deleted items" | "trash" | "刪除的郵件" | "已删除邮件" | "item terhapus" => {
-            "trash"
-        }
-        "junk e-mail" | "junk email" | "junk" | "垃圾郵件" | "垃圾邮件" | "email sampah" => {
-            "junk"
-        }
-        "archive" | "archives" | "封存" | "存档" | "arsip" => "archive",
+        | "item terkirim" | "mục đã gửi" | "thư đã gửi" => "sent",
+        "deleted items" | "trash" | "刪除的郵件" | "已删除邮件" | "item terhapus"
+        | "mục đã xóa" | "mục đã xoá" => "trash",
+        "junk e-mail" | "junk email" | "junk" | "垃圾郵件" | "垃圾邮件" | "email sampah"
+        | "thư rác" => "junk",
+        "archive" | "archives" | "封存" | "存档" | "arsip" | "lưu trữ" => "archive",
         _ => return None,
     };
     Some(role)

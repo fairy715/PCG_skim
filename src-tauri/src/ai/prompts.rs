@@ -419,6 +419,7 @@ fn language_name(locale: &str) -> &str {
         "ja" => "Japanese",
         "ko" => "Korean",
         "id" => "Indonesian",
+        "vi" => "Vietnamese",
         other => other,
     }
 }

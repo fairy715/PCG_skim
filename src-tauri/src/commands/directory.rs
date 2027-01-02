@@ -4,6 +4,7 @@
 use crate::db::{accounts as db_accounts, models::Account};
 use crate::directory::{self, Found, Person, Settings, View};
 use crate::error::{Result, SkimError};
+use crate::mail::sign_in::{self, Way};
 use crate::secrets;
 use crate::state::AppState;
 use tauri::State;
@@ -60,21 +61,27 @@ pub async fn search_directory(state: State<'_, AppState>, query: String) -> Resu
         })
         .await?
         .into_iter()
-        .map(|(account, settings)| password(&account).map(|p| (settings, p)))
+        .map(|(account, settings)| password(&account).map(|p| (account.id, settings, p)))
         .collect::<Result<Vec<_>>>()?;
     drop(changing);
     let mut people: Vec<Person> = Vec::new();
     let mut asked = std::collections::HashSet::new();
-    for (settings, password) in directories {
-        // Two mailboxes of the same company share one directory.
-        if !asked.insert((settings.host.to_ascii_lowercase(), settings.port)) {
-            continue;
-        }
-        let Some(password) = password else {
+    for (id, settings, password) in directories {
+        // Two mailboxes of the same company share one directory. The second is
+        // asked if the first could not.
+        let server = (settings.host.to_ascii_lowercase(), settings.port);
+        let Some(password) = password.filter(|_| !asked.contains(&server)) else {
             continue;
         };
-        match directory::search(&settings, &password, &query, LIMIT).await {
+        // While an address is typed this is every few letters: a password that
+        // is not right any more would lock the Windows account.
+        if sign_in::may_try(&id, Way::Directory).is_err() {
+            continue;
+        }
+        let found = directory::search(&settings, &password, &query, LIMIT).await;
+        match sign_in::noted(&id, Way::Directory, found) {
             Ok(found) => {
+                asked.insert(server);
                 for p in found.people {
                     if !people.iter().any(|q| q.addr.eq_ignore_ascii_case(&p.addr)) {
                         people.push(p);
@@ -147,7 +154,8 @@ pub async fn save_directory(
         }
     }
     saved?;
-    Ok(found)
+    // This one was taken.
+    sign_in::noted(&account.id, Way::Directory, Ok(found))
 }
 
 /// The stored password goes only where it already went.

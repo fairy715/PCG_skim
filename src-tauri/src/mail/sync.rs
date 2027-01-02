@@ -1931,6 +1931,7 @@ impl Engine {
 
         let account_id = self.account.id.clone();
         let mut rows: Vec<NewMessage> = Vec::with_capacity(fetched.len());
+        let mut by_machine = std::collections::HashMap::new();
         for f in &fetched {
             let Some(uid) = f.uid else { continue };
             if (uid as i64) <= above_uid {
@@ -1944,6 +1945,9 @@ impl Engine {
                 .iter()
                 .any(|fl| matches!(fl, async_imap::types::Flag::Flagged));
             let header_bytes = f.header().unwrap_or_default();
+            if crate::db::follow_ups::is_by_machine(header_bytes) {
+                by_machine.insert(uid, header_bytes.to_vec());
+            }
             let internal_date = f.internal_date().map(|d| d.timestamp());
             rows.push(parse::parse_headers(
                 &account_id,
@@ -1967,6 +1971,11 @@ impl Engine {
                 for msg in &rows {
                     if let Some((pk, _thread)) = queries::insert_message(conn, msg)? {
                         inserted.push((pk, msg.is_read));
+                        // Before its text is here it must be known not to be
+                        // an answer: see `follow_ups::due`.
+                        if let Some(headers) = by_machine.get(&msg.uid) {
+                            bodies::keep_headers(conn, pk, headers)?;
+                        }
                     }
                 }
                 Ok(inserted)
@@ -2354,6 +2363,10 @@ impl Engine {
                     tracing::warn!(op = %kind, error = %e, "op failed");
                     self.reset_session();
                     held_up |= outgoing && bodies::is_about_the_server(e.code());
+                    if kind == "save_draft" {
+                        // It is in no folder yet: see `drafts::unsent`.
+                        let _ = self.app.emit("drafts:updated", json!({}));
+                    }
                     if outgoing {
                         let e = SkimError::other(e.code(), e.to_string());
                         let _ = self
@@ -2942,9 +2955,9 @@ impl Engine {
             folder = self.folder_id_by_name(&dest).await;
         }
         if let Some(mid) = payload["serverDraft"].as_str() {
-            if let Err(e) = self.remove_server_draft(mid).await {
-                tracing::warn!(error = %e, "cannot remove sent draft from Drafts folder");
-            }
+            // Tried again with the op. What is filed by then is not filed
+            // twice: the copy is gone.
+            self.remove_server_draft(mid).await?;
         }
         Ok(folder)
     }

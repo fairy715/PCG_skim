@@ -559,14 +559,16 @@ pub fn unsent(conn: &Connection) -> rusqlite::Result<Vec<Unsent>> {
            SELECT d.id, COALESCE(d.subject, ''),
                   COALESCE(json_extract(o.payload, '$.error'), '-'), 1, d.id
            FROM pending_ops o JOIN drafts d ON d.id = {OP_DRAFT}
-           WHERE o.kind = 'save_draft' AND o.state = 'failed'
+           WHERE o.kind = 'save_draft'
+             -- Or the server cannot be had, and it is in no folder meanwhile.
+             AND (o.state = 'failed' OR o.created_at <= unixepoch() - 30)
              AND NOT EXISTS (SELECT 1 FROM messages m
                              JOIN folders f ON f.id = m.folder_id AND f.role = 'drafts'
                              WHERE m.account_id = d.account_id
                                AND m.message_id = d.imap_message_id)
              AND NOT EXISTS (SELECT 1 FROM pending_ops n
                              WHERE n.kind IN ('send', 'save_draft') AND n.state = 'pending'
-                               AND json_valid(n.payload)
+                               AND n.id <> o.id AND json_valid(n.payload)
                                AND json_extract(n.payload, '$.draftId') = d.id)
            GROUP BY d.id)
          ORDER BY 4, 5"

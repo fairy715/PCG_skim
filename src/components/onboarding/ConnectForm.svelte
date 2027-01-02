@@ -44,7 +44,10 @@
   let imapPort = $state(993);
   let smtpHost = $state("");
   let smtpPort = $state(587);
-  let smtpSecurity = $state("starttls");
+  /** The servers the form filled in by itself. They belong to the address they
+   *  were found for: left standing under another, they would be given its
+   *  password. */
+  let filled = { imap: "", smtp: "" };
   let busy: "none" | "google" | "microsoft" | "password" = $state("none");
   let error = $state("");
   // Set when Microsoft sign-in works but the Outlook mailbox has IMAP disabled;
@@ -115,24 +118,35 @@
       imapPort = found.imapPort;
       smtpHost = found.smtpHost;
       smtpPort = found.smtpPort;
-      smtpSecurity = found.smtpSecurity;
     } else {
-      const domain = email.split("@")[1] ?? "";
-      if (!imapHost) imapHost = `imap.${domain}`;
-      if (!smtpHost) smtpHost = `smtp.${domain}`;
+      const domain = email.split("@")[1]?.trim() ?? "";
+      if (!imapHost || imapHost === filled.imap) {
+        imapHost = `${protocol === "pop3" ? "pop" : "imap"}.${domain}`;
+        imapPort = protocol === "pop3" ? 995 : 993;
+      }
+      if (!smtpHost || smtpHost === filled.smtp) {
+        smtpHost = `smtp.${domain}`;
+        smtpPort = 587;
+      }
       showAdvanced = true;
     }
+    filled = { imap: imapHost, smtp: smtpHost };
   }
 
   /** Switch the receiving protocol, carrying over only what the user has not
    *  typed themselves: a default port or a guessed `imap.`/`pop.` host. */
   function chooseProtocol(next: "imap" | "pop3") {
+    pop3FromPreset = false;
     if (next === protocol) return;
     protocol = next;
     const [fromPort, toPort] = next === "pop3" ? [993, 995] : [995, 993];
     if (imapPort === fromPort) imapPort = toPort;
     const [fromPrefix, toPrefix] = next === "pop3" ? ["imap.", "pop."] : ["pop.", "imap."];
-    if (imapHost.startsWith(fromPrefix)) imapHost = toPrefix + imapHost.slice(fromPrefix.length);
+    if (imapHost.startsWith(fromPrefix)) {
+      const own = imapHost === filled.imap;
+      imapHost = toPrefix + imapHost.slice(fromPrefix.length);
+      if (own) filled.imap = imapHost;
+    }
   }
 
   // The detected provider drives which sign-in method the screen leads with.
@@ -149,7 +163,12 @@
     if (url) void openUrl(url);
   }
 
+  // The browser may have been closed without a word: another try, or a
+  // password, takes the place of the one that waits for it.
+  let attempt = 0;
+
   async function connectGoogle() {
+    const mine = ++attempt;
     busy = "google";
     error = "";
     imapSetupNeeded = false;
@@ -159,34 +178,38 @@
       const account = await api.startGoogleOauth();
       onconnected(account);
     } catch (e) {
-      showError(e);
+      if (mine === attempt) showError(e);
     } finally {
-      busy = "none";
+      if (mine === attempt) busy = "none";
     }
   }
 
   async function connectMicrosoft() {
+    const mine = ++attempt;
     busy = "microsoft";
     error = "";
     imapSetupNeeded = false;
     credStore = null;
     retryAttempt = connectMicrosoft;
     try {
-      // POP3 picked under Advanced: read the Microsoft 365 mailbox over POP3.
-      const account = await api.startMicrosoftOauth(email.trim() || undefined, protocol === "pop3");
+      // POP3 picked under Advanced, and not only what the company's own server
+      // speaks: read the Microsoft 365 mailbox over POP3.
+      const pop3 = protocol === "pop3" && !pop3FromPreset;
+      const account = await api.startMicrosoftOauth(email.trim() || undefined, pop3);
       onconnected(account);
     } catch (e) {
       // Outlook.com mailbox with IMAP switched off: guide the user to the setting
       // instead of showing a raw error, and let them retry in place. The panel
       // links to outlook.live.com, which only fits a personal mailbox — a tenant
       // gets the server's own message instead.
+      if (mine !== attempt) return;
       if (errorCode(e) === "imap_disabled" && provider === "outlook") {
         imapSetupNeeded = true;
       } else {
         showError(e);
       }
     } finally {
-      busy = "none";
+      if (mine === attempt) busy = "none";
     }
   }
 
@@ -204,6 +227,7 @@
       await onEmailChange();
       return;
     }
+    const mine = ++attempt;
     busy = "password";
     error = "";
     imapSetupNeeded = false;
@@ -213,19 +237,22 @@
       const input: AddAccountInput = {
         email: email.trim(),
         imapUser: imapUser.trim() || null,
-        provider: protocol === "pop3" ? "pop3" : (preset?.provider ?? "custom"),
+        // IMAP on a mailbox IT runs over POP3 is a choice like any other.
+        provider:
+          protocol === "pop3" ? "pop3" : preset && preset.provider !== "pop3" ? preset.provider : "custom",
         imapHost: imapHost.trim(),
         imapPort,
         smtpHost: smtpHost.trim(),
         smtpPort,
-        smtpSecurity,
+        // As in Settings: the port says it.
+        smtpSecurity: smtpPort === 465 ? "tls" : "starttls",
       };
       const account = await api.addAccount(input, password);
       onconnected(account);
     } catch (e) {
-      showError(e);
+      if (mine === attempt) showError(e);
     } finally {
-      busy = "none";
+      if (mine === attempt) busy = "none";
     }
   }
 
@@ -305,7 +332,7 @@
     <div class="error">{error}</div>
   {/if}
 
-  <button class="primary" type="submit" disabled={busy !== "none" || !email || !password}>
+  <button class="primary" type="submit" disabled={busy === "password" || !email || !password}>
     {busy === "password" ? t("onb.connecting") : t("onb.connect_btn")}
   </button>
 {/snippet}
@@ -318,7 +345,7 @@
       <button type="button" class="primary" onclick={openOutlookSettings}>
         {t("onb.open_outlook_settings")} ↗
       </button>
-      <button type="button" class="linkish" onclick={connectMicrosoft} disabled={busy !== "none"}>
+      <button type="button" class="linkish" onclick={connectMicrosoft} disabled={busy === "password"}>
         {busy === "microsoft" ? t("onb.connecting") : t("onb.retry")}
       </button>
     </div>
@@ -335,7 +362,7 @@
       <button type="button" class="primary" onclick={() => void api.openCredentialManager()}>
         {t("secrets.open_manager")} ↗
       </button>
-      <button type="button" class="linkish" onclick={() => void retryAttempt?.()} disabled={busy !== "none"}>
+      <button type="button" class="linkish" onclick={() => void retryAttempt?.()} disabled={busy === "password"}>
         {busy !== "none" ? t("onb.connecting") : t("onb.retry")}
       </button>
     </div>
@@ -380,7 +407,7 @@
     {#if google.available}
       <div class="divider"><span class="microlabel">{t("onb.or")}</span></div>
       {#if showGoogleOauth}
-        <button type="button" class="primary google" onclick={connectGoogle} disabled={busy !== "none"}>
+        <button type="button" class="primary google" onclick={connectGoogle} disabled={busy === "password"}>
           {#if busy === "google"}
             {t("onb.waiting_google")}
           {:else}
@@ -401,7 +428,7 @@
     <!-- Outlook/O365: OAuth is the only reliable path — Microsoft is
          retiring Basic Auth (app passwords) for Exchange Online. -->
     {#if microsoft.available}
-      <button type="button" class="primary microsoft" onclick={connectMicrosoft} disabled={busy !== "none"}>
+      <button type="button" class="primary microsoft" onclick={connectMicrosoft} disabled={busy === "password"}>
         {#if busy === "microsoft"}
           {t("onb.waiting_microsoft")}
         {:else}
@@ -454,7 +481,7 @@
         type="button"
         class="linkish center"
         onclick={connectMicrosoft}
-        disabled={busy !== "none"}
+        disabled={busy === "password"}
       >
         {busy === "microsoft" ? t("onb.waiting_microsoft") : t("onb.work_account_microsoft")}
       </button>

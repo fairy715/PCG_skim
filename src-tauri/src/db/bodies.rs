@@ -103,7 +103,8 @@ pub fn keep_headers(conn: &Connection, message_pk: i64, raw: &[u8]) -> rusqlite:
         .map_or(raw.len(), |(i, _)| i + 1);
     let headers = String::from_utf8_lossy(&raw[..end.min(MAX_HEADERS)]);
     conn.execute(
-        "UPDATE message_bodies SET headers_raw = ?2 WHERE message_id = ?1",
+        "INSERT INTO message_bodies (message_id, headers_raw) VALUES (?1, ?2)
+         ON CONFLICT(message_id) DO UPDATE SET headers_raw = excluded.headers_raw",
         params![message_pk, headers],
     )?;
     Ok(())
@@ -963,6 +964,18 @@ pub fn waiting_sends(conn: &Connection) -> rusqlite::Result<Waiting> {
         )
         .optional()?;
     Ok(found.unwrap_or_default())
+}
+
+/// An answer to an invitation takes the place of an earlier one that has not
+/// gone out yet: overtaken by it, the earlier would have the last word.
+pub fn forget_rsvp(conn: &Connection, account_id: &str, event_uid: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM pending_ops
+         WHERE account_id = ?1 AND kind = 'rsvp' AND state = 'pending' AND json_valid(payload)
+           AND json_extract(payload, '$.eventUid') = ?2",
+        [account_id, event_uid],
+    )
+    .map(|_| ())
 }
 
 /// How many letters have not gone out yet and will, by themselves.

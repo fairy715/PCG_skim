@@ -116,6 +116,7 @@ pub async fn rsvp_invite(
             .db
             .call(move |conn| {
                 bodies::upsert_rsvp(conn, &account_id, &uid, &partstat, sequence)?;
+                bodies::forget_rsvp(conn, &account_id, &uid)?;
                 bodies::enqueue_op(conn, &account_id, "rsvp", &payload)
             })
             .await?;

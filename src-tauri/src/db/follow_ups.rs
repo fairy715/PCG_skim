@@ -128,6 +128,13 @@ pub struct FollowUp {
     pub message_id: Option<i64>,
 }
 
+/// Whether the headers are those of something a machine sent back, as [`due`]
+/// looks for them.
+pub fn is_by_machine(headers: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(headers).to_lowercase();
+    text.contains("auto-submitted: auto-") || text.contains("multipart/report")
+}
+
 /// The sent mail to follow, oldest first: what has waited its days, and what
 /// was answered, sooner or later. It stays until the user says it is done.
 ///
@@ -367,6 +374,31 @@ mod tests {
             assert_eq!(draft_reminder(conn, draft)?, Some(MAX_DAYS));
             set_draft_reminder(conn, draft, None)?;
             assert_eq!(draft_reminder(conn, draft)?, None);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// on IMAP the headers come first; an out-of-office note is one before its body is here.
+    #[test]
+    fn an_out_of_office_note_without_its_body_is_no_answer() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            conn.execute_batch(
+                "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+                 VALUES ('a', 'me@x.com', 'custom', 'h', 'h', 0);
+                 INSERT INTO folders (id, account_id, imap_name, role, display_name)
+                 VALUES (3, 'a', 'INBOX', 'inbox', 'Inbox');
+                 INSERT INTO follow_ups (account_id, message_id, subject, recipients, sent_at, due_at)
+                 VALUES ('a', 'q@x.com', 's', 'ann@x.com', 0, unixepoch() + 86400);",
+            )?;
+            let raw = b"Message-ID: <r@x.com>\r\nFrom: ann@x.com\r\nIn-Reply-To: <q@x.com>\r\nSubject: Automatic reply\r\nAuto-Submitted: auto-replied\r\n\r\nAway";
+            let msg = crate::mail::parse::parse_headers("a", 3, 1, raw, None, None, false, false, false);
+            let (pk, _) = crate::db::queries::insert_message(conn, &msg)?.unwrap();
+            // As the header pass does.
+            assert!(is_by_machine(raw) && !is_by_machine(b"Subject: Re: auto\r\n\r\n"));
+            crate::db::bodies::keep_headers(conn, pk, raw)?;
+            assert!(due(conn)?.is_empty(), "shown as answered: {:?}", due(conn)?);
             Ok(())
         })
         .unwrap();

@@ -11,6 +11,7 @@ pub mod ldap;
 use crate::company;
 use crate::db::models::Account;
 use crate::error::{Result, SkimError};
+use crate::mail::sign_in;
 use ldap::{Conn, Filter, Scope};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -79,6 +80,8 @@ pub struct View {
     /// and nobody can be found: said here, because the address field only
     /// stays empty.
     pub insecure: bool,
+    /// The directory does not take the password, and is not asked any more.
+    pub refused: bool,
 }
 
 /// Credential Manager key of an account's own directory password.
@@ -129,6 +132,7 @@ pub fn view(conn: &Connection, account: &Account, own_password: bool) -> rusqlit
     Ok(View {
         preset: saved.is_none() && settings.is_some(),
         insecure: settings.as_ref().is_some_and(is_insecure),
+        refused: sign_in::may_try(&account.id, sign_in::Way::Directory).is_err(),
         settings,
         own_password,
     })

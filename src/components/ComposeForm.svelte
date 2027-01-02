@@ -617,8 +617,9 @@
           }
           setBody(quotedTail.length > 0 ? `${body}\n` : body, quotedTail);
         },
-        done: () => {
+        done: (_citations, _moves, cut) => {
           slowStart.clear();
+          if (cut) error = t("ai.cut_off");
           const text = streamed.trim();
           if (text) {
             // Success — commit the exchange to the session and (only now) clear

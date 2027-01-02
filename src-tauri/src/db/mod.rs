@@ -127,6 +127,10 @@ impl Db {
         assert_fts5(&conn)?;
         migrate(&mut conn, MIGRATIONS)?;
         conn.busy_timeout(BUSY)?;
+        // The Claude connector writes too, in a process of its own. A
+        // transaction that reads first and then writes is refused at once when
+        // the other one wrote in between, however long the timeout.
+        conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
 
         let conn = Arc::new(Mutex::new(conn));
         Ok(Self {

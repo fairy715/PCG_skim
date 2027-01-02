@@ -1552,3 +1552,7 @@ mod tests {
         assert_eq!(on["result"]["isError"], false);
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_review_tests.rs"]
+mod review_tests;

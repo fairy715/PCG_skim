@@ -255,6 +255,8 @@
   "ai.link_confirm_title": "Open a link to {host}?",
   "ai.link_confirm": "This link carries a lot of text to {host}. Links in AI answers come from the mail the AI read; open it only if you expected one.",
   "ai.link_open": "Open link",
+  "ai.fetch_confirm": "The AI wants to read a page that one of the letters links to:\n\n{url}\n\nOpening it tells {host} that somebody did. Only agree if your question needs this page.",
+  "ai.cut_off": "(The AI ran out of room here, so the end is missing. Ask for the rest, or ask something narrower.)",
   "ai.translate": "Translate",
   "translate.working": "Translating…",
   "translate.progress": "Translating… {percent}%",

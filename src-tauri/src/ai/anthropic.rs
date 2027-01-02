@@ -203,10 +203,11 @@ async fn stream_once(
 
     let mut stop_reason: Option<String> = None;
     let mut buffer = String::new();
+    let mut held = Vec::new();
     let mut bytes = resp.bytes_stream();
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| SkimError::other("network", e.to_string()))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        super::push_utf8(&mut buffer, &mut held, &chunk);
 
         // SSE frames are separated by blank lines; keep the tail in buffer.
         while let Some(pos) = buffer.find("\n\n") {
@@ -441,10 +442,11 @@ async fn stream_tools_once(
     let mut blocks: BTreeMap<usize, BlockAccum> = BTreeMap::new();
     let mut stop_reason: Option<String> = None;
     let mut buffer = String::new();
+    let mut held = Vec::new();
     let mut bytes = resp.bytes_stream();
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| SkimError::other("network", e.to_string()))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        super::push_utf8(&mut buffer, &mut held, &chunk);
 
         while let Some(pos) = buffer.find("\n\n") {
             let frame = buffer[..pos].to_string();

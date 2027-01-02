@@ -255,6 +255,8 @@
   "ai.link_confirm_title": "Buka tautan ke {host}?",
   "ai.link_confirm": "Tautan ini membawa banyak teks ke {host}. Tautan dalam jawaban AI berasal dari email yang dibaca AI; buka hanya jika Anda memang menunggunya.",
   "ai.link_open": "Buka tautan",
+  "ai.fetch_confirm": "AI ingin membaca halaman yang ditautkan di salah satu email:\n\n{url}\n\nBegitu dibuka, {host} tahu bahwa ada yang membukanya. Setujui hanya jika pertanyaan Anda memerlukan halaman ini.",
+  "ai.cut_off": "(Jawaban AI terpotong di sini karena batas panjang. Minta lanjutannya, atau ajukan pertanyaan yang lebih sempit.)",
   "ai.translate": "Terjemahkan",
   "translate.working": "Menerjemahkan…",
   "translate.progress": "Menerjemahkan… {percent}%",

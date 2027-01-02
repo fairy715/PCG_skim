@@ -255,6 +255,8 @@
   "ai.link_confirm_title": "開啟 {host} 的連結？",
   "ai.link_confirm": "這個連結會把一大段文字送到 {host}。AI 回答裡的連結來自它讀過的郵件，除非你本來就在等這個連結，否則不要開啟。",
   "ai.link_open": "開啟連結",
+  "ai.fetch_confirm": "AI 想讀取信件裡連結的網頁：\n\n{url}\n\n一開啟，{host} 就會知道有人開了它。你的問題需要這個網頁時才同意。",
+  "ai.cut_off": "（AI 寫到這裡篇幅用完了，後面沒有寫完。可以請它繼續，或問得更小一點。）",
   "ai.translate": "翻譯",
   "translate.working": "翻譯中…",
   "translate.progress": "翻譯中… {percent}%",

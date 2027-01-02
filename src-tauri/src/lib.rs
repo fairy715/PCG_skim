@@ -580,6 +580,7 @@ pub fn run() {
             commands::ai::ollama_models,
             commands::ai::custom_models,
             commands::ai::ai_cancel,
+            commands::ai::ai_open_link,
             commands::ai::ai_compose,
             commands::ai::ai_ask,
             commands::ai::ai_chat,

@@ -39,11 +39,19 @@ pub enum AiEvent {
         id: String,
         count: Option<u32>,
     },
+    /// The answer wants to open this link, which stands in a letter. It waits
+    /// for `ai_open_link`.
+    AskLink {
+        url: String,
+    },
     Done {
         citations: Vec<Citation>,
         /// Fork: folder moves the mailbox chat suggested, for the user to confirm.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         moves: Vec<agent::MoveProposal>,
+        /// The model ran out of room: the text stops short of its end.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
     },
     Error {
         code: String,
@@ -406,11 +414,11 @@ fn spawn_stream(
     rounds: Vec<Vec<ChatMessage>>,
     media: Vec<MediaBlock>,
     max_tokens: u32,
-    citations: Vec<Citation>,
+    mut citations: Vec<Citation>,
     persist: Persist,
     channel: Channel<AiEvent>,
 ) {
-    let task = tokio::spawn(async move {
+    let work = async move {
         // A translation's raw text is not for reading — the pane redraws from the
         // cached body once it lands — so it accumulates here and the segments
         // that have come back are reported as progress instead.
@@ -420,14 +428,14 @@ fn spawn_stream(
         };
         let mut answer = String::new();
         let mut reported = 0;
-        let mut on_delta = |delta: &str| {
+        let mut take = |answer: &mut String, delta: &str| {
+            answer.push_str(delta);
             if total == 0 {
                 let _ = channel.send(AiEvent::Delta {
                     text: delta.to_string(),
                 });
                 return;
             }
-            answer.push_str(delta);
             let done = answer.matches("[[").count().min(total);
             if done != reported {
                 reported = done;
@@ -440,18 +448,18 @@ fn spawn_stream(
         let mut on_reasoning = reasoning_once(&channel);
         let mut media = media;
         let mut result = Ok(());
+        let mut cut = false;
         for (n, messages) in rounds.into_iter().enumerate() {
             if n > 0 {
                 // Only a translation has a second round, and its answer is the
                 // accumulated text: keep the next round's first marker off the
                 // previous round's last line.
-                on_delta(
-                    "
-",
-                );
+                answer.push('\n');
             }
             // Attachments belong to the first user turn, so to the first round.
             let media = std::mem::take(&mut media);
+            let from = answer.len();
+            let mut on_delta = |delta: &str| take(&mut answer, delta);
             let round = match &ctx.endpoint {
                 None => {
                     let request = anthropic::Request {
@@ -480,14 +488,27 @@ fn spawn_stream(
             // A failed round fails the whole request. For a translation that
             // means nothing is cached, so a second press starts over instead of
             // finding a half-done message filed as finished.
-            if let Err(e) = round {
-                result = Err(e);
-                break;
+            match round {
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+                Ok(stop) if agent::truncated(stop.as_deref()) => {
+                    cut = true;
+                    // The last paragraph of a translation that stopped short is
+                    // half a paragraph, and would stand in for the whole.
+                    if total > 0 {
+                        let last = answer[from..].rfind("[[").unwrap_or(0);
+                        answer.truncate(from + last);
+                    }
+                }
+                Ok(_) => {}
             }
         }
         match result {
             Ok(_) => {
-                if let Persist::Translation(job) = persist {
+                if let Persist::Translation(mut job) = persist {
+                    job.truncated |= cut;
                     if let Err(e) = store_translation(*job, &answer).await {
                         let _ = channel.send(AiEvent::Error {
                             code: e.code().to_string(),
@@ -496,9 +517,21 @@ fn spawn_stream(
                         return;
                     }
                 }
+                if cut && total == 0 && answer.trim().is_empty() {
+                    let _ = channel.send(AiEvent::Error {
+                        code: "ai_truncated".into(),
+                        message: "the model ran out of room before it answered".into(),
+                    });
+                    return;
+                }
+                // The digest's letters are marked read, so only those it speaks
+                // of are handed back: one it left out is still to be read.
+                let named = agent::cited_indices(&answer);
+                citations.retain(|c| named.contains(&c.index));
                 let _ = channel.send(AiEvent::Done {
                     citations,
                     moves: Vec::new(),
+                    cut: cut && total == 0,
                 });
             }
             Err(e) => {
@@ -508,10 +541,9 @@ fn spawn_stream(
                 });
             }
         }
-    });
+    };
     if let Ok(mut tasks) = state.ai_tasks.lock() {
-        tasks.retain(|_, h| !h.is_finished());
-        tasks.insert(request_id, task.abort_handle());
+        tasks.start(request_id, work);
     }
 }
 
@@ -558,7 +590,11 @@ async fn store_translation(job: TranslationJob, answer: &str) -> Result<()> {
         ));
     }
     let answered_all = (1..=extracted.len() as u32).all(|id| segments.contains_key(&id));
-    let truncated = truncated || !answered_all;
+    let truncated = truncated
+        || !answered_all
+        || extracted
+            .partly_echoed(&segments)
+            .is_some_and(|same| crate::mail::lang::is_foreign(&same, &lang));
     let (html, text) = match (&html, &text) {
         (Some(html), _) => (Some(translate::apply(html, &extracted, &segments)), None),
         (None, Some(text)) => (
@@ -610,12 +646,41 @@ fn user_turn(content: String) -> Vec<ChatMessage> {
 
 #[tauri::command]
 pub fn ai_cancel(state: State<'_, AppState>, request_id: String) -> Result<()> {
+    if let Ok(mut links) = state.ai_links.lock() {
+        links.remove(&request_id);
+    }
     if let Ok(mut tasks) = state.ai_tasks.lock() {
-        if let Some(handle) = tasks.remove(&request_id) {
-            handle.abort();
+        tasks.stop(request_id);
+    }
+    Ok(())
+}
+
+/// The user's answer to [`AiEvent::AskLink`].
+#[tauri::command]
+pub fn ai_open_link(state: State<'_, AppState>, request_id: String, open: bool) -> Result<()> {
+    if let Ok(mut links) = state.ai_links.lock() {
+        if let Some(waiting) = links.remove(&request_id) {
+            let _ = waiting.send(open);
         }
     }
     Ok(())
+}
+
+/// How the agent puts a link before the user of this request.
+fn ask_link(
+    links: &crate::state::AiLinks,
+    channel: &std::sync::Arc<Channel<AiEvent>>,
+    request_id: &str,
+) -> agent::AskLink {
+    let (links, channel, id) = (links.clone(), channel.clone(), request_id.to_string());
+    Box::new(move |url| {
+        let (answer, waiting) = tokio::sync::oneshot::channel();
+        if let Ok(mut links) = links.lock() {
+            links.insert(id.clone(), answer);
+        }
+        let _ = channel.send(AiEvent::AskLink { url });
+        waiting
+    })
 }
 
 // ---- pop-out chat windows -------------------------------------------------
@@ -918,17 +983,18 @@ pub async fn ai_ask(
     let (system, preamble) =
         prompts::ask_session(&chain, security.as_deref(), &ctx.now, &ctx.locale);
     let provider = ctx.agent_provider();
+
+    let channel = std::sync::Arc::new(channel);
     let deps = agent::AgentDeps {
         db: state.db.clone(),
         engines: state.engines.lock().await.clone(),
+        ask_link: ask_link(&state.ai_links, &channel, &request_id),
     };
-
-    let channel = std::sync::Arc::new(channel);
     let ch_delta = channel.clone();
     let ch_call = channel.clone();
     let ch_done_tool = channel.clone();
 
-    let task = tokio::spawn(async move {
+    let work = async move {
         let mut on_delta = move |d: &str| {
             let _ = ch_delta.send(AiEvent::Delta {
                 text: d.to_string(),
@@ -965,8 +1031,16 @@ pub async fn ai_ask(
         )
         .await;
         match result {
-            Ok(agent::Answer { citations, moves }) => {
-                let _ = channel.send(AiEvent::Done { citations, moves });
+            Ok(agent::Answer {
+                citations,
+                moves,
+                cut,
+            }) => {
+                let _ = channel.send(AiEvent::Done {
+                    citations,
+                    moves,
+                    cut,
+                });
             }
             Err(e) => {
                 let _ = channel.send(AiEvent::Error {
@@ -975,10 +1049,9 @@ pub async fn ai_ask(
                 });
             }
         }
-    });
+    };
     if let Ok(mut tasks) = state.ai_tasks.lock() {
-        tasks.retain(|_, h| !h.is_finished());
-        tasks.insert(request_id, task.abort_handle());
+        tasks.start(request_id, work);
     }
     Ok(())
 }
@@ -1014,18 +1087,19 @@ pub async fn ai_chat(
         context_message_id.is_some(),
         horizon.as_deref(),
     );
-    let deps = agent::AgentDeps {
-        db: state.db.clone(),
-        engines: state.engines.lock().await.clone(),
-    };
 
     // The channel is shared by four closures across the spawned task.
     let channel = std::sync::Arc::new(channel);
+    let deps = agent::AgentDeps {
+        db: state.db.clone(),
+        engines: state.engines.lock().await.clone(),
+        ask_link: ask_link(&state.ai_links, &channel, &request_id),
+    };
     let ch_delta = channel.clone();
     let ch_call = channel.clone();
     let ch_done_tool = channel.clone();
 
-    let task = tokio::spawn(async move {
+    let work = async move {
         let mut on_delta = move |d: &str| {
             let _ = ch_delta.send(AiEvent::Delta {
                 text: d.to_string(),
@@ -1062,8 +1136,16 @@ pub async fn ai_chat(
         )
         .await;
         match result {
-            Ok(agent::Answer { citations, moves }) => {
-                let _ = channel.send(AiEvent::Done { citations, moves });
+            Ok(agent::Answer {
+                citations,
+                moves,
+                cut,
+            }) => {
+                let _ = channel.send(AiEvent::Done {
+                    citations,
+                    moves,
+                    cut,
+                });
             }
             Err(e) => {
                 let _ = channel.send(AiEvent::Error {
@@ -1072,10 +1154,9 @@ pub async fn ai_chat(
                 });
             }
         }
-    });
+    };
     if let Ok(mut tasks) = state.ai_tasks.lock() {
-        tasks.retain(|_, h| !h.is_finished());
-        tasks.insert(request_id, task.abort_handle());
+        tasks.start(request_id, work);
     }
     Ok(())
 }
@@ -1343,7 +1424,7 @@ pub async fn ai_analyze_style(
 
     let (system, user) = prompts::style_analysis(&samples, &ctx.locale);
     let db = state.db.clone();
-    let task = tokio::spawn(async move {
+    let work = async move {
         let request = anthropic::Request {
             model: ctx.model.clone(),
             system: system.clone(),
@@ -1387,6 +1468,7 @@ pub async fn ai_analyze_style(
                 let _ = channel.send(AiEvent::Done {
                     citations: Vec::new(),
                     moves: Vec::new(),
+                    cut: false,
                 });
             }
             Err(e) => {
@@ -1396,10 +1478,9 @@ pub async fn ai_analyze_style(
                 });
             }
         }
-    });
+    };
     if let Ok(mut tasks) = state.ai_tasks.lock() {
-        tasks.retain(|_, h| !h.is_finished());
-        tasks.insert(request_id, task.abort_handle());
+        tasks.start(request_id, work);
     }
     Ok(())
 }
@@ -1665,3 +1746,7 @@ mod tests {
         assert_eq!(Provider::parse(""), Provider::Anthropic);
     }
 }
+
+#[cfg(test)]
+#[path = "ai_review_tests.rs"]
+mod review_tests;

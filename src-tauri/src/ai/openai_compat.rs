@@ -361,13 +361,14 @@ async fn stream_once(
     let mut finish_reason: Option<String> = None;
     let mut think = ThinkFilter::default();
     let mut buffer = String::new();
+    let mut held = Vec::new();
     let mut bytes = resp.bytes_stream();
     let mut ended = false;
     while !ended {
         let data = match bytes.next().await {
             Some(chunk) => {
                 let chunk = chunk.map_err(|e| SkimError::other("network", e.to_string()))?;
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                super::push_utf8(&mut buffer, &mut held, &chunk);
                 drain_data(&mut buffer, false)
             }
             None => {
@@ -678,13 +679,14 @@ async fn stream_tools_once(
     let mut tcs: BTreeMap<usize, TcAccum> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
     let mut buffer = String::new();
+    let mut held = Vec::new();
     let mut bytes = resp.bytes_stream();
     let mut ended = false;
     while !ended {
         let data = match bytes.next().await {
             Some(chunk) => {
                 let chunk = chunk.map_err(|e| SkimError::other("network", e.to_string()))?;
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                super::push_utf8(&mut buffer, &mut held, &chunk);
                 drain_data(&mut buffer, false)
             }
             None => {
@@ -721,7 +723,20 @@ async fn stream_tools_once(
                 }
                 if let Some(calls) = choice.delta.tool_calls {
                     for call in calls {
-                        let e = tcs.entry(call.index).or_insert_with(|| TcAccum {
+                        // Without a number, a name opens the next call and
+                        // anything else goes on with the last one.
+                        let last = tcs.keys().next_back().copied();
+                        let named = call
+                            .function
+                            .as_ref()
+                            .and_then(|f| f.name.as_deref())
+                            .is_some_and(|n| !n.is_empty());
+                        let index = call.index.unwrap_or(match last {
+                            Some(n) if named => n + 1,
+                            Some(n) => n,
+                            None => 0,
+                        });
+                        let e = tcs.entry(index).or_insert_with(|| TcAccum {
                             id: String::new(),
                             name: String::new(),
                             args: String::new(),
@@ -773,7 +788,9 @@ struct ToolChoice {
 
 #[derive(Deserialize)]
 struct ToolCallDelta {
-    index: usize,
+    /// Some servers leave it out, sending each call whole.
+    #[serde(default)]
+    index: Option<usize>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]

@@ -1,6 +1,8 @@
 pub mod agent;
 pub mod anthropic;
 pub mod attachments;
+#[cfg(test)]
+pub mod fake;
 pub mod ollama;
 pub mod openai_compat;
 pub mod openrouter;
@@ -61,11 +63,40 @@ pub fn rate_limit_wait(e: &crate::error::SkimError, waited: u32) -> Option<Durat
     Some(Duration::from_secs(secs))
 }
 
+/// Add a piece of the stream to `buffer`. A character cut in two between two
+/// pieces waits in `held` for its other half.
+pub fn push_utf8(buffer: &mut String, held: &mut Vec<u8>, chunk: &[u8]) {
+    held.extend_from_slice(chunk);
+    let whole = match std::str::from_utf8(held) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => held.len(),
+    };
+    let rest = held.split_off(whole);
+    buffer.push_str(&String::from_utf8_lossy(held));
+    *held = rest;
+}
+
 /// The HTTP client for every call to a model provider.
 pub fn http_client() -> reqwest::Client {
     crate::net::http_builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        // What is sent is the user's mail: it goes to the server they chose
+        // and to no other. Only that server may send it on, to itself.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let same = attempt.previous().last().is_some_and(|from| {
+                let to = attempt.url();
+                from.host_str() == to.host_str()
+                    && (from.scheme() == to.scheme() || to.scheme() == "https")
+                    && (from.port_or_known_default() == to.port_or_known_default()
+                        || from.scheme() != to.scheme())
+            });
+            if same && attempt.previous().len() < 5 {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .build()
         // Only fails if the TLS backend won't initialize, which is fatal
         // anyway — and is exactly what the plain constructor does.

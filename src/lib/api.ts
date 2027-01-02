@@ -1,5 +1,6 @@
 // Typed wrappers around the Tauri IPC surface — one function per command.
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { ask } from "@tauri-apps/plugin-dialog";
 import { t } from "./i18n/index.svelte";
 import type {
   Account,
@@ -595,13 +596,15 @@ export type AiEvent =
   | { type: "progress"; current: number; total: number }
   | { type: "toolCall"; id: string; kind: string; arg: string }
   | { type: "toolDone"; id: string; count: number | null }
-  | { type: "done"; citations: Citation[]; moves?: MoveProposal[] }
+  | { type: "askLink"; url: string }
+  | { type: "done"; citations: Citation[]; moves?: MoveProposal[]; cut?: boolean }
   | { type: "error"; code: string; message: string };
 
 export interface AiHandlers {
   delta: (text: string) => void;
-  /** `moves`: folder moves the mailbox chat suggested (fork), never applied. */
-  done: (citations: Citation[], moves?: MoveProposal[]) => void;
+  /** `moves`: folder moves the mailbox chat suggested (fork), never applied.
+   *  `cut`: the model ran out of room, so the text stops short of its end. */
+  done: (citations: Citation[], moves: MoveProposal[], cut: boolean) => void;
   error: (code: string, message: string) => void;
   /** The model started reasoning: nothing to render, but it is working and
    *  not still loading. Sent once per round, by every provider, and required
@@ -688,6 +691,18 @@ if (typeof window !== "undefined") {
   });
 }
 
+/** The AI wants to read a page a letter links to. Opening it tells its owner so,
+ *  and the letter may have been written for that: the user decides. */
+async function mayOpen(url: string): Promise<boolean> {
+  const host = new URL(url).host;
+  return ask(t("ai.fetch_confirm", { host, url: url.length > 300 ? `${url.slice(0, 300)}…` : url }), {
+    title: t("ai.link_confirm_title", { host }),
+    kind: "warning",
+    okLabel: t("ai.link_open"),
+    cancelLabel: t("settings.cancel"),
+  }).catch(() => false);
+}
+
 /** Start a streaming AI request. Returns a cancel function. */
 export function aiStream(
   command:
@@ -724,7 +739,12 @@ export function aiStream(
         on.toolDone?.(event.id, event.count);
         break;
       case "done":
-        on.done(event.citations, event.moves ?? []);
+        on.done(event.citations, event.moves ?? [], event.cut ?? false);
+        break;
+      case "askLink":
+        void mayOpen(event.url).then((open) => {
+          if (!cancelled) void invoke("ai_open_link", { requestId, open }).catch(() => {});
+        });
         break;
       case "error":
         on.error(event.code, event.message);

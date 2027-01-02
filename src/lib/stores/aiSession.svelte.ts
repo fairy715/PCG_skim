@@ -174,6 +174,11 @@ function apply(session: ChatSession, ev: ChatEvent) {
   push(session, ev);
 }
 
+/** The answer as it stays in the chat: one that broke off says so. */
+function whole(session: ChatSession, cut: boolean): string {
+  return cut ? `${session.answer.trimEnd()}…\n\n${t("ai.cut_off")}` : session.answer;
+}
+
 /** Run a question through the backend, streaming into the session — and out to
  *  its window, if it has one. */
 function send(session: ChatSession, question: string) {
@@ -199,7 +204,7 @@ function send(session: ChatSession, question: string) {
     reasoning: () => apply(session, { t: "reasoning" }),
     toolCall: (id, kind, arg) => apply(session, { t: "toolCall", id, kind, arg }),
     toolDone: (id, count) => apply(session, { t: "toolDone", id, count }),
-    done: (citations, moves) => {
+    done: (citations, moves, cut) => {
       streams.delete(session.id);
       // An answer that came back blank is a failure, not a turn — committing it
       // would leave an empty violet card sitting in the thread.
@@ -207,7 +212,7 @@ function send(session: ChatSession, question: string) {
         apply(session, { t: "fail", why: t("ai.no_answer") });
         return;
       }
-      apply(session, { t: "answer", content: session.answer, citations, moves });
+      apply(session, { t: "answer", content: whole(session, cut), citations, moves });
     },
     error: (code, message) => {
       streams.delete(session.id);
@@ -230,7 +235,7 @@ function startRecap(folderId: number): ChatSession {
       progress: (current, total) => apply(session, { t: "progress", current, total }),
       delta: (text) => apply(session, { t: "delta", text }),
       reasoning: () => apply(session, { t: "reasoning" }),
-      done: (citations) => {
+      done: (citations, _moves, cut) => {
         streams.delete(session.id);
         // No digest means nothing to seed the chat with — show why rather than
         // an empty panel.
@@ -240,11 +245,12 @@ function startRecap(folderId: number): ChatSession {
         }
         apply(session, {
           t: "recap",
-          content: session.answer,
+          content: whole(session, cut),
           citations,
           seed: RECAP_SEED,
         });
-        markRead(session, citations);
+        // What a digest that broke off says of its last letter may be half of it.
+        if (!cut) markRead(session, citations);
       },
       error: (code, message) => {
         streams.delete(session.id);
@@ -256,7 +262,7 @@ function startRecap(folderId: number): ChatSession {
   return session;
 }
 
-/** The digest covered these emails, so they are no longer unread. Optimistic,
+/** The digest speaks of these emails, so they are no longer unread. Optimistic,
  *  like every other mutation — the op queue catches the server up. */
 function markRead(session: ChatSession, cited: Citation[]) {
   const ids = cited.map((c) => c.messageId);

@@ -129,7 +129,7 @@
     {:else}
       {#if ui.temperature === "warm"}
         <div class="eyebrow">
-          // {t("ai.recap_eyebrow", { n: cited.length || session.scannedTotal })} //
+          // {t("ai.recap_eyebrow", { n: session.scannedTotal || cited.length })} //
         </div>
       {/if}
       <div class="clip">
@@ -186,7 +186,7 @@
           {#if streaming}
             {#if session.steps.length > 0}
               <div class="steps">
-                {#each session.steps as step (step.id)}
+                {#each session.steps as step, si (si)}
                   <div class="step" class:done={step.done}>
                     <span class="step-icon"
                       >{step.kind === "read"

@@ -808,6 +808,9 @@
           {#if loaded.translate.truncated}
             <span class="sep">·</span>
             <span class="translate-note">{t("translate.truncated")}</span>
+            <button class="chip ai" onclick={() => translateMessage(message.id)}>
+              ✦ {t("reading.retry")}
+            </button>
           {/if}
           <button class="chip ai" onclick={() => toggleTranslation(message.id)}>
             {t("translate.show_original")}<kbd>T</kbd>

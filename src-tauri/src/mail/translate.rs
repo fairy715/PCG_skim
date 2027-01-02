@@ -100,6 +100,28 @@ impl Extracted {
         compared
     }
 
+    /// What came back as it was sent, if that is a good part of the letter.
+    /// Less than [`Self::echoes`], which is all of it: a letter goes in several
+    /// requests, and one of them can come back untouched.
+    pub fn partly_echoed(&self, translations: &HashMap<u32, String>) -> Option<String> {
+        let (mut same, mut all) = (String::new(), 0);
+        for (i, source) in self.texts.iter().enumerate() {
+            // Names, order numbers and single words stay as they are in any
+            // language.
+            let letters = source.chars().filter(|c| c.is_alphabetic()).count();
+            if letters < 15 {
+                continue;
+            }
+            all += source.len();
+            let answer = translations.get(&(i as u32 + 1));
+            if answer.is_some_and(|answer| answer.trim() == source.trim()) {
+                same.push_str(source);
+                same.push('\n');
+            }
+        }
+        (!same.is_empty() && same.len() * 4 >= all).then_some(same)
+    }
+
     /// The numbered list for everything, as one request.
     #[cfg(test)]
     pub fn prompt_list(&self) -> String {
@@ -277,9 +299,11 @@ pub fn extract(html: &str) -> Extracted {
 
 /// Find every translatable segment in a plain-text body: one per paragraph.
 ///
-/// Hard-wrapped lines inside a paragraph are joined for the model — a paragraph
-/// is one unit of meaning, and the pane wraps text itself — but the blank lines
-/// between paragraphs are never touched, so the shape of the message survives.
+/// Lines a mail program wrapped inside a paragraph are joined for the model — a
+/// paragraph is one unit of meaning, and the pane wraps text itself — but a line
+/// somebody ended (a list of orders, an address, a signature) is a segment of
+/// its own, and the breaks between segments are never touched, so the shape of
+/// the message survives.
 pub fn extract_text(text: &str) -> Extracted {
     let mut out = Extracted::default();
     let mut ids: HashMap<String, u32> = HashMap::new();
@@ -294,11 +318,35 @@ pub fn extract_text(text: &str) -> Extracted {
     out
 }
 
+/// Whether `line` goes on in `rest`: it was broken by a mail program at the
+/// usual width, not ended by whoever wrote it.
+fn wrapped(line: &str, rest: &str) -> bool {
+    let width = |s: &str| {
+        s.chars()
+            .map(|c| if c < '\u{1100}' { 1 } else { 2 })
+            .sum::<usize>()
+    };
+    let line = line.trim_end();
+    let next = rest.lines().next().unwrap_or_default();
+    // Wrapping is done at 65 to 80 columns, so a broken line is nearly that.
+    (50..=100).contains(&width(line))
+        && !line.ends_with(['.', '!', '?', ':', ';', '。', '！', '？', '：', '；'])
+        // A row of a table, a list, a quote.
+        && !line.contains(['\t', '|'])
+        && !line.trim_start().contains("  ")
+        && !next.trim_start().starts_with(['-', '*', '•', '·', '>', '|', '#'])
+        && !next
+            .trim_start()
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .starts_with([')', '.', '、'])
+}
+
 /// Byte ranges of the paragraphs in `text`, excluding the blank lines between.
 fn paragraphs(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;
+    let mut line = 0;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\n' {
@@ -309,9 +357,15 @@ fn paragraphs(text: &str) -> Vec<Range<usize>> {
             if bytes.get(j) == Some(&b'\n') {
                 out.push(start..i);
                 start = j + 1;
+                line = start;
                 i = j + 1;
                 continue;
             }
+            if !wrapped(&text[line..i], &text[i + 1..]) {
+                out.push(start..i);
+                start = i + 1;
+            }
+            line = i + 1;
         }
         i += 1;
     }
@@ -1155,16 +1209,38 @@ mod tests {
         assert_eq!(out, "<p>Правила &amp; условия</p>");
     }
 
+    /// Lines somebody ended are kept: an order list run together is unreadable.
+    #[test]
+    fn lines_that_were_ended_are_segments_of_their_own() {
+        for text in [
+            "PO 4500012 500 pcs\nPO 4500013 300 pcs",
+            "Regards\r\nBudi\r\nPT HAI",
+            "Item  4500012345  black/white  size 42  500 pairs  January\n\
+             Item  4500012346  black/white  size 43  300 pairs  January",
+            "Please send the samples of these three styles by next Friday\n\
+             - EVORIDE SPEED 3\n- GEL-KAYANO 31",
+            "請各廠區於一月十五日前回覆以下三件事情的處理進度與完成日期\n1. 網路\n2. 主機",
+        ] {
+            let ex = extract_text(text);
+            assert_eq!(ex.len(), text.lines().count(), "{text}");
+            let same = translate_all(&ex, |t| t.to_string());
+            assert_eq!(apply_text(text, &ex, &same).lines().count(), ex.len());
+        }
+    }
+
     #[test]
     fn plain_text_is_segmented_by_paragraph_and_keeps_the_blank_lines() {
-        let text = "Guten Tag,\n\nvielen Dank für Ihre Nachricht.\nWir melden uns.\n\nViele Grüße";
+        let text = "Guten Tag,\n\nvielen Dank für Ihre Nachricht vom 3. Dezember 2026 und\n\
+                    die Muster. Wir melden uns.\n\nViele Grüße";
         let ex = extract_text(text);
         assert_eq!(
             ex.texts,
             vec![
                 "Guten Tag,".to_string(),
                 // The hard wrap inside the paragraph is joined for the model.
-                "vielen Dank für Ihre Nachricht. Wir melden uns.".to_string(),
+                "vielen Dank für Ihre Nachricht vom 3. Dezember 2026 und die Muster. \
+                 Wir melden uns."
+                    .to_string(),
                 "Viele Grüße".to_string(),
             ]
         );

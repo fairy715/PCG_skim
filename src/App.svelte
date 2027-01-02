@@ -70,7 +70,15 @@
     }
     const folderId = mail.selectedFolderId;
     if (folderId === null) return;
-    // A fresh digest per folder — but never a second scan of a folder that
+    // The digest is of the folder it was asked for. Going to another one closes
+    // it: reading on there would send letters nobody asked about to the AI, and
+    // mark them read.
+    const shown = untrack(() => aiSessions.recap);
+    if (shown && shown.folderId !== folderId) {
+      ui.closeRecap();
+      return;
+    }
+    // Never a second scan of a folder that
     // already has one, even if that one is off in a window. Untracked so this
     // reacts to the folder alone, not to the session it starts.
     if (!untrack(() => aiSessions.recapFor(folderId))) aiSessions.startRecap(folderId);

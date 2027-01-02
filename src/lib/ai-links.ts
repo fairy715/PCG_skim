@@ -27,7 +27,7 @@ async function onAiLinkClick(ev: MouseEvent) {
   }
   if (carriesData(url)) {
     const open = await ask(t("ai.link_confirm", { host: url.host }), {
-      title: t("ai.link_confirm_title"),
+      title: t("ai.link_confirm_title", { host: url.host }),
       kind: "warning",
       okLabel: t("ai.link_open"),
       cancelLabel: t("settings.cancel"),

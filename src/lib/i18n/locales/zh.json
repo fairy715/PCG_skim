@@ -245,6 +245,8 @@
   "ai.link_confirm_title": "打开 {host} 的链接？",
   "ai.link_confirm": "这个链接会把一大段文字发送到 {host}。AI 回答里的链接来自它读过的邮件，除非你本来就在等这个链接，否则不要打开。",
   "ai.link_open": "打开链接",
+  "ai.fetch_confirm": "AI 想读取邮件里链接的网页：\n\n{url}\n\n一打开，{host} 就会知道有人打开了它。你的问题需要这个网页时才同意。",
+  "ai.cut_off": "（AI 写到这里篇幅用完了，后面没有写完。可以请它继续，或问得更小一点。）",
   "ai.translate": "翻译",
   "ai.prompt_summarize": "总结这封邮件。",
   "ai.check_phishing": "检查钓鱼",

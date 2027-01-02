@@ -176,7 +176,7 @@
           <div class="ai-label microlabel">{t("ai.answer")}</div>
           {#if session.steps.length > 0}
             <div class="ai-steps">
-              {#each session.steps as step (step.id)}
+              {#each session.steps as step, si (si)}
                 <div class="ai-step" class:done={step.done}>
                   <span class="ai-step-icon">🌐</span>
                   <span class="ai-step-label">{t("ai.step.fetch", { arg: step.arg })}</span>

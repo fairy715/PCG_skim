@@ -1,10 +1,11 @@
 <script lang="ts">
   // The automatic backup (fork addition): one folder to pick, and how it went.
   // When, how many are kept, and what is in it is not the user's to work out.
-  import { api, backupError, backupErrorText } from "../../lib/api";
+  import { api, backupError, backupErrorText, isNas } from "../../lib/api";
   import { dayOf } from "../../lib/dates";
   import { t } from "../../lib/i18n/index.svelte";
   import { backup } from "../../lib/stores/backup.svelte";
+  import NasForm from "../NasForm.svelte";
   import RestoreBackup from "../RestoreBackup.svelte";
 
   let { restorable }: {
@@ -16,17 +17,22 @@
   const s = $derived(backup.status);
   // What is not in the status: a folder that cannot be used, for one.
   let error = $state("");
+  const nas = $derived(isNas(s?.dir));
+  let asked = $state(false);
+  // A password that is no longer right is the user's to type: nothing else
+  // helps.
+  const signIn = $derived(asked || (nas && s?.error === "backup_login" && !s.running));
 
-  async function act(what: () => Promise<unknown>) {
+  async function act(what: () => Promise<unknown>, onNas = nas) {
     error = "";
     try {
       await what();
     } catch (e) {
-      error = backupError(e);
+      error = backupError(e, false, onNas);
     }
     await backup.refresh();
     // One that is, is said once, and for as long as it holds.
-    if (error === backupErrorText(backup.status?.error ?? "")) error = "";
+    if (error === backupErrorText(backup.status?.error ?? "", nas)) error = "";
   }
 </script>
 
@@ -62,7 +68,10 @@
           <button class="ghost" onclick={() => void act(api.backupNow)}>{t("backup.now")}</button>
         {/if}
       {:else}
-        <button class="ghost" onclick={() => void act(api.chooseBackupFolder)}>{t("backup.choose")}</button>
+        <button class="ghost" onclick={() => void act(() => api.chooseBackupFolder(), false)}>{t("backup.choose")}</button>
+        {#if !signIn}
+          <button class="ghost" onclick={() => (asked = true)}>{t("backup.nas")}</button>
+        {/if}
       {/if}
     </div>
   </div>
@@ -70,14 +79,32 @@
     <div class="warn">{t("backup.same_disk")}</div>
   {/if}
   {#if error || (s?.dir && s.error && !s.running)}
-    <div class="warn" role="alert">{error || backupErrorText(s?.error ?? "")}</div>
+    <div class="warn" role="alert">{error || backupErrorText(s?.error ?? "", nas)}</div>
+  {/if}
+  {#if signIn && !s?.restoring}
+    <NasForm
+      address={nas ? (s?.dir ?? "") : ""}
+      user={s?.user ?? ""}
+      go={(to) =>
+        act(async () => {
+          await api.chooseBackupFolder(to);
+          asked = false;
+        }, true)}
+      cancel={asked ? () => {
+          asked = false;
+          error = "";
+        } : undefined}
+    />
   {/if}
   <div class="more">
     {#if s?.dir && !s.restoring}
-      <button class="link" onclick={() => void act(api.chooseBackupFolder)}>{t("backup.change")}</button>
+      <button class="link" onclick={() => void act(() => api.chooseBackupFolder(), false)}>{t("backup.change")}</button>
+      {#if !signIn}
+        <button class="link" onclick={() => (asked = true)}>{t(nas ? "backup.nas_change" : "backup.nas_move")}</button>
+      {/if}
       <button class="link" onclick={() => void act(api.turnBackupOff)}>{t("backup.off")}</button>
     {/if}
-    {#if restorable}
+    {#if restorable && !asked}
       <RestoreBackup replaces label={t("backup.restore_from")} />
     {/if}
   </div>
@@ -91,6 +118,12 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+  .acts {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
   }
   .head {
     display: flex;

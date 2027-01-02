@@ -1,7 +1,7 @@
 // The automatic backup (fork addition): how it stands, for the card in
 // Settings and the line in the sidebar. The backend says when it has changed.
 import { listen } from "@tauri-apps/api/event";
-import { api, backupError, type BackupStatus, type Restored } from "../api";
+import { api, backupError, isNas, type BackupStatus, type Restored } from "../api";
 
 const state = $state({
   status: null as BackupStatus | null,
@@ -37,7 +37,7 @@ export const backup = {
     try {
       await api.restoreBackup(path, at);
     } catch (e) {
-      state.restoreError = backupError(e, true);
+      state.restoreError = backupError(e, true, isNas(path));
     }
     await refresh();
   },

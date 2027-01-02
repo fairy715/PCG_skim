@@ -4,7 +4,7 @@
 //!
 //! A POP3 server keeps mail for two weeks; what is older is on this disk and
 //! nowhere else. The folder is any the user can write to: a network drive, a
-//! second disk, a stick.
+//! second disk, a stick; or one on a NAS, over WebDAV ([`place`]).
 //!
 //! What is there:
 //!
@@ -25,10 +25,14 @@
 //! the half of the database that changes all over with every message; it is
 //! made again after a restore.
 
+#[cfg(test)]
+mod dav_tests;
+mod place;
 mod restore;
 #[cfg(test)]
 mod tests;
 
+pub use place::{address, is_dav, Dav, Place};
 pub use restore::{
     call_off, find, finish, forget, letters_waiting, ready, stage, sweep, Finish, Found, Staged,
 };
@@ -38,6 +42,7 @@ use chrono::{Datelike, TimeZone};
 use flate2::read::{DeflateDecoder, GzDecoder};
 use flate2::write::{DeflateEncoder, GzEncoder};
 use flate2::Compression;
+use place::Source;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -73,6 +78,10 @@ const FILES: [&str; 2] = ["attachments", "sent"];
 
 /// Settings that are about the backup itself.
 pub const DIR_KEY: &str = "backup_dir";
+/// Who signs in, where that is a NAS. The password is in Credential Manager.
+pub const USER_KEY: &str = "backup_user";
+/// The name of that password there.
+pub const PASSWORD: &str = "backup-nas";
 pub const SINCE_KEY: &str = "backup_since";
 pub const LAST_KEY: &str = "backup_last";
 pub const ERROR_KEY: &str = "backup_error";
@@ -82,8 +91,9 @@ pub const TRIED_KEY: &str = "backup_tried";
 pub const STOPPED_KEY: &str = "backup_stopped";
 /// How many files the last one could not read.
 pub const MISSING_KEY: &str = "backup_missing";
-pub const KEYS: [&str; 7] = [
+pub const KEYS: [&str; 8] = [
     DIR_KEY,
+    USER_KEY,
     SINCE_KEY,
     LAST_KEY,
     ERROR_KEY,
@@ -159,6 +169,9 @@ pub struct Done {
 /// for.
 fn outside(e: std::io::Error) -> SkimError {
     use std::io::ErrorKind as K;
+    if let Some(answer) = place::refusal(&e) {
+        return SkimError::other(answer.code, e.to_string());
+    }
     let code = match e.kind() {
         _ if crate::mail::sent::is_full(&e) => "backup_full",
         K::PermissionDenied | K::ReadOnlyFilesystem => "backup_denied",
@@ -249,7 +262,7 @@ fn now() -> i64 {
 
 /// The name of a backup's own folder: a computer and a user, so that a shared
 /// folder holds many, and two computers never write to the same one.
-fn folder_name() -> String {
+pub fn folder_name() -> String {
     let of = |key: &str| std::env::var(key).unwrap_or_default();
     let safe = |s: String| -> String {
         s.chars()
@@ -270,34 +283,27 @@ fn folder_name() -> String {
 }
 
 /// The folder this computer backs up to, under the one the user picked.
-pub fn folder_in(picked: &Path) -> PathBuf {
-    picked.join(folder_name())
+pub fn folder_in(picked: &Place) -> Place {
+    picked.below(&folder_name())
 }
 
-fn blob(root: &Path, name: &str) -> PathBuf {
-    root.join(BLOBS)
-        .join(name.get(..2).unwrap_or("00"))
-        .join(name)
+fn blob(name: &str) -> String {
+    format!("{BLOBS}/{}/{name}", name.get(..2).unwrap_or("00"))
 }
 
-/// The names of the pieces that are there, and how long each is.
-fn blobs_in(root: &Path) -> std::io::Result<HashMap<String, u64>> {
+/// The names of the pieces that are there, and how long each is, as far as
+/// that is known.
+fn blobs_in(root: &Place) -> std::io::Result<HashMap<String, Option<u64>>> {
     let mut names = HashMap::new();
-    let top = match std::fs::read_dir(root.join(BLOBS)) {
-        Ok(top) => top,
+    let top = match root.list(BLOBS) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(names),
-        Err(e) => return Err(e),
+        top => top?,
     };
-    for dir in top {
-        let dir = dir?;
-        if dir.file_type()?.is_dir() {
-            for file in std::fs::read_dir(dir.path())? {
-                let file = file?;
-                let name = file.file_name().to_string_lossy().into_owned();
-                // On Windows the listing says it: nothing is asked again.
-                names.insert(name, file.metadata()?.len());
-            }
-        }
+    // Not what a server keeps there for itself.
+    let ours = |name: &str| name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    for dir in top.iter().filter(|item| item.dir && ours(&item.name)) {
+        let inside = root.list(&format!("{BLOBS}/{}", dir.name))?;
+        names.extend(inside.into_iter().map(|item| (item.name, item.size)));
     }
     Ok(names)
 }
@@ -323,42 +329,18 @@ fn patiently<T>(tries: u32, mut f: impl FnMut() -> std::io::Result<T>) -> std::i
 /// Whether the destination would not have this one file: a virus scanner
 /// there found something in it, or took it away at once.
 fn is_refused(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(2 | 5 | 225 | 226))
+    matches!(e.raw_os_error(), Some(2 | 5 | 225 | 226)) || place::refusal(e).is_some_and(|r| r.one)
 }
 
-/// Write one piece: under another name first, read back and compared, and
-/// only then under its own. A piece with the right name is a whole one.
+/// Write one piece, whole or not at all: see [`Place::put`].
 fn put(
-    root: &Path,
+    root: &Place,
     name: &str,
-    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
-    check: impl FnOnce(std::fs::File) -> std::io::Result<bool>,
+    from: Source,
+    check: impl FnOnce(Box<dyn Read>) -> std::io::Result<bool>,
 ) -> std::io::Result<()> {
-    let path = blob(root, name);
-    let dir = path.parent().expect("a piece is in a directory");
-    let part = root
-        .join(BLOBS)
-        .join(format!("{}.part", uuid::Uuid::new_v4().simple()));
-    let written = (|| {
-        let mut file = std::fs::File::create(&part)?;
-        write(&mut file)?;
-        file.sync_all()?;
-        drop(file);
-        if !check(patiently(10, || std::fs::File::open(&part))?)? {
-            return Err(std::io::Error::other("what was written reads back wrong"));
-        }
-        // The directories are made once each, when one turns out missing.
-        match std::fs::rename(&part, &path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
-            Err(e) if is_held(&e) => {}
-            done => return done,
-        }
-        patiently(10, || std::fs::rename(&part, &path))
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    written
+    let part = format!("{BLOBS}/{}.part", uuid::Uuid::new_v4().simple());
+    root.put(&blob(name), &part, from, check)
 }
 
 fn inflate(from: impl Read) -> std::io::Result<Vec<u8>> {
@@ -369,45 +351,34 @@ fn inflate(from: impl Read) -> std::io::Result<Vec<u8>> {
     Ok(block)
 }
 
-fn put_block(root: &Path, name: &str, block: &[u8]) -> std::io::Result<()> {
-    put(
-        root,
-        name,
-        |file| {
-            let mut out = DeflateEncoder::new(Vec::new(), Compression::fast());
-            out.write_all(block)?;
-            file.write_all(&out.finish()?)
-        },
-        |file| Ok(inflate(std::io::BufReader::new(file))? == block),
-    )
+fn put_block(root: &Place, name: &str, block: &[u8]) -> std::io::Result<()> {
+    let mut out = DeflateEncoder::new(Vec::new(), Compression::fast());
+    out.write_all(block)?;
+    put(root, name, Source::Bytes(&out.finish()?), |file| {
+        Ok(inflate(std::io::BufReader::new(file))? == block)
+    })
 }
 
 /// The backups in a folder, newest first.
-fn snapshots_in(root: &Path) -> std::io::Result<Vec<i64>> {
-    let mut times = Vec::new();
-    match std::fs::read_dir(root.join(SNAPSHOTS)) {
-        Ok(dir) => {
-            for file in dir {
-                let name = file?.file_name().to_string_lossy().into_owned();
-                times.extend(
-                    name.strip_suffix(ENDING)
-                        .and_then(|t| t.parse::<i64>().ok()),
-                );
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+fn snapshots_in(root: &Place) -> std::io::Result<Vec<i64>> {
+    let all = match root.list(SNAPSHOTS) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        all => all?,
+    };
+    let mut times: Vec<i64> = all
+        .iter()
+        .filter_map(|item| item.name.strip_suffix(ENDING)?.parse().ok())
+        .collect();
     times.sort_unstable_by(|a, b| b.cmp(a));
     Ok(times)
 }
 
-fn snapshot(root: &Path, at: i64) -> PathBuf {
-    root.join(SNAPSHOTS).join(format!("{at}{ENDING}"))
+fn snapshot(at: i64) -> String {
+    format!("{SNAPSHOTS}/{at}{ENDING}")
 }
 
-fn read_manifest(root: &Path, at: i64) -> Result<Manifest> {
-    let file = std::fs::File::open(snapshot(root, at)).map_err(outside)?;
+fn read_manifest(root: &Place, at: i64) -> Result<Manifest> {
+    let file = root.open(&snapshot(at)).map_err(outside)?;
     let text = std::io::BufReader::new(GzDecoder::new(file).take(MAX_MANIFEST));
     let manifest: Manifest = serde_json::from_reader(text).map_err(|e| {
         // The drive went away, or what is on it is not what was written.
@@ -466,7 +437,9 @@ fn latest_time() -> i64 {
 /// others is made of. Nothing is removed before all that is kept has been
 /// read, nor while some of `expected` are not there. The one just `made`
 /// stays, whatever the clock says of it.
-fn tidy(root: &Path, made: Option<i64>, expected: &[i64]) -> Result<()> {
+fn tidy(root: &Place, made: Option<i64>, expected: &[i64]) -> Result<()> {
+    // It says what should be there.
+    marker_is_known(root)?;
     let times = snapshots_in(root).map_err(outside)?;
     // A listing that came back empty is a line that broke, not a folder
     // without backups.
@@ -491,10 +464,10 @@ fn tidy(root: &Path, made: Option<i64>, expected: &[i64]) -> Result<()> {
             }
             // It can never be gone back to, and is not to stand in the place
             // of one that can.
-            Err(e) if e.code() == "backup_damaged" => gone.push(*at),
+            Err(e) if e.code() == "backup_damaged" && is_damaged(root, *at) => gone.push(*at),
             // A disk that fails at this one file says what it says of a drive
             // that is gone.
-            Err(e) if !root.join(MARKER).exists() => return Err(e),
+            Err(e) if root.has(MARKER).is_err() => return Err(e),
             Err(_) => unread.push(*at),
         }
     }
@@ -535,7 +508,7 @@ fn tidy(root: &Path, made: Option<i64>, expected: &[i64]) -> Result<()> {
     let mut stuck = None;
     for at in gone {
         used.remove(&at);
-        if let Err(e) = patiently(10, || std::fs::remove_file(snapshot(root, at))) {
+        if let Err(e) = patiently(10, || root.remove(&snapshot(at))) {
             stuck = Some(outside(e));
         }
     }
@@ -553,23 +526,90 @@ fn tidy(root: &Path, made: Option<i64>, expected: &[i64]) -> Result<()> {
     let used: HashSet<String> = used.into_values().flat_map(|v: Vec<String>| v).collect();
     for name in blobs_in(root).map_err(outside)?.into_keys() {
         if !used.contains(&name) {
-            let _ = std::fs::remove_file(blob(root, &name));
+            let _ = root.remove(&blob(&name));
         }
     }
     sweep_parts(root);
     Ok(())
 }
 
+/// That what the marker says is known. One that is broken says nothing, and is
+/// written anew; but one that did not come, or something in its place, does not
+/// mean that nothing is missing.
+fn marker_is_known(root: &Place) -> Result<()> {
+    let mut text = Vec::new();
+    match root.open(MARKER) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        file => file.and_then(|mut file| file.read_to_end(&mut text)),
+    }
+    .map_err(outside)?;
+    if serde_json::from_slice::<Marker>(&text).is_ok() {
+        return Ok(());
+    }
+    let all = root.list("").map_err(outside)?;
+    let size = all
+        .iter()
+        .find(|item| item.name == MARKER)
+        .and_then(|m| m.size);
+    if matches!(root, Place::Folder(_)) || size == Some(text.len() as u64) {
+        return Ok(());
+    }
+    Err(SkimError::other("backup_io", "the marker cannot be read"))
+}
+
+/// Whether a list that did not read is what lies there, and not what
+/// something on the way said in its place: as long as it is said to be, and
+/// the same again.
+fn is_damaged(root: &Place, at: i64) -> bool {
+    let read_wrong = || read_manifest(root, at).is_err_and(|e| e.code() == "backup_damaged");
+    // A disk gives what lies there, or an error. (What its listing says of a
+    // length may be from before.)
+    if matches!(root, Place::Folder(_)) {
+        return read_wrong();
+    }
+    let name = format!("{at}{ENDING}");
+    let size = root
+        .list(SNAPSHOTS)
+        .ok()
+        .and_then(|all| all.into_iter().find(|item| item.name == name)?.size);
+    let read = || hash_of(root.open(&snapshot(at))?);
+    size.is_some() && read().ok().is_some_and(|(_, long)| Some(long) == size) && read_wrong()
+}
+
+/// Whether a piece is what its name says. An error when that cannot be told:
+/// what came is not as long as what is there, or not the same twice.
+fn is_good(root: &Place, name: &str, size: u64) -> std::io::Result<bool> {
+    let hash = name.strip_suffix(".z").unwrap_or(name);
+    let read = || -> std::io::Result<(bool, String, u64)> {
+        let mut file = root.open(&blob(name))?;
+        if !name.ends_with(".z") {
+            let (is, long) = hash_of(file)?;
+            return Ok((is == hash, is, long));
+        }
+        let mut packed = Vec::new();
+        file.by_ref()
+            .take(4 * BLOCK as u64)
+            .read_to_end(&mut packed)?;
+        let good = inflate(&packed[..]).is_ok_and(|block| hex(&Sha256::digest(block)) == hash);
+        Ok((good, hex(&Sha256::digest(&packed)), packed.len() as u64))
+    };
+    let (good, what, long) = read()?;
+    if good {
+        return Ok(true);
+    }
+    let (again, same, _) = read()?;
+    let cut = matches!(root, Place::Dav(_)) && long != size;
+    if again || same != what || cut {
+        return Err(std::io::Error::other("it does not read the same way"));
+    }
+    Ok(false)
+}
+
 /// Remove what a backup that was cut short left half-written.
-fn sweep_parts(root: &Path) {
-    for file in std::fs::read_dir(root.join(BLOBS))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let path = file.path();
-        if path.extension().is_some_and(|e| e == "part") {
-            let _ = std::fs::remove_file(path);
+fn sweep_parts(root: &Place) {
+    for item in root.list(BLOBS).into_iter().flatten() {
+        if item.name.ends_with(".part") {
+            let _ = root.remove(&format!("{BLOBS}/{}", item.name));
         }
     }
 }
@@ -577,13 +617,13 @@ fn sweep_parts(root: &Path) {
 /// Read back today's share of the pieces, and take those that are not what
 /// their name says out of `there`, and away: they are written again if the
 /// mailbox still has them.
-fn look_over(root: &Path, there: &mut HashMap<String, u64>, watch: &dyn Watch) -> Result<()> {
+fn look_over(root: &Place, there: &mut HashMap<String, u64>, watch: &dyn Watch) -> Result<()> {
     let day = (now() / 86_400).rem_euclid(i64::from(ROUNDS)) as u32;
     look_over_on(root, there, watch, day)
 }
 
 fn look_over_on(
-    root: &Path,
+    root: &Place,
     there: &mut HashMap<String, u64>,
     watch: &dyn Watch,
     day: u32,
@@ -594,26 +634,13 @@ fn look_over_on(
         let todays =
             u32::from_str_radix(hash.get(..4).unwrap_or(""), 16).is_ok_and(|n| n % ROUNDS == day);
         // One of no length is what a power cut leaves of a file.
-        if *size == 0 && name.ends_with(".z") {
-            bad.push(name.clone());
-        }
-        if !todays || *size == 0 {
+        if !todays && !(*size == 0 && name.ends_with(".z")) {
             continue;
         }
         if watch.stopped() {
             return Err(stopped());
         }
-        let good = patiently(10, || std::fs::File::open(blob(root, name))).and_then(|file| {
-            if name.ends_with(".z") {
-                match inflate(std::io::BufReader::new(file)) {
-                    Ok(block) => Ok(hex(&Sha256::digest(block)) == hash),
-                    Err(e) if is_rubbish(&e) => Ok(false),
-                    Err(e) => Err(e),
-                }
-            } else {
-                Ok(hash_of(file)?.0 == hash)
-            }
-        });
+        let good = is_good(root, name, *size);
         match good {
             Ok(true) => {}
             Ok(false) => bad.push(name.clone()),
@@ -621,7 +648,7 @@ fn look_over_on(
             // cannot be reached. It may be as good as ever, and an older
             // backup may need it: it stays, and is written again if this one
             // does. But not because the drive is gone.
-            Err(_) if root.join(MARKER).exists() => unread.push(name.clone()),
+            Err(_) if root.has(MARKER).is_ok() => unread.push(name.clone()),
             Err(e) => return Err(outside(e)),
         }
     }
@@ -638,7 +665,7 @@ fn look_over_on(
         );
     }
     for name in bad {
-        let _ = std::fs::remove_file(blob(root, &name));
+        let _ = root.remove(&blob(&name));
         there.remove(&name);
     }
     for name in unread {
@@ -834,23 +861,22 @@ fn files_under(
 }
 
 /// Write a small file, all of it or none.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
-    let part = path.with_extension("part");
-    (|| {
-        let mut file = std::fs::File::create(&part)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        patiently(10, || std::fs::rename(&part, path))
-    })()
+fn write_whole(root: &Place, name: &str, bytes: &[u8]) -> Result<()> {
+    let part = format!("{name}.part");
+    root.put(name, &part, Source::Bytes(bytes), |mut file| {
+        let mut back = Vec::new();
+        file.read_to_end(&mut back)?;
+        Ok(back == bytes)
+    })
     .map_err(outside)
 }
 
-fn read_marker(root: &Path) -> Option<Marker> {
-    serde_json::from_slice(&std::fs::read(root.join(MARKER)).ok()?).ok()
+fn read_marker(root: &Place) -> Option<Marker> {
+    let file = root.open(MARKER).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
 }
 
-fn write_marker(root: &Path, accounts: Vec<String>, times: Vec<i64>) -> Result<()> {
+fn write_marker(root: &Place, accounts: Vec<String>, times: Vec<i64>) -> Result<()> {
     let marker = Marker {
         times,
         format: FORMAT,
@@ -859,12 +885,12 @@ fn write_marker(root: &Path, accounts: Vec<String>, times: Vec<i64>) -> Result<(
         accounts,
     };
     let text = serde_json::to_vec_pretty(&marker).unwrap_or_default();
-    write_whole(&root.join(MARKER), &text)
+    write_whole(root, MARKER, &text)
 }
 
 /// The backups that should be in the folder. One that never turns up is waited
 /// for two months.
-fn expected_in(root: &Path) -> Vec<i64> {
+fn expected_in(root: &Place) -> Vec<i64> {
     read_marker(root)
         .map(|m| m.times)
         .unwrap_or_default()
@@ -878,12 +904,15 @@ const WAITED_FOR: i64 = 60 * 86_400;
 /// Make this computer's own folder in the one the user picked. This is the
 /// only time it is made: a drive letter may stand for another disk tomorrow,
 /// and somebody else's stick must not be given the mailbox.
-pub fn begin(picked: &Path) -> Result<()> {
-    std::fs::read_dir(picked).map_err(outside)?;
+pub fn begin(picked: &Place) -> Result<()> {
+    picked.reach().map_err(outside)?;
     let root = folder_in(picked);
-    std::fs::create_dir_all(root.join(SNAPSHOTS)).map_err(outside)?;
-    std::fs::create_dir_all(root.join(BLOBS)).map_err(outside)?;
-    if !root.join(MARKER).exists() {
+    root.make_dir(SNAPSHOTS).map_err(outside)?;
+    root.make_dir(BLOBS).map_err(outside)?;
+    if let Err(e) = root.has(MARKER) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(outside(e));
+        }
         // It may be new, or one that a sync client has yet to fill again: for
         // two weeks nothing is removed from it, as if one were missing.
         write_marker(&root, Vec::new(), vec![now() - WAITED_FOR + 14 * 86_400])?;
@@ -893,12 +922,25 @@ pub fn begin(picked: &Path) -> Result<()> {
 
 /// Back up the mailbox in `data_dir` into the folder the user picked, where
 /// [`begin`] has been.
-pub fn run(data_dir: &Path, picked: &Path, watch: &dyn Watch) -> Result<Done> {
+pub fn run(data_dir: &Path, picked: &Place, watch: &dyn Watch) -> Result<Done> {
     let root = folder_in(picked);
-    if let Err(e) = std::fs::metadata(root.join(MARKER)) {
+    let marked = match root.has(MARKER) {
+        // A server may lose it where a disk would not, and it cannot be that of
+        // another computer: it has an address, and not a letter.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && matches!(root, Place::Dav(_))
+                && root.has(SNAPSHOTS).is_ok() =>
+        {
+            begin(picked)?;
+            root.has(MARKER)
+        }
+        marked => marked,
+    };
+    if let Err(e) = marked {
         // The place is there, and the folder is not.
         return Err(
-            if e.kind() == std::io::ErrorKind::NotFound && picked.is_dir() {
+            if e.kind() == std::io::ErrorKind::NotFound && picked.reach().is_ok() {
                 SkimError::other("backup_other", "this computer's backups are not there")
             } else {
                 outside(e)
@@ -919,8 +961,8 @@ pub fn run(data_dir: &Path, picked: &Path, watch: &dyn Watch) -> Result<Done> {
 
 /// That `more` bytes can be written, and the disk is not the fuller for it
 /// than anyone working on it can do with.
-fn room_for(root: &Path, more: u64) -> Result<()> {
-    match crate::db::maintenance::disk_free(root) {
+fn room_for(root: &Place, more: u64) -> Result<()> {
+    match root.room() {
         Some(free) if free < more.saturating_add(SPARE) => {
             Err(SkimError::other("backup_full", "the disk is nearly full"))
         }
@@ -928,10 +970,10 @@ fn room_for(root: &Path, more: u64) -> Result<()> {
     }
 }
 
-fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
+fn fill(data_dir: &Path, root: &Place, watch: &dyn Watch) -> Result<Done> {
     room_for(root, 0)?;
-    std::fs::create_dir_all(root.join(SNAPSHOTS)).map_err(outside)?;
-    std::fs::create_dir_all(root.join(BLOBS)).map_err(outside)?;
+    root.make_dir(SNAPSHOTS).map_err(outside)?;
+    root.make_dir(BLOBS).map_err(outside)?;
     let work = Scratch(data_dir.join(WORK));
     let _ = std::fs::remove_dir_all(&work.0);
     std::fs::create_dir_all(&work.0).map_err(inside)?;
@@ -957,7 +999,12 @@ fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
     let total = db_size + files.iter().map(|f| f.1).sum::<u64>();
     let mut done = 0u64;
     watch.at(0, total);
-    let mut there = blobs_in(root).map_err(outside)?;
+    // One whose length is not known is written again, and not relied on.
+    let mut there: HashMap<String, u64> = blobs_in(root)
+        .map_err(outside)?
+        .into_iter()
+        .filter_map(|(name, size)| Some((name, size?)))
+        .collect();
     look_over(root, &mut there, watch)?;
     // A file that has not changed since is not read again.
     let times = snapshots_in(root).map_err(outside)?;
@@ -1110,7 +1157,7 @@ fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
     };
     let mut packed = GzEncoder::new(Vec::new(), Compression::default());
     serde_json::to_writer(&mut packed, &manifest).map_err(|e| SkimError::Io(e.into()))?;
-    write_whole(&snapshot(root, at), &packed.finish()?)?;
+    write_whole(root, &snapshot(at), &packed.finish()?)?;
     // Read back like every piece, before any earlier one goes.
     let back = read_manifest(root, at)?;
     if back.db != manifest.db || back.files.len() != manifest.files.len() {
@@ -1153,7 +1200,7 @@ enum Put {
 
 /// Put an attachment among the pieces, unless it is there. One that will not
 /// go is no reason for the rest not to.
-fn put_file(path: &Path, root: &Path, there: &mut HashMap<String, u64>) -> Result<Put> {
+fn put_file(path: &Path, root: &Place, there: &mut HashMap<String, u64>) -> Result<Put> {
     let read = patiently(10, || std::fs::File::open(path)).and_then(hash_of);
     let (hash, size) = match read {
         Ok(read) => read,
@@ -1165,17 +1212,14 @@ fn put_file(path: &Path, root: &Path, there: &mut HashMap<String, u64>) -> Resul
         let Ok(mut from) = std::fs::File::open(path) else {
             return Ok(Put::Not);
         };
-        let written = put(
-            root,
-            &hash,
-            |file| std::io::copy(&mut from, file).map(|_| ()),
-            |file| Ok(hash_of(file)?.0 == hash),
-        );
+        let written = put(root, &hash, Source::File(&mut from), |file| {
+            Ok(hash_of(file)?.0 == hash)
+        });
         match written {
             Ok(()) => {
                 there.insert(hash.clone(), size);
             }
-            Err(e) if is_refused(&e) && root.join(MARKER).exists() => {
+            Err(e) if is_refused(&e) && root.has(MARKER).is_ok() => {
                 crate::append_log("skim-backup.log", &format!("a file was refused: {e}"));
                 return Ok(Put::Not);
             }

@@ -1,7 +1,7 @@
 <script lang="ts">
   import ShibaSent from "./ShibaSent.svelte";
   import ShibaThinking from "./ShibaThinking.svelte";
-  import { api, backupErrorText, errorMessage } from "../lib/api";
+  import { api, backupErrorText, errorMessage, isNas } from "../lib/api";
   import { dayOf } from "../lib/dates";
   import { backup } from "../lib/stores/backup.svelte";
   import { folderIcon, folderLabel, folderTree, ownFoldersHeading } from "../lib/folders";
@@ -380,7 +380,7 @@
       >
         <span class="warn-icon">⚠</span>
         <span class="name why">
-          {t("backup.overdue")}{#if backup.status.error}<br />{backupErrorText(backup.status.error)}{/if}
+          {t("backup.overdue")}{#if backup.status.error}<br />{backupErrorText(backup.status.error, isNas(backup.status.dir))}{/if}
         </span>
       </button>
     {/if}

@@ -70,6 +70,16 @@ const BUSY: std::time::Duration = std::time::Duration::from_secs(5);
 /// connector may be the one that is bringing a large database up to date.
 const OPENING: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The version this build brings a database to.
+pub fn latest_version() -> i64 {
+    MIGRATIONS.len() as i64
+}
+
+/// Bring a database that is not (yet) the app's own up to this build.
+pub fn upgrade(conn: &mut Connection) -> Result<()> {
+    migrate(conn, MIGRATIONS)
+}
+
 /// The version of the database at `path`, when it can be read at all.
 pub fn version_of(path: &Path) -> Option<i64> {
     let conn =
@@ -108,6 +118,9 @@ impl Db {
         conn.busy_timeout(OPENING)?;
         switch_to_wal(&conn)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Mail that is deleted is written over, where that costs no more than
+        // the deleting. Pages it leaves whole are blanked in a backup.
+        conn.execute_batch("PRAGMA secure_delete = FAST")?;
 
         assert_fts5(&conn)?;
         migrate(&mut conn, MIGRATIONS)?;

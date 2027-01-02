@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod ai;
+pub mod backup;
 pub mod compose;
 pub mod contacts;
 pub mod directory;

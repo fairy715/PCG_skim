@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod backup;
 pub mod badge;
 pub mod brand;
 pub mod commands;
@@ -261,10 +262,38 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir).ok();
             notify::register_aumid();
             notify::register_url_scheme();
+            // Fork: a restore that has been put together takes effect here.
+            let restored = backup::finish(&data_dir);
+            if let backup::Finish::NotDone(e) | backup::Finish::Halfway(e) = &restored {
+                append_log("skim-backup.log", &format!("cannot change over: {e}"));
+            }
+            if let backup::Finish::Halfway(e) = &restored {
+                let text = format!(
+                    "備份還沒有還原完，因為有別的程式正在使用信件資料。\n\
+                     請關閉其他程式（例如 Claude）或重新開機，再打開一次，就會接著做完。\
+                     信都還在，不要刪除下面的資料夾。\n\n\
+                     The backup has not been restored completely: another program is using \
+                     the mail. Close other programs (Claude, for example) or restart the \
+                     computer, then open this again, and it goes on. Nothing is lost; do not \
+                     delete the folder below.\n\n\
+                     Cadangan belum selesai dipulihkan karena program lain sedang memakai \
+                     data email. Tutup program lain (misalnya Claude) atau mulai ulang \
+                     komputer, lalu buka lagi untuk melanjutkan. Tidak ada yang hilang; \
+                     jangan hapus folder di bawah ini.\n\n{}\n{e}",
+                    data_dir.display()
+                );
+                say_and_end(&text);
+            }
             let db = match open_database(&data_dir) {
                 Ok(db) => db,
                 Err(e) => cannot_start(&data_dir, &e),
             };
+            if let backup::Finish::NotDone(_) = &restored {
+                let failed = json!({ "failed": true }).to_string();
+                let _ =
+                    db.with(|conn| db::queries::set_setting(conn, backup::RESTORED_KEY, &failed));
+            }
+            let restored = !matches!(restored, backup::Finish::Nothing);
             app.manage(AppState::new(db.clone(), data_dir.clone()));
 
             let locale = db
@@ -331,7 +360,7 @@ pub fn run() {
                 );
             }
             let minimized = std::env::args().any(|a| a == "--minimized");
-            if (!minimized && !update_hidden) || update_relaunch {
+            if (!minimized && !update_hidden) || update_relaunch || restored {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.show();
                     let _ = window.set_focus();
@@ -383,11 +412,16 @@ pub fn run() {
             // paints it after its first inbox sync attempt (cached counts are
             // the fallback when that attempt fails), see `Engine::sync_inbox`.
 
+            // Fork: the daily backup, if a folder for it has been picked.
+            tauri::async_runtime::spawn(commands::backup::daily(app.handle().clone()));
+
             // Attachments opened yesterday or before.
             let opened = data_dir.join(OPENED_DIR);
+            let aside = data_dir.clone();
             std::thread::spawn(move || {
                 let day = std::time::Duration::from_secs(86_400);
                 mail::attachment_files::sweep_opened(&opened, day);
+                backup::sweep(&aside);
             });
             // A successful self-update leaves the installer behind in
             // `%TEMP%\Skim-{version}-updater-{rand}\` — the updater plugin
@@ -539,6 +573,14 @@ pub fn run() {
             commands::settings::prepare_update,
             commands::settings::update_not_installed,
             commands::settings::update_moment,
+            commands::backup::backup_status,
+            commands::backup::choose_backup_folder,
+            commands::backup::turn_backup_off,
+            commands::backup::backup_now,
+            commands::backup::stop_backup,
+            commands::backup::find_backups,
+            commands::backup::restore_backup,
+            commands::backup::restored_from,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -581,6 +623,11 @@ fn cannot_start(data_dir: &std::path::Path, error: &error::SkimError) -> ! {
          semua email Anda ada di dalamnya.\n\n{}\n{error}",
         data_dir.display()
     );
+    say_and_end(&text)
+}
+
+/// A message on its own, before there is a window, and then the end.
+fn say_and_end(text: &str) -> ! {
     #[cfg(windows)]
     {
         use windows::core::HSTRING;
@@ -591,7 +638,7 @@ fn cannot_start(data_dir: &std::path::Path, error: &error::SkimError) -> ! {
         unsafe {
             MessageBoxW(
                 None,
-                &HSTRING::from(text.as_str()),
+                &HSTRING::from(text),
                 &HSTRING::from(brand::NAME),
                 // Started with the computer, it would come up behind the rest.
                 MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,

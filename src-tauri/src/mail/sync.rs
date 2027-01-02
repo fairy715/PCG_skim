@@ -2980,9 +2980,12 @@ impl Engine {
 
     /// UID SEARCH the selected mailbox for a message by its Message-ID header.
     async fn uid_search_message_id(&mut self, imap_message_id: &str) -> Result<Vec<u32>> {
+        let Some(id) = quoted_id(imap_message_id) else {
+            return Ok(Vec::new());
+        };
         let session = self.session().await?;
         let set = session
-            .uid_search(format!("HEADER MESSAGE-ID {imap_message_id}"))
+            .uid_search(format!("HEADER MESSAGE-ID {id}"))
             .await
             .map_err(imap_err)?;
         Ok(set.into_iter().collect())
@@ -3890,6 +3893,16 @@ fn decode_imap_utf7(s: &str) -> String {
     out
 }
 
+/// A Message-ID as a search takes it, or `None` for one no search can take.
+/// With its angle brackets: a search finds part of a header as well, what is
+/// found gets deleted, and the letters after the `@` are those of half a
+/// mailbox.
+fn quoted_id(id: &str) -> Option<String> {
+    let bare = crate::mail::threading::normalize_msgid(id)?;
+    let plain = |b: u8| (b' '..=b'~').contains(&b) && !b"\"\\<>".contains(&b);
+    (bare.len() > 2 && bare.bytes().all(plain)).then(|| format!("\"<{bare}>\""))
+}
+
 #[cfg(test)]
 mod reconcile_tests {
     use super::reconcile_folders;
@@ -4736,6 +4749,26 @@ mod utf7_tests {
             "混在 mixed Текст",
         ] {
             assert_eq!(decode_imap_utf7(&encode_imap_utf7(name)), name, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_message_id_is_searched_for_whole_or_not_at_all() {
+        for (id, want) in [
+            ("a@x", Some("\"<a@x>\"")),
+            (
+                "<CAF+x=y@mail.gmail.com>",
+                Some("\"<CAF+x=y@mail.gmail.com>\""),
+            ),
+            ("20270102.101500.1234", Some("\"<20270102.101500.1234>\"")),
+            ("a b@x", Some("\"<a b@x>\"")),
+            ("", None),
+            ("\"\"", None),
+            ("@", None),
+            ("a@x>\" ALL", None),
+            ("a\r\nb@x", None),
+        ] {
+            assert_eq!(super::quoted_id(id).as_deref(), want, "{id}");
         }
     }
 

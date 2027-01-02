@@ -391,10 +391,21 @@ pub fn remove_draft_copy(
     data_dir: &Path,
     draft_id: i64,
 ) -> rusqlite::Result<Option<i64>> {
-    let Some((message, folder)) = draft_copy(conn, draft_id)? else {
+    let tx = conn.transaction()?;
+    let taken = take_draft_copy(&tx, draft_id)?;
+    tx.commit()?;
+    Ok(taken.map(|(message, folder)| {
+        let _ = std::fs::remove_dir_all(data_dir.join("attachments").join(message.to_string()));
+        folder
+    }))
+}
+
+/// The part of [`remove_draft_copy`] in the database: which message it was, and
+/// in which folder.
+pub fn take_draft_copy(tx: &Connection, draft_id: i64) -> rusqlite::Result<Option<(i64, i64)>> {
+    let Some((message, folder)) = draft_copy(tx, draft_id)? else {
         return Ok(None);
     };
-    let tx = conn.transaction()?;
     let thread: Option<i64> = tx.query_row(
         "SELECT thread_id FROM messages WHERE id = ?1",
         params![message],
@@ -406,12 +417,10 @@ pub fn remove_draft_copy(
     )?;
     tx.execute("DELETE FROM messages WHERE id = ?1", params![message])?;
     if let Some(thread) = thread {
-        threading::recompute_thread(&tx, thread)?;
+        threading::recompute_thread(tx, thread)?;
     }
-    queries::recompute_folder_unread(&tx, folder)?;
-    tx.commit()?;
-    let _ = std::fs::remove_dir_all(data_dir.join("attachments").join(message.to_string()));
-    Ok(Some(folder))
+    queries::recompute_folder_unread(tx, folder)?;
+    Ok(Some((message, folder)))
 }
 
 /// The body and attachment half of [`store_message`].

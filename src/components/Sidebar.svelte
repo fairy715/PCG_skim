@@ -1,7 +1,9 @@
 <script lang="ts">
   import ShibaSent from "./ShibaSent.svelte";
   import ShibaThinking from "./ShibaThinking.svelte";
-  import { api, errorMessage } from "../lib/api";
+  import { api, backupErrorText, errorMessage } from "../lib/api";
+  import { dayOf } from "../lib/dates";
+  import { backup } from "../lib/stores/backup.svelte";
   import { folderIcon, folderLabel, folderTree, ownFoldersHeading } from "../lib/folders";
   import { getLocale, t } from "../lib/i18n/index.svelte";
   import { ai } from "../lib/stores/ai.svelte";
@@ -18,6 +20,7 @@
   import { followUps } from "../lib/stores/followUps.svelte";
 
   followUps.init();
+  backup.init();
   // The waiting list folds open under its row; closed again on every new start.
   let followOpen = $state(false);
   function sentAgo(sentAt: number): string {
@@ -368,6 +371,39 @@
           {t("compose.waiting", { n })}{#if reason}<br />{why}{/if}
         </span>
       </button>
+    {/if}
+    {#if backup.status?.dir && backup.status.overdue}
+      <button
+        class="sync error microlabel"
+        onclick={() => ui.openSettings()}
+        title={t("backup.overdue")}
+      >
+        <span class="warn-icon">⚠</span>
+        <span class="name why">
+          {t("backup.overdue")}{#if backup.status.error}<br />{backupErrorText(backup.status.error)}{/if}
+        </span>
+      </button>
+    {/if}
+    {#if backup.restored}
+      {@const r = backup.restored}
+      <div class="sync update microlabel" class:error={r.failed}>
+        <span class="update-go installed name why">
+          {#if r.failed}
+            {t("backup.not_restored")}
+          {:else}
+            {t("backup.restored", { time: dayOf(r.at, { hour: "2-digit", minute: "2-digit" }) })}
+            {#if !r.same}{t("backup.old_computer")}{/if}
+            {#if r.missing > 0}{t("backup.missing_restored", { n: r.missing })}{/if}
+            {#if r.servers.length > 0}{t("backup.servers", { hosts: r.servers.join("、") })}{/if}
+          {/if}
+        </span>
+        <button
+          class="update-dismiss"
+          onclick={() => backup.forgetRestored()}
+          title={t("update.installed_ok")}
+          aria-label={t("update.installed_ok")}
+        >×</button>
+      </div>
     {/if}
     {#if mail.opError}
       <button

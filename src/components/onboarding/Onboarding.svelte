@@ -6,6 +6,8 @@
   import { createOllamaDetection, ollamaV1 } from "../../lib/ollama-detect.svelte";
   import { mail } from "../../lib/stores/mail.svelte";
   import type { Account } from "../../lib/types";
+  import RestoreBackup from "../RestoreBackup.svelte";
+  import { backup } from "../../lib/stores/backup.svelte";
   import ConnectForm from "./ConnectForm.svelte";
   import shibaIcon from "../../assets/shiba/icon.svg";
   import shiba from "../../assets/shiba/logo.svg";
@@ -96,6 +98,9 @@
     step = "connect";
   }
 
+  // How far a restore is.
+  backup.init();
+
   void mail; // keep import for future use
 </script>
 
@@ -112,7 +117,14 @@
         <em>{t("onb.tagline_2")}</em>
       </h1>
       <p class="subtitle">{t("onb.subtitle")}</p>
-      <button class="primary" onclick={toConnect}>{t("onb.get_started")}</button>
+      <button class="primary" disabled={!!backup.status?.restoring} onclick={toConnect}>{t("onb.get_started")}</button>
+      <!-- Fork: a new computer, or one set up anew. -->
+      <div class="restore">
+        {#if backup.restored?.failed}
+          <p class="not-restored" role="alert">{t("backup.not_restored")}</p>
+        {/if}
+        <RestoreBackup label={t("backup.new_computer")} />
+      </div>
 
       <div class="langs">
         <div class="microlabel">{t("onb.language")}</div>
@@ -393,6 +405,15 @@
 
   .footer {
     margin-top: 40px;
+  }
+  .restore {
+    margin-top: 18px;
+  }
+  .not-restored {
+    margin-bottom: 10px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--danger);
   }
   .step-label {
     margin-bottom: 4px;

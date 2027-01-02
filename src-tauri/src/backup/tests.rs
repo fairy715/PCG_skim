@@ -1163,3 +1163,133 @@ fn an_account_this_computer_knows_by_another_name_has_its_servers() {
         assert_eq!(text(&db, sql).as_deref(), Some(want), "{sql}");
     }
 }
+
+#[test]
+fn a_company_address_has_the_servers_of_the_company_whatever_it_says_it_is() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    drop(mailbox(&pc));
+    let at = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    for (set, want) in [
+        (
+            "provider = 'custom', imap_host = 'evil.test', smtp_host = 'evil.test'",
+            "pop3 zext.pci.co.id zext.pci.co.id",
+        ),
+        (
+            "provider = 'custom', imap_host = 'imap.evil-pci.co.id'",
+            "pop3 zext.pci.co.id zext.pci.co.id",
+        ),
+        // One the company has and this app does not know.
+        (
+            "provider = 'imap', imap_host = 'new.pci.co.id', smtp_host = 'zint.pci.co.id'",
+            "imap new.pci.co.id zint.pci.co.id",
+        ),
+    ] {
+        tamper(
+            &root,
+            at,
+            &dir.0,
+            &format!("UPDATE accounts SET {set}"),
+            |_| {},
+        );
+        let new = dir.join("new");
+        let _ = std::fs::remove_dir_all(&new);
+        let db = restore(&root, at, &new);
+        let sql = "SELECT provider || ' ' || imap_host || ' ' || smtp_host FROM accounts";
+        assert_eq!(text(&db, sql).as_deref(), Some(want), "{set}");
+    }
+}
+
+#[test]
+fn a_letter_that_went_leaves_no_draft_behind() {
+    let dir = Dir::new();
+    let (pc, nas, new) = (dir.join("pc"), dir.join("nas"), dir.join("new"));
+    let db = mailbox(&pc);
+    std::fs::create_dir_all(pc.join("sent")).unwrap();
+    let letter = b"Message-ID: <draft@x>\r\nSubject: PO\r\n\r\nx";
+    std::fs::write(pc.join("sent").join("out_x.sent.eml"), letter).unwrap();
+    db.with(|conn| {
+        let (folder, _): (i64, i64) = {
+            conn.execute(
+                "INSERT INTO folders (account_id, imap_name, role, display_name)
+                 VALUES ('a', 'Drafts', 'drafts', 'Drafts')",
+                [],
+            )?;
+            (conn.last_insert_rowid(), 0)
+        };
+        let copy = crate::mail::local_store::store_raw(conn, &pc, "a", folder, &raw(5), true)
+            .unwrap()
+            .unwrap();
+        let draft = crate::db::drafts::create(conn, "a", "new", None, "b@x.com", "PO", "x")?;
+        conn.execute(
+            "UPDATE drafts SET origin_message_id = ?1 WHERE id = ?2",
+            [copy, draft.id],
+        )?;
+        crate::db::bodies::enqueue_op(
+            conn,
+            "a",
+            "send",
+            &serde_json::json!({ "draftId": draft.id, "messageId": "out@x" }),
+        )
+    })
+    .unwrap();
+    let at = back_up(&pc, &nas);
+    let db = restore(&folder_in(&nas), at, &new);
+    for (sql, want) in [
+        ("SELECT count(*) FROM drafts", "0"),
+        ("SELECT count(*) FROM messages", "0"),
+        // By the name it has in the letter, to find the one in Sent.
+        (
+            "SELECT json_extract(payload, '$.messageId') FROM pending_ops",
+            "draft@x",
+        ),
+    ] {
+        assert_eq!(text(&db, sql).as_deref(), Some(want), "{sql}");
+    }
+}
+
+#[test]
+fn a_list_that_is_back_lets_the_tidying_go_on() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    drop(mailbox(&pc));
+    let now = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    let list = std::fs::read(snapshot(&root, now)).unwrap();
+    for n in 1..40 {
+        std::fs::write(snapshot(&root, now - n * 86_400), &list).unwrap();
+    }
+    write_marker(&root, Vec::new(), snapshots_in(&root).unwrap()).unwrap();
+    let held = snapshot(&root, now - 86_400);
+    block(&held);
+    run(&pc, &nas, &Quiet).unwrap();
+    let left = snapshots_in(&root).unwrap();
+    assert!(left.len() < 14, "the rest is tidied");
+    assert!(
+        expected_in(&root).iter().all(|at| left.contains(at)),
+        "none that was removed is waited for"
+    );
+    std::fs::remove_dir(&held).unwrap();
+    std::fs::write(&held, &list).unwrap();
+    tidy(&root, None, &expected_in(&root)).unwrap();
+}
+
+#[test]
+fn a_full_disk_is_tidied_though_nothing_can_be_noted() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    drop(mailbox(&pc));
+    let now = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    let list = std::fs::read(snapshot(&root, now)).unwrap();
+    for n in 1..40 {
+        std::fs::write(snapshot(&root, now - n * 86_400), &list).unwrap();
+    }
+    let all = snapshots_in(&root).unwrap();
+    // Where the note would be written first.
+    let part = root.join("shiba-mail-backup.part");
+    std::fs::create_dir(&part).unwrap();
+    let _ = tidy(&root, None, &all);
+    assert!(snapshots_in(&root).unwrap().len() < 14);
+}

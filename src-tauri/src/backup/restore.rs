@@ -388,13 +388,20 @@ fn rules(conn: &Connection, model: &Connection) -> rusqlite::Result<Vec<String>>
             .collect::<rusqlite::Result<_>>()?;
         rules.push(format!("{table}: {}", keys.join("; ")));
     }
-    for table in [
-        "accounts",
-        "settings",
-        "directory_settings",
-        "pop3_options",
-        "pending_ops",
-    ] {
+    // Those made outside of the numbered steps are not written the same way in
+    // a new database and in one that has grown: what counts is what they are.
+    for table in ["directory_settings", "pop3_options"] {
+        let columns: Vec<String> = conn
+            .prepare(
+                "SELECT name || ' ' || upper(type) || ' ' || \"notnull\" || ' '
+                        || coalesce(dflt_value, '') || ' ' || pk || ' ' || hidden
+                 FROM pragma_table_xinfo(?1) ORDER BY name",
+            )?
+            .query_map([table], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        rules.push(format!("{table}: {}", columns.join("; ")));
+    }
+    for table in ["accounts", "settings", "pending_ops"] {
         let sql: Option<String> = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
@@ -486,6 +493,17 @@ fn settle(
     Ok(strangers)
 }
 
+/// Whether a server is one of those of an address's company, or at least in
+/// its own domain, where only the company can put one.
+fn is_of(email: &str, host: &str) -> bool {
+    let domain = email.rsplit('@').next().unwrap_or_default();
+    crate::company::is_mail_server(email, host)
+        || (!domain.is_empty()
+            && host
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", domain.to_ascii_lowercase())))
+}
+
 /// Servers and switches as they are on this computer. The password goes to
 /// the server an account names, without a question.
 fn keep_ours(tx: &Connection, here: &Here) -> rusqlite::Result<Vec<String>> {
@@ -531,18 +549,20 @@ fn keep_ours(tx: &Connection, here: &Here) -> rusqlite::Result<Vec<String>> {
                 return Err(rusqlite::Error::InvalidParameterName(theirs.imap_host));
             }
             // A company address has the company's servers, whatever it says.
-            // (Not one that has moved to Microsoft 365.)
-            let known = crate::company::mail_preset(&theirs.email)
-                .filter(|k| theirs.provider == k.provider && theirs.auth_kind == "password");
+            // (Not one that has moved to Microsoft 365, which has no password.)
+            let known =
+                crate::company::mail_preset(&theirs.email).filter(|_| theirs.auth_kind != "oauth");
             if let Some(known) = known {
-                if !crate::company::is_mail_server(&theirs.email, &theirs.imap_host)
-                    || !crate::company::is_mail_server(&theirs.email, &theirs.smtp_host)
+                if ![&theirs.imap_host, &theirs.smtp_host]
+                    .iter()
+                    .all(|host| is_of(&theirs.email, host))
                 {
                     tx.execute(
-                        "UPDATE accounts SET imap_host = ?2, imap_port = ?3, smtp_host = ?4,
-                                smtp_port = ?5, smtp_security = ?6 WHERE id = ?1",
+                        "UPDATE accounts SET provider = ?2, imap_host = ?3, imap_port = ?4,
+                                smtp_host = ?5, smtp_port = ?6, smtp_security = ?7 WHERE id = ?1",
                         params![
                             id,
+                            known.provider,
                             known.imap_host,
                             known.imap_port,
                             known.smtp_host,
@@ -781,13 +801,26 @@ fn quiet_queue(tx: &Connection, staged: &Path, data_dir: &Path) -> rusqlite::Res
             let path = data_dir
                 .join("sent")
                 .join(copy.file_name().unwrap_or_default());
+            // One that was a draft on the server went out under its name.
+            let message = std::fs::read(&copy)
+                .ok()
+                .and_then(|raw| crate::db::follow_ups::message_id_of(&raw))
+                .unwrap_or(message);
             let payload =
                 serde_json::json!({ "path": path.to_string_lossy(), "messageId": message });
-            tx.execute(
-                "DELETE FROM drafts WHERE id =
-                   (SELECT json_extract(payload, '$.draftId') FROM pending_ops WHERE id = ?1)",
+            let draft: Option<i64> = tx.query_row(
+                "SELECT json_extract(payload, '$.draftId') FROM pending_ops WHERE id = ?1",
                 [id],
+                |r| r.get(0),
             )?;
+            if let Some(draft) = draft {
+                // And the copy of it among the drafts, which looks unsent.
+                if let Some((pk, _)) = crate::mail::local_store::take_draft_copy(tx, draft)? {
+                    let files = staged.join("attachments").join(pk.to_string());
+                    let _ = std::fs::remove_dir_all(files);
+                }
+                tx.execute("DELETE FROM drafts WHERE id = ?1", [draft])?;
+            }
             tx.execute(
                 "UPDATE pending_ops SET kind = ?2, payload = ?3, attempts = 0, not_before = 0
                  WHERE id = ?1",

@@ -492,7 +492,9 @@ fn tidy(root: &Path, made: Option<i64>, expected: &[i64]) -> Result<()> {
             // It can never be gone back to, and is not to stand in the place
             // of one that can.
             Err(e) if e.code() == "backup_damaged" => gone.push(*at),
-            Err(e) if e.code() == "backup_gone" => return Err(e),
+            // A disk that fails at this one file says what it says of a drive
+            // that is gone.
+            Err(e) if !root.join(MARKER).exists() => return Err(e),
             Err(_) => unread.push(*at),
         }
     }
@@ -517,17 +519,32 @@ fn tidy(root: &Path, made: Option<i64>, expected: &[i64]) -> Result<()> {
     gone.extend(all.iter().filter(|at| !keep.contains(at)));
     // First what is to be there from now on: cut short after this, the next
     // one does not wait for those that were removed.
-    if let Some(marker) = read_marker(root) {
-        let times = all
-            .iter()
-            .filter(|at| !gone.contains(at))
-            .copied()
-            .collect();
-        write_marker(root, marker.accounts, times)?;
+    let accounts = read_marker(root).map(|m| m.accounts).unwrap_or_default();
+    let left: Vec<i64> = all
+        .iter()
+        .filter(|at| !gone.contains(at))
+        .copied()
+        .collect();
+    let noted = write_marker(root, accounts.clone(), left.clone());
+    // (On a full disk it has to wait until there is room.)
+    if made.is_some() {
+        noted
+            .as_ref()
+            .map_err(|e| SkimError::other(e.code(), e.to_string()))?;
     }
+    let mut stuck = None;
     for at in gone {
         used.remove(&at);
-        std::fs::remove_file(snapshot(root, at)).map_err(outside)?;
+        if let Err(e) = patiently(10, || std::fs::remove_file(snapshot(root, at))) {
+            stuck = Some(outside(e));
+        }
+    }
+    if noted.is_err() {
+        write_marker(root, accounts, left)?;
+    }
+    // What a list that is still there is made of stays with it.
+    if let Some(e) = stuck {
+        return Err(e);
     }
     // And what it is made of is not known.
     if unread.iter().any(|at| keep.contains(at)) {
@@ -953,17 +970,30 @@ fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
     // Not to begin what the disk has no room for: it would be full, and then
     // empty again, every day. (Of the database, packed, about a third. Less
     // what one that was cut short has put there.)
-    let listed: HashSet<&str> = known.values().map(|k| &*k.hash).collect();
-    let begun: u64 = there
-        .iter()
-        .filter(|(name, _)| !listed.contains(name.as_str()) && !name.ends_with(".z"))
-        .map(|(_, size)| size)
-        .sum();
     let new: u64 = files
         .iter()
         .filter(|(path, size, _)| known.get(path).is_none_or(|k| k.size != *size))
         .map(|f| f.1)
         .sum();
+    let listed: HashSet<&str> = known.values().map(|k| &*k.hash).collect();
+    let mut begun: HashMap<&str, u64> = there
+        .iter()
+        .filter(|(name, _)| !listed.contains(name.as_str()) && !name.ends_with(".z"))
+        .map(|(name, size)| (name.as_str(), *size))
+        .collect();
+    // Those of older backups are no beginning of this one.
+    for at in times.iter().skip(1) {
+        if new == 0 || begun.is_empty() {
+            break;
+        }
+        for part in read_manifest(root, *at)
+            .map(|m| m.files)
+            .unwrap_or_default()
+        {
+            begun.remove(part.hash.as_str());
+        }
+    }
+    let begun: u64 = begun.values().sum();
     let packed: u64 = there
         .iter()
         .filter(|(name, _)| name.ends_with(".z"))
@@ -1099,8 +1129,11 @@ fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
                 "skim-backup.log",
                 &format!("cannot remove old backups: {e}"),
             );
-            let mut times = expected;
-            times.push(at);
+            // As it has left them: it may have removed some already.
+            let mut times = expected_in(root);
+            if !times.contains(&at) {
+                times.push(at);
+            }
             times
         }
     };

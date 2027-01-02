@@ -393,7 +393,8 @@
           {:else}
             {t("backup.restored", { time: dayOf(r.at, { hour: "2-digit", minute: "2-digit" }) })}
             {#if !r.same}{t("backup.old_computer")}{/if}
-            {#if r.missing > 0}{t("backup.missing", { n: r.missing })}{/if}
+            {#if r.missing > 0}{t("backup.missing_restored", { n: r.missing })}{/if}
+            {#if r.servers.length > 0}{t("backup.servers", { hosts: r.servers.join("、") })}{/if}
           {/if}
         </span>
         <button

@@ -96,6 +96,15 @@ pub fn other_mail_server(email: &str, tried: &str) -> Option<ServerPreset> {
     c.mail.get(at + 1).cloned()
 }
 
+/// Whether `host` is one of the company's own mail servers for this address.
+pub fn is_mail_server(email: &str, host: &str) -> bool {
+    company(email).is_some_and(|(c, _)| {
+        c.mail
+            .iter()
+            .any(|m| m.imap_host.eq_ignore_ascii_case(host.trim()))
+    })
+}
+
 /// How many days a company POP3 mailbox keeps mail on the server.
 pub fn pop3_keep_days(email: &str) -> Option<u32> {
     company(email).and_then(|(c, _)| c.pop3_keep_days)

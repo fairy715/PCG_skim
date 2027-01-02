@@ -33,12 +33,16 @@ const AWAY_SECS: u64 = 300;
 struct Job {
     running: AtomicBool,
     stop: AtomicBool,
+    /// Told to stop by the app and not by the user, who has picked another
+    /// folder.
+    aside: AtomicBool,
     done: AtomicU64,
     total: AtomicU64,
 }
 static JOB: Job = Job {
     running: AtomicBool::new(false),
     stop: AtomicBool::new(false),
+    aside: AtomicBool::new(false),
     done: AtomicU64::new(0),
     total: AtomicU64::new(0),
 };
@@ -51,6 +55,7 @@ impl Running {
             return None;
         }
         JOB.stop.store(false, Ordering::SeqCst);
+        JOB.aside.store(false, Ordering::SeqCst);
         JOB.done.store(0, Ordering::SeqCst);
         JOB.total.store(0, Ordering::SeqCst);
         let _ = app.emit("backup:updated", json!({}));
@@ -276,10 +281,12 @@ fn not_restoring() -> Result<()> {
 
 /// Stop the backup that is running, if one is, and wait until it has.
 async fn stop_and_wait() -> Result<()> {
-    for _ in 0..600 {
+    // Copying a large mailbox cannot be stopped in the middle.
+    for _ in 0..6000 {
         if !JOB.running.load(Ordering::SeqCst) {
             return Ok(());
         }
+        JOB.aside.store(true, Ordering::SeqCst);
         JOB.stop.store(true, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
@@ -326,6 +333,9 @@ async fn note(db: &Db, dir: String, result: &Result<Done>) -> Result<()> {
             return Ok(());
         }
         let now = chrono::Utc::now().timestamp().to_string();
+        if stopped && JOB.aside.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         if stopped {
             return queries::set_setting(conn, backup::STOPPED_KEY, &now);
         }
@@ -347,7 +357,12 @@ fn is_due(s: &Saved, now: i64, away: bool) -> bool {
     s.dir.is_some()
         && waited >= EVERY
         && ago(s.stopped) >= EVERY
-        && (s.error.is_none() || ago(s.tried) >= AGAIN)
+        && match s.error.as_deref() {
+            None => true,
+            // Nothing makes room by itself within the hour.
+            Some("backup_full") => ago(s.tried) >= EVERY,
+            Some(_) => ago(s.tried) >= AGAIN,
+        }
         && (away || waited >= OVERDUE)
 }
 
@@ -503,8 +518,15 @@ pub async fn restore_backup(
         }
     })
     .await;
-    // It took a while: something may have been written meanwhile.
-    if let Err(e) = nothing_half_done(&app).await {
+    // It took a while: something may have been written meanwhile, or the user
+    // thought better of it.
+    let on = nothing_half_done(&app).await.and_then(|()| {
+        if JOB.stop.load(Ordering::SeqCst) {
+            return Err(SkimError::other("backup_stopped", "stopped"));
+        }
+        Ok(())
+    });
+    if let Err(e) = on {
         backup::call_off(&state.data_dir);
         crate::mail::spawn_all(&app).await?;
         return Err(e);

@@ -51,6 +51,9 @@ export const backup = {
     // A week may have gone by.
     window.addEventListener("focus", () => void refresh());
   },
+  forgetRestoreError() {
+    state.restoreError = "";
+  },
   forgetRestored() {
     state.restored = null;
     void api.restoredFrom(true).catch(() => {});

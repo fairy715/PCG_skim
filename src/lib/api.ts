@@ -440,8 +440,9 @@ export interface BackupStatus {
 export type Restored =
   | { failed: true }
   /** Unix seconds; whether the backup was this computer's own; how many
-   *  attachments it lacked. */
-  | { failed?: undefined; at: number; same: boolean; missing: number };
+   *  attachments it lacked; servers of accounts new to this computer that
+   *  nobody has vouched for. */
+  | { failed?: undefined; at: number; same: boolean; missing: number; servers: string[] };
 
 /** Backups of one computer, in a folder the user picked. */
 export interface FoundBackup {
@@ -502,7 +503,7 @@ export function errorCode(e: unknown): string {
 }
 
 const BACKUP_ERRORS = [
-  "gone", "other", "denied", "full", "no_room", "damaged", "newer", "inside", "busy", "mailbox", "letters",
+  "gone", "other", "denied", "full", "no_room", "damaged", "newer", "inside", "busy", "mailbox", "letters", "incomplete",
 ];
 
 /** Why a backup or a restore failed, in the user's words. */

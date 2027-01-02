@@ -31,6 +31,7 @@
   async function look() {
     if (looking) return;
     error = "";
+    backup.forgetRestoreError();
     looking = true;
     try {
       const list = await api.findBackups();
@@ -86,7 +87,11 @@
     <p class="note">{t(replaces ? "backup.restore_replaces" : "backup.restore_note")}</p>
     <div class="row">
       <button class="go" onclick={() => void restore()}>{t("backup.restore")}</button>
-      <button class="link" onclick={() => ((found = null), (error = ""))}>{t("settings.cancel")}</button>
+      <button class="link" onclick={() => {
+          found = null;
+          error = "";
+          backup.forgetRestoreError();
+        }}>{t("settings.cancel")}</button>
     </div>
   {/if}
   {#if !busy && (error || backup.restoreError)}

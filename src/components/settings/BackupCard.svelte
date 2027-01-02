@@ -26,7 +26,7 @@
     }
     await backup.refresh();
     // One that is, is said once, and for as long as it holds.
-    if (backup.status?.error) error = "";
+    if (error === backupErrorText(backup.status?.error ?? "")) error = "";
   }
 </script>
 

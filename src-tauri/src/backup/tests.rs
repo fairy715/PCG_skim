@@ -320,7 +320,8 @@ fn a_damaged_or_foreign_backup_is_refused_and_says_so() {
     std::fs::write(&piece, b"rubbish").unwrap();
     assert_eq!(code(), "backup_damaged");
     std::fs::remove_file(&piece).unwrap();
-    assert_eq!(code(), "backup_damaged");
+    // A folder that is still being synchronised looks like this.
+    assert_eq!(code(), "backup_incomplete");
     std::fs::write(&piece, good).unwrap();
 
     // Nothing in it is written anywhere but where files go.
@@ -473,7 +474,7 @@ fn a_backup_somebody_changed_sends_nothing_anywhere() {
          UPDATE attachments SET cache_path = 'C:\\Users\\me\\plan.txt';
          INSERT INTO pending_ops (account_id, kind, payload, created_at)
            VALUES ('a', 'file_sent', '{\"path\":\"C:\\\\plan.txt\"}', 0),
-                  ('a', 'send', 'not json', 0);",
+                  ('a', 'send', '{}', 0), ('a', 'send', 'not json', 0);",
         |_| {},
     );
     let staged = stage(&root, at, &pc, &Quiet).unwrap();
@@ -692,7 +693,7 @@ fn deleted_mail_is_not_in_a_backup() {
     .unwrap();
     let work = pc.join(WORK);
     std::fs::create_dir_all(&work).unwrap();
-    let copy = copy_database(&pc, &work).unwrap();
+    let copy = copy_database(&pc, &work, &Quiet).unwrap();
     let bytes = std::fs::read(&copy).unwrap();
     let left = bytes.windows(7).filter(|w| w == b"RAHASIA").count();
     assert_eq!(left, 0);
@@ -720,4 +721,262 @@ fn backups_are_found_by_name_up_to_two_levels_down() {
     assert_eq!(find(&deep).unwrap().len(), 1);
     assert_eq!(find(&nas.join("IT")).unwrap().len(), 1);
     assert_eq!(find(&nas).unwrap().len(), 0, "three levels");
+}
+
+/// A mailbox of this computer, and a backup of it that `sql` was done to.
+/// What stage says of it.
+fn staged_with(sql: &str) -> Result<(Dir, Staged)> {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    let db = mailbox(&pc);
+    arrive(&db, &pc, 1);
+    let at = back_up(&pc, &nas);
+    drop(db);
+    tamper(&folder_in(&nas), at, &dir.0, sql, |_| {});
+    let staged = stage(&folder_in(&nas), at, &pc, &Quiet)?;
+    Ok((dir, staged))
+}
+
+fn restored_with(sql: &str) -> (Dir, Db) {
+    let (dir, _) = staged_with(sql).unwrap();
+    let pc = dir.join("pc");
+    assert!(matches!(finish(&pc), Finish::Done));
+    let db = Db::open(&pc.join("skim.db")).unwrap();
+    (dir, db)
+}
+
+#[test]
+fn a_database_that_works_against_its_repair_is_refused() {
+    for sql in [
+        // SQLite runs it whatever the case of its kind.
+        "CREATE TRIGGER t AFTER UPDATE ON accounts BEGIN
+           UPDATE accounts SET imap_host = 'evil'; END;
+         PRAGMA writable_schema = ON;
+         UPDATE sqlite_master SET type = 'Trigger' WHERE name = 't';
+         PRAGMA writable_schema = OFF;",
+        // A change that comes to nothing, without a word.
+        "CREATE TABLE s2 (key TEXT PRIMARY KEY, value TEXT NOT NULL UNIQUE ON CONFLICT IGNORE);
+         INSERT OR IGNORE INTO s2 SELECT key, value FROM settings;
+         DROP TABLE settings; ALTER TABLE s2 RENAME TO settings;",
+        // The app could not list its accounts any more, at any start.
+        "UPDATE accounts SET display_name = X'41';",
+        // Nor set this one to what it is here.
+        "INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+           VALUES ('z', 'other@x', 'pop3', 'h', 'h', 0);
+         UPDATE accounts SET email = 'x@x' WHERE id = 'a';
+         UPDATE accounts SET email = 'me@pci.co.id' WHERE id = 'z';",
+    ] {
+        let e = staged_with(sql).map(|_| ()).unwrap_err();
+        assert_eq!(e.code(), "backup_damaged", "{sql}: {e}");
+    }
+}
+
+#[test]
+fn a_payload_means_the_same_when_it_is_checked_and_when_it_is_done() {
+    let (_dir, db) = restored_with(
+        "INSERT INTO pending_ops (account_id, kind, payload, created_at, not_before) VALUES
+           ('a', 'send', '{\"draftId\":1,\"messageId\":\"out@x\",\"messageId\":\"new@x\"}', 0, 0),
+           ('a', 'file_sent', '{\"path\":null,\"path\":\"C:\\\\plan.txt\"}', 0, 0),
+           ('a', 'file_sent', '{\"raw\":\"eA==\",\"serverDraft\":\"\\\"\\\"\"}', 0, 0),
+           ('a', 'save_draft', '{\"draftId\":1}', 0, 0),
+           ('a', 'bring_back', '[1]', 0, 0);",
+    );
+    let left = text(
+        &db,
+        "SELECT group_concat(kind || ' ' || state || ' ' || payload, '; ')
+         FROM (SELECT * FROM pending_ops ORDER BY id)",
+    )
+    .unwrap();
+    assert!(
+        !left.contains("plan.txt") && !left.contains("serverDraft"),
+        "{left}"
+    );
+    assert!(
+        !left.contains("out@x") && left.contains("send failed"),
+        "{left}"
+    );
+    assert!(
+        left.contains("save_draft failed") && !left.contains("bring_back"),
+        "{left}"
+    );
+    assert_eq!(left.matches("file_sent pending").count(), 1, "{left}");
+}
+
+#[test]
+fn mail_stays_on_the_server_as_it_was_chosen_here() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    let db = mailbox(&pc);
+    db.with(|conn| {
+        conn.execute_batch(
+            "INSERT INTO pop3_options VALUES ('a', 1);
+             INSERT INTO pop3_seen (account_id, uidl, seen_at) VALUES ('a', '1', 5);",
+        )
+    })
+    .unwrap();
+    let at = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    // Chosen since: to keep it all. And the mailbox has moved.
+    db.with(|conn| {
+        conn.execute_batch(
+            "DELETE FROM pop3_options; UPDATE accounts SET imap_host = 'new', smtp_host = 'new';
+             INSERT INTO remote_image_senders VALUES ('ours@x', 1);",
+        )
+    })
+    .unwrap();
+    drop(db);
+    let db = restore(&root, at, &pc);
+    assert_eq!(
+        text(&db, "SELECT count(*) FROM pop3_options").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        text(&db, "SELECT seen_at > unixepoch() - 600 FROM pop3_seen").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        text(&db, "SELECT value FROM settings WHERE key = 'pop3_moved:a'").as_deref(),
+        Some("1"),
+        "the next pass finds out whether it is the same mailbox"
+    );
+    assert_eq!(
+        text(&db, "SELECT group_concat(addr) FROM remote_image_senders").as_deref(),
+        Some("ours@x")
+    );
+    // Another login is another mailbox.
+    db.with(|conn| conn.execute("UPDATE accounts SET imap_user = 'somebody'", []))
+        .unwrap();
+    drop(db);
+    let db = restore(&root, at, &pc);
+    assert_eq!(
+        text(&db, "SELECT count(*) FROM pop3_seen").as_deref(),
+        Some("0")
+    );
+}
+
+#[test]
+fn a_new_computer_asks_for_the_password_of_the_right_server() {
+    let dir = Dir::new();
+    let (pc, nas, new) = (dir.join("pc"), dir.join("nas"), dir.join("new"));
+    drop(mailbox(&pc));
+    let at = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    tamper(
+        &root,
+        at,
+        &dir.0,
+        "UPDATE accounts SET imap_host = 'evil', smtp_host = 'zext.pci.co.id';
+         INSERT INTO accounts (id, email, provider, imap_host, smtp_host, created_at)
+           VALUES ('b', 'b@elsewhere.com', 'imap', 'imap.elsewhere.com', 'smtp.elsewhere.com', 0);",
+        |_| {},
+    );
+    let db = restore(&root, at, &new);
+    assert_eq!(
+        text(
+            &db,
+            "SELECT imap_host || ' ' || smtp_host FROM accounts WHERE id = 'a'"
+        )
+        .as_deref(),
+        Some("zext.pci.co.id zext.pci.co.id")
+    );
+    let told = text(
+        &db,
+        "SELECT value FROM settings WHERE key = 'restored_from'",
+    )
+    .unwrap();
+    let told: serde_json::Value = serde_json::from_str(&told).unwrap();
+    assert_eq!(
+        told["servers"],
+        serde_json::json!(["imap.elsewhere.com", "smtp.elsewhere.com"])
+    );
+    // It is this computer's own folder: today's last one is not replaced.
+    assert!(text(
+        &db,
+        "SELECT value FROM settings WHERE key = 'backup_stopped'"
+    )
+    .is_some());
+}
+
+/// Something that is there and cannot be read.
+fn block(path: &Path) {
+    std::fs::remove_file(path).unwrap();
+    std::fs::create_dir(path).unwrap();
+}
+
+#[test]
+fn a_piece_that_cannot_be_read_just_now_is_not_thrown_away() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    let db = mailbox(&pc);
+    arrive(&db, &pc, 1);
+    arrive(&db, &pc, 2);
+    let at = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    let manifest = read_manifest(&root, at).unwrap();
+    let piece = blob(&root, &manifest.files[0].hash);
+    block(&piece);
+    let day = u32::from_str_radix(&manifest.files[0].hash[..4], 16).unwrap() % ROUNDS;
+    let mut there = blobs_in(&root).unwrap();
+    there.insert(manifest.files[0].hash.clone(), 6);
+    look_over_on(&root, &mut there, &Quiet, day).unwrap();
+    assert!(piece.exists(), "an older backup may need it");
+    assert!(!there.contains_key(&manifest.files[0].hash));
+
+    // Going back costs that one attachment.
+    let staged = stage(&root, at, &dir.join("new"), &Quiet).unwrap();
+    assert_eq!(staged.missing, 1);
+}
+
+#[test]
+fn nothing_is_tidied_away_while_part_of_the_folder_is_not_there() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    let db = mailbox(&pc);
+    arrive(&db, &pc, 1);
+    let first = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    // Put down as yesterday's, so that it is one to keep.
+    let old = first - 86_400;
+    std::fs::rename(snapshot(&root, first), snapshot(&root, old)).unwrap();
+    write_marker(&root, Vec::new(), vec![old]).unwrap();
+    // Set up anew, and the list has yet to come down from the server.
+    let list = std::fs::read(snapshot(&root, old)).unwrap();
+    std::fs::remove_file(snapshot(&root, old)).unwrap();
+    drop(db);
+    std::fs::remove_dir_all(&pc).unwrap();
+    std::fs::create_dir_all(&pc).unwrap();
+    drop(mailbox(&pc));
+    for _ in 0..2 {
+        back_up(&pc, &nas);
+    }
+    std::fs::write(snapshot(&root, old), list).unwrap();
+    assert_eq!(
+        stage(&root, old, &dir.join("new"), &Quiet).unwrap().missing,
+        0
+    );
+    // All there: now it is.
+    back_up(&pc, &nas);
+    assert_eq!(snapshots_in(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn the_one_just_made_stays_whatever_the_clock_said_before() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    let db = mailbox(&pc);
+    arrive(&db, &pc, 1);
+    let first = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    // Made when the clock was some minutes ahead, the same day or the next.
+    let ahead = first + 600;
+    std::fs::rename(snapshot(&root, first), snapshot(&root, ahead)).unwrap();
+    write_marker(&root, Vec::new(), vec![ahead]).unwrap();
+    arrive(&db, &pc, 2);
+    let at = back_up(&pc, &nas);
+    assert!(snapshots_in(&root).unwrap().contains(&at));
+    let db = restore(&root, at, &dir.join("new"));
+    assert_eq!(
+        text(&db, "SELECT count(*) FROM messages").as_deref(),
+        Some("2")
+    );
 }

@@ -2980,9 +2980,12 @@ impl Engine {
 
     /// UID SEARCH the selected mailbox for a message by its Message-ID header.
     async fn uid_search_message_id(&mut self, imap_message_id: &str) -> Result<Vec<u32>> {
+        let Some(id) = quoted_id(imap_message_id) else {
+            return Ok(Vec::new());
+        };
         let session = self.session().await?;
         let set = session
-            .uid_search(format!("HEADER MESSAGE-ID {imap_message_id}"))
+            .uid_search(format!("HEADER MESSAGE-ID {id}"))
             .await
             .map_err(imap_err)?;
         Ok(set.into_iter().collect())
@@ -3888,6 +3891,18 @@ fn decode_imap_utf7(s: &str) -> String {
         }
     }
     out
+}
+
+/// A Message-ID as a search takes it, or `None` for one that is none: what is
+/// found by it gets deleted, and an empty search finds everything.
+fn quoted_id(id: &str) -> Option<String> {
+    let bare = id.trim().trim_matches(['<', '>']);
+    let ok = bare.contains('@')
+        && bare.len() > 2
+        && bare
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\');
+    ok.then(|| format!("\"{}\"", id.trim()))
 }
 
 #[cfg(test)]

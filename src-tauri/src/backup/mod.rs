@@ -108,6 +108,10 @@ struct Marker {
     computer: String,
     user: String,
     accounts: Vec<String>,
+    /// The backups there were after the last one. Should one be missing, the
+    /// folder is not all here (yet): a sync client may be at it.
+    #[serde(default)]
+    times: Vec<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -459,12 +463,22 @@ fn latest_time() -> i64 {
 }
 
 /// Remove the backups that are not to be kept, and the pieces none of the
-/// others is made of. Nothing is removed before all that is kept has been read.
-fn tidy(root: &Path) -> Result<()> {
-    let (times, ahead): (Vec<i64>, Vec<i64>) = snapshots_in(root)
-        .map_err(outside)?
-        .into_iter()
-        .partition(|at| *at <= latest_time());
+/// others is made of. Nothing is removed before all that is kept has been
+/// read, nor while some of `expected` are not there. The one just `made`
+/// stays, whatever the clock says of it.
+fn tidy(root: &Path, made: Option<i64>, expected: &[i64]) -> Result<()> {
+    let times = snapshots_in(root).map_err(outside)?;
+    // A listing that came back empty is a line that broke, not a folder
+    // without backups.
+    let all_here = expected.iter().chain(&made).all(|at| times.contains(at));
+    if !all_here || times.is_empty() {
+        return Err(SkimError::other(
+            "backup_incomplete",
+            "some of the backups are not in the folder (yet)",
+        ));
+    }
+    let (times, ahead): (Vec<i64>, Vec<i64>) =
+        times.into_iter().partition(|at| *at <= latest_time());
     let mut readable = Vec::new();
     let mut used = HashMap::new();
     let mut gone = Vec::new();
@@ -481,14 +495,24 @@ fn tidy(root: &Path) -> Result<()> {
             Err(e) => return Err(e),
         }
     }
-    let keep = to_keep(&readable);
+    let mut keep = to_keep(&readable);
+    if let Some(at) = made {
+        if !readable.contains(&at) {
+            return Err(damaged("the one just made cannot be read"));
+        }
+        keep.insert(at);
+    }
     gone.extend(readable.iter().filter(|at| !keep.contains(at)));
     // Made while the clock was ahead: only for as long as there is little else.
     if keep.len() < 7 {
         for at in ahead {
-            if let Ok(m) = read_manifest(root, at) {
-                let db = m.db.into_iter().map(|h| format!("{h}.z"));
-                used.insert(at, db.chain(m.files.into_iter().map(|f| f.hash)).collect());
+            match read_manifest(root, at) {
+                Ok(m) => {
+                    let db = m.db.into_iter().map(|h| format!("{h}.z"));
+                    used.insert(at, db.chain(m.files.into_iter().map(|f| f.hash)).collect());
+                }
+                Err(e) if e.code() == "backup_damaged" => gone.push(at),
+                Err(e) => return Err(e),
             }
         }
     } else {
@@ -527,7 +551,16 @@ fn sweep_parts(root: &Path) {
 /// mailbox still has them.
 fn look_over(root: &Path, there: &mut HashMap<String, u64>, watch: &dyn Watch) -> Result<()> {
     let day = (now() / 86_400).rem_euclid(i64::from(ROUNDS)) as u32;
-    let mut bad: Vec<String> = Vec::new();
+    look_over_on(root, there, watch, day)
+}
+
+fn look_over_on(
+    root: &Path,
+    there: &mut HashMap<String, u64>,
+    watch: &dyn Watch,
+    day: u32,
+) -> Result<()> {
+    let (mut bad, mut unread) = (Vec::new(), Vec::new());
     for (name, size) in there.iter() {
         let hash = name.strip_suffix(".z").unwrap_or(name);
         let todays =
@@ -556,12 +589,11 @@ fn look_over(root: &Path, there: &mut HashMap<String, u64>, watch: &dyn Watch) -
         match good {
             Ok(true) => {}
             Ok(false) => bad.push(name.clone()),
-            // Not to be read, by a scanner's leave or the disk's: as good as
-            // not there. But not because the drive is gone.
-            Err(e) if root.join(MARKER).exists() => {
-                crate::append_log("skim-backup.log", &format!("cannot read a piece: {e}"));
-                bad.push(name.clone());
-            }
+            // Not to be read now: held by a scanner, or kept on a server that
+            // cannot be reached. It may be as good as ever, and an older
+            // backup may need it: it stays, and is written again if this one
+            // does. But not because the drive is gone.
+            Err(_) if root.join(MARKER).exists() => unread.push(name.clone()),
             Err(e) => return Err(outside(e)),
         }
     }
@@ -571,8 +603,17 @@ fn look_over(root: &Path, there: &mut HashMap<String, u64>, watch: &dyn Watch) -
             &format!("{} pieces had gone bad, written again", bad.len()),
         );
     }
+    if !unread.is_empty() {
+        crate::append_log(
+            "skim-backup.log",
+            &format!("{} pieces could not be read back", unread.len()),
+        );
+    }
     for name in bad {
         let _ = std::fs::remove_file(blob(root, &name));
+        there.remove(&name);
+    }
+    for name in unread {
         there.remove(&name);
     }
     Ok(())
@@ -586,7 +627,14 @@ fn is_rubbish(e: &std::io::Error) -> bool {
 
 /// A copy of the database as it is this moment, without its search index. The
 /// app goes on reading and writing meanwhile.
-fn copy_database(data_dir: &Path, work: &Path) -> Result<PathBuf> {
+fn copy_database(data_dir: &Path, work: &Path, watch: &dyn Watch) -> Result<PathBuf> {
+    let go_on = || {
+        if watch.stopped() {
+            Err(stopped())
+        } else {
+            Ok(())
+        }
+    };
     let from =
         Connection::open_with_flags(data_dir.join("skim.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     from.busy_timeout(std::time::Duration::from_secs(30))?;
@@ -606,11 +654,13 @@ fn copy_database(data_dir: &Path, work: &Path) -> Result<PathBuf> {
         std::time::Duration::from_millis(50),
         None,
     )?;
+    go_on()?;
     // What is deleted is written over with zeros, which are the same every day.
     to.execute_batch(
         "PRAGMA journal_mode = OFF; PRAGMA secure_delete = ON;
          INSERT INTO messages_fts(messages_fts) VALUES('delete-all');",
     )?;
+    go_on()?;
     // A damaged mailbox must not push out the good ones. (Only now: damage to
     // the index alone is none to the mail.)
     let check: String = to.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
@@ -621,6 +671,7 @@ fn copy_database(data_dir: &Path, work: &Path) -> Result<PathBuf> {
         ));
     }
     drop(to);
+    go_on()?;
     blank_free_pages(&path).map_err(inside)?;
     Ok(path)
 }
@@ -689,6 +740,7 @@ fn files_under(
     data_dir: &Path,
     dir: &str,
     out: &mut Vec<(String, u64, i64)>,
+    unread: &mut Vec<String>,
 ) -> std::io::Result<()> {
     let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
     let entries = match patiently(10, || std::fs::read_dir(data_dir.join(dir))) {
@@ -709,7 +761,10 @@ fn files_under(
         };
         let path = format!("{dir}/{name}");
         if meta.is_dir() {
-            files_under(data_dir, &path, out)?;
+            // One message's folder is not worth all the others.
+            if files_under(data_dir, &path, out, unread).is_err() {
+                unread.push(format!("{path}/"));
+            }
         } else if meta.is_file() {
             out.push((path, meta.len(), modified(&meta)));
         }
@@ -730,8 +785,13 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
     .map_err(outside)
 }
 
-fn write_marker(root: &Path, accounts: Vec<String>) -> Result<()> {
+fn read_marker(root: &Path) -> Option<Marker> {
+    serde_json::from_slice(&std::fs::read(root.join(MARKER)).ok()?).ok()
+}
+
+fn write_marker(root: &Path, accounts: Vec<String>, times: Vec<i64>) -> Result<()> {
     let marker = Marker {
+        times,
         format: FORMAT,
         computer: std::env::var("COMPUTERNAME").unwrap_or_default(),
         user: std::env::var("USERNAME").unwrap_or_default(),
@@ -750,7 +810,7 @@ pub fn begin(picked: &Path) -> Result<()> {
     std::fs::create_dir_all(root.join(SNAPSHOTS)).map_err(outside)?;
     std::fs::create_dir_all(root.join(BLOBS)).map_err(outside)?;
     if !root.join(MARKER).exists() {
-        write_marker(&root, Vec::new())?;
+        write_marker(&root, Vec::new(), Vec::new())?;
     }
     Ok(())
 }
@@ -773,21 +833,33 @@ pub fn run(data_dir: &Path, picked: &Path, watch: &dyn Watch) -> Result<Done> {
     if result.as_ref().is_err_and(|e| e.code() == "backup_full") {
         // What today's would have been is of no use, and there may be older
         // ones to go.
-        let _ = tidy(&root);
+        let expected = read_marker(&root).map(|m| m.times).unwrap_or_default();
+        if tidy(&root, None, &expected).is_err() {
+            sweep_parts(&root);
+        }
     }
     result
 }
 
-fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
-    if crate::db::maintenance::disk_free(root).is_some_and(|free| free < SPARE) {
-        return Err(SkimError::other("backup_full", "the disk is nearly full"));
+/// That `more` bytes can be written, and the disk is not the fuller for it
+/// than anyone working on it can do with.
+fn room_for(root: &Path, more: u64) -> Result<()> {
+    match crate::db::maintenance::disk_free(root) {
+        Some(free) if free < more.saturating_add(SPARE) => {
+            Err(SkimError::other("backup_full", "the disk is nearly full"))
+        }
+        _ => Ok(()),
     }
+}
+
+fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
+    room_for(root, 0)?;
     std::fs::create_dir_all(root.join(SNAPSHOTS)).map_err(outside)?;
     std::fs::create_dir_all(root.join(BLOBS)).map_err(outside)?;
     let work = Scratch(data_dir.join(WORK));
     let _ = std::fs::remove_dir_all(&work.0);
     std::fs::create_dir_all(&work.0).map_err(inside)?;
-    let copy = copy_database(data_dir, &work.0)?;
+    let copy = copy_database(data_dir, &work.0, watch)?;
     let (schema, messages, accounts) = {
         let conn = Connection::open(&copy)?;
         let accounts = conn
@@ -800,9 +872,9 @@ fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
             accounts,
         )
     };
-    let mut files = Vec::new();
+    let (mut files, mut unread) = (Vec::new(), Vec::new());
     for dir in FILES {
-        files_under(data_dir, dir, &mut files).map_err(inside)?;
+        files_under(data_dir, dir, &mut files, &mut unread).map_err(inside)?;
     }
 
     let db_size = std::fs::metadata(&copy).map_err(inside)?.len();
@@ -819,10 +891,41 @@ fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
         .map(|m| m.files.into_iter().map(|f| (f.path.clone(), f)).collect())
         .unwrap_or_default();
 
+    // Not to begin what the disk has no room for: it would be full, and then
+    // empty again, every day. (Of the database, packed, about a third.)
+    let new: u64 = files
+        .iter()
+        .filter(|(path, size, _)| known.get(path).is_none_or(|k| k.size != *size))
+        .map(|f| f.1)
+        .sum();
+    room_for(
+        root,
+        if known.is_empty() && times.is_empty() {
+            new + db_size / 3
+        } else {
+            new
+        },
+    )?;
+
     // The files first: the number of a message that is deleted for good goes
     // to another one, whose file would be taken for its.
     let mut missing = 0;
     let mut parts = Vec::with_capacity(files.len());
+    // Of a folder that cannot be read, what the last backup had of it.
+    for dir in &unread {
+        let before = known
+            .values()
+            .filter(|k| k.path.starts_with(dir) && there.get(&k.hash) == Some(&k.size))
+            .filter(|k| !files.iter().any(|f| f.0 == k.path));
+        let had = parts.len();
+        parts.extend(before.map(|k| FilePart {
+            path: k.path.clone(),
+            size: k.size,
+            modified: k.modified,
+            hash: k.hash.clone(),
+        }));
+        missing += usize::from(parts.len() == had);
+    }
     for (path, size, modified) in files {
         if watch.stopped() {
             return Err(stopped());
@@ -832,15 +935,15 @@ fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
             .get(&path)
             .filter(|k| there.get(&k.hash) == Some(&k.size));
         let part = match before {
-            Some(k) if k.size == size && k.modified == modified => Some(k.hash.clone()),
+            Some(k) if k.size == size && k.modified == modified => Some((k.hash.clone(), size)),
             _ => match put_file(&data_dir.join(&path), root, &mut there)? {
-                Put::There(hash) => Some(hash),
+                Put::There(hash, size) => Some((hash, size)),
                 Put::Gone => continue,
                 Put::Not => None,
             },
         };
         match (part, before) {
-            (Some(hash), _) => parts.push(FilePart {
+            (Some((hash, size)), _) => parts.push(FilePart {
                 path,
                 size,
                 modified,
@@ -876,6 +979,10 @@ fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
         let hash = hex(&Sha256::digest(&block));
         let name = format!("{hash}.z");
         if let Entry::Vacant(place) = there.entry(name) {
+            // Others write to the disk as well.
+            if blocks.len() % 64 == 0 {
+                room_for(root, 0)?;
+            }
             put_block(root, place.key(), &block).map_err(outside)?;
             place.insert(1);
         }
@@ -886,11 +993,18 @@ fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
     drop(from);
 
     // Whose it is, and then the list that makes it a backup.
-    write_marker(root, accounts)?;
     let mut at = now();
     while times.contains(&at) {
         at += 1;
     }
+    // What should be there beside it. One that never turns up is waited for
+    // two months.
+    let expected: Vec<i64> = read_marker(root)
+        .map(|m| m.times)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| *t > now() - 60 * 86_400 && *t <= latest_time())
+        .collect();
     let manifest = Manifest {
         format: FORMAT,
         app: env!("CARGO_PKG_VERSION").into(),
@@ -916,17 +1030,26 @@ fn fill(data_dir: &Path, root: &Path, watch: &dyn Watch) -> Result<Done> {
             &format!("backed up without {missing} files that cannot be read"),
         );
     }
-    if let Err(e) = tidy(root) {
-        crate::append_log(
-            "skim-backup.log",
-            &format!("cannot remove old backups: {e}"),
-        );
-    }
+    let left = match tidy(root, Some(at), &expected) {
+        Ok(()) => snapshots_in(root).map_err(outside)?,
+        Err(e) => {
+            crate::append_log(
+                "skim-backup.log",
+                &format!("cannot remove old backups: {e}"),
+            );
+            let mut times = expected;
+            times.push(at);
+            times
+        }
+    };
+    write_marker(root, accounts, left)?;
     Ok(Done { at, missing })
 }
 
 enum Put {
-    There(String),
+    /// Its hash, and how long it was when it was read: it may have been
+    /// written still when it was listed.
+    There(String, u64),
     /// Deleted meanwhile.
     Gone,
     /// It cannot be read, or the destination will not have it.
@@ -943,6 +1066,7 @@ fn put_file(path: &Path, root: &Path, there: &mut HashMap<String, u64>) -> Resul
         Err(_) => return Ok(Put::Not),
     };
     if there.get(&hash) != Some(&size) {
+        room_for(root, size)?;
         let Ok(mut from) = std::fs::File::open(path) else {
             return Ok(Put::Not);
         };
@@ -963,7 +1087,7 @@ fn put_file(path: &Path, root: &Path, there: &mut HashMap<String, u64>) -> Resul
             Err(e) => return Err(outside(e)),
         }
     }
-    Ok(Put::There(hash))
+    Ok(Put::There(hash, size))
 }
 
 /// Whether two folders are on one disk, in two partitions or the same: if it

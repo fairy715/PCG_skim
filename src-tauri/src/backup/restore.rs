@@ -11,7 +11,8 @@
 
 use super::*;
 use crate::db::bodies::BRING_BACK;
-use crate::db::queries;
+use crate::db::models::Account;
+use crate::db::{accounts, queries};
 use crate::mail::sent::FILE_SENT;
 use rusqlite::{params, OptionalExtension};
 use std::path::Component;
@@ -40,7 +41,7 @@ pub struct Found {
 /// one up to two levels above it.
 pub fn find(picked: &Path) -> Result<Vec<Found>> {
     fn here(dir: &Path) -> Option<Found> {
-        let m: Marker = serde_json::from_slice(&std::fs::read(dir.join(MARKER)).ok()?).ok()?;
+        let m = read_marker(dir)?;
         let times = snapshots_in(dir).ok()?;
         (!times.is_empty()).then(|| Found {
             path: dir.to_string_lossy().into_owned(),
@@ -156,7 +157,14 @@ fn gather(
             return Err(stopped());
         }
         let file = match patiently(10, || std::fs::File::open(blob(root, &format!("{hash}.z")))) {
-            Err(e) if is_gone(&e) => return Err(damaged("a piece of the mailbox is missing")),
+            // Not the same as damaged: a folder that is kept in step with a
+            // server may have yet to get it.
+            Err(e) if is_gone(&e) => {
+                return Err(SkimError::other(
+                    "backup_incomplete",
+                    "a piece of the mailbox is not there",
+                ))
+            }
             file => file.map_err(outside)?,
         };
         let block = inflate(std::io::BufReader::new(file)).map_err(|e| {
@@ -197,23 +205,23 @@ fn gather(
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir).map_err(inside)?;
         }
-        // One attachment less is better than no mailbox.
-        match patiently(10, || std::fs::File::open(blob(root, &part.hash))) {
-            Ok(from) => {
-                let mut file = std::fs::File::create(&to).map_err(inside)?;
-                let hash = copy(from.take(part.size), &mut file)?;
-                drop(file);
-                if hash != part.hash {
-                    let _ = std::fs::remove_file(&to);
-                    result.missing += 1;
-                } else if part.path.starts_with("attachments/") {
-                    // The mark Windows warns by is no part of a file's
-                    // contents, and did not come along.
-                    crate::mail::attachment_files::mark_from_internet(&to);
-                }
+        // One attachment less is better than no mailbox: one that is not
+        // there, cannot be read, or that a virus scanner takes away.
+        let whole = match patiently(10, || std::fs::File::open(blob(root, &part.hash))) {
+            Ok(from) => copy(from.take(part.size), &to)?,
+            Err(_) => None,
+        };
+        if whole.as_ref() == Some(&part.hash) {
+            if part.path.starts_with("attachments/") {
+                // The mark Windows warns by is no part of a file's contents,
+                // and did not come along.
+                crate::mail::attachment_files::mark_from_internet(&to);
             }
-            Err(e) if is_gone(&e) => result.missing += 1,
-            Err(e) => return Err(outside(e)),
+        } else if std::fs::metadata(root.join(MARKER)).is_err() {
+            return Err(SkimError::other("backup_gone", "the folder is gone"));
+        } else {
+            let _ = std::fs::remove_file(&to);
+            result.missing += 1;
         }
         done += part.size;
         watch.at(done, total);
@@ -224,17 +232,33 @@ fn gather(
     Ok(result)
 }
 
-/// `std::io::copy`, knowing which side went wrong, and what was copied.
-fn copy(mut from: impl Read, to: &mut impl Write) -> Result<String> {
+/// Write what is read from `from` to a file of its own, and say what it was.
+/// `None` where either would not go; an error only for want of room.
+fn copy(mut from: impl Read, to: &Path) -> Result<Option<String>> {
+    let full = |e: std::io::Error| {
+        if crate::mail::sent::is_full(&e) {
+            Err(inside(e))
+        } else {
+            Ok(None)
+        }
+    };
+    let mut file = match std::fs::File::create(to) {
+        Ok(file) => file,
+        Err(e) => return full(e),
+    };
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 128 * 1024];
     loop {
-        let n = from.read(&mut buf).map_err(outside)?;
+        let Ok(n) = from.read(&mut buf) else {
+            return Ok(None);
+        };
         if n == 0 {
-            return Ok(hex(&hasher.finalize()));
+            return Ok(Some(hex(&hasher.finalize())));
         }
         hasher.update(&buf[..n]);
-        to.write_all(&buf[..n]).map_err(inside)?;
+        if let Err(e) = file.write_all(&buf[..n]) {
+            return full(e);
+        }
     }
 }
 
@@ -253,19 +277,10 @@ const OURS: [&str; 6] = [
 #[derive(Default)]
 struct Here {
     accounts: Vec<Account>,
-    directories: Vec<(String, String, i64, String, i64)>,
     settings: HashMap<String, String>,
-}
-struct Account {
-    id: String,
-    provider: String,
-    auth_kind: String,
-    imap_host: String,
-    imap_port: i64,
-    imap_user: Option<String>,
-    smtp_host: String,
-    smtp_port: i64,
-    smtp_security: String,
+    directories: Vec<(String, String, i64, String, i64)>,
+    keep_days: Vec<(String, i64)>,
+    image_senders: Vec<(String, i64)>,
 }
 
 impl Here {
@@ -276,46 +291,38 @@ impl Here {
         }
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
-        let accounts = conn
-            .prepare(
-                "SELECT id, provider, auth_kind, imap_host, imap_port, imap_user,
-                        smtp_host, smtp_port, smtp_security FROM accounts",
-            )?
-            .query_map([], |r| {
-                Ok(Account {
-                    id: r.get(0)?,
-                    provider: r.get(1)?,
-                    auth_kind: r.get(2)?,
-                    imap_host: r.get(3)?,
-                    imap_port: r.get(4)?,
-                    imap_user: r.get(5)?,
-                    smtp_host: r.get(6)?,
-                    smtp_port: r.get(7)?,
-                    smtp_security: r.get(8)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let has = conn
-            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'directory_settings'")?
-            .exists([])?;
-        let directories = if has {
-            conn.prepare("SELECT account_id, host, port, bind_user, off FROM directory_settings")?
+        let has = |table: &str| {
+            conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+                .exists([table])
+        };
+        let mut here = Self {
+            accounts: accounts::list(&conn)?,
+            settings: conn
+                .prepare("SELECT key, value FROM settings")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?,
+            image_senders: conn
+                .prepare("SELECT addr, allowed_at FROM remote_image_senders")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?,
+            ..Self::default()
+        };
+        // These come with the first account that needs them.
+        if has("directory_settings")? {
+            here.directories = conn
+                .prepare("SELECT account_id, host, port, bind_user, off FROM directory_settings")?
                 .query_map([], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })?
-                .collect::<rusqlite::Result<_>>()?
-        } else {
-            Vec::new()
-        };
-        let settings = conn
-            .prepare("SELECT key, value FROM settings")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(Self {
-            accounts,
-            directories,
-            settings,
-        })
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        if has("pop3_options")? {
+            here.keep_days = conn
+                .prepare("SELECT account_id, keep_days FROM pop3_options")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
+        Ok(here)
     }
 }
 
@@ -329,18 +336,24 @@ fn bring_up(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// What in a database does things by itself.
-fn doings(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
-    conn.prepare(
-        "SELECT name, sql FROM sqlite_master
-         WHERE type IN ('trigger', 'view')
-            OR (type = 'table' AND sql LIKE 'CREATE VIRTUAL%') ORDER BY name",
-    )?
-    .query_map([], |r| {
-        let sql: Option<String> = r.get(1)?;
-        Ok((r.get(0)?, sql.unwrap_or_default()))
-    })?
-    .collect()
+/// Everything in a database that is not a plain table or index: what does
+/// things by itself. SQLite is not particular about how the kind is written,
+/// so whatever is not written as the app writes it counts as well.
+fn doings(conn: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let all: Vec<(String, String, String)> = conn
+        .prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_master ORDER BY name, type")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(all
+        .into_iter()
+        .filter(|(kind, _, sql)| {
+            let sql = sql.to_ascii_lowercase();
+            let plain = kind == "table" || kind == "index";
+            // `ON CONFLICT IGNORE` in a table lets a change come to nothing
+            // without a word. None of the app's has it.
+            !plain || sql.contains("virtual") || sql.contains("conflict")
+        })
+        .collect())
 }
 
 /// Make the database of a backup fit to go on from, here and now. Returns the
@@ -366,9 +379,10 @@ fn settle(
 
     let here = Here::of(data_dir)?;
     let tx = conn.transaction()?;
-    let strangers = keep_ours(&tx, &here)?;
-    keep_paths(&tx, &manifest.data_dir, data_dir)?;
-    quiet_queue(&tx, staged)?;
+    let strangers = keep_ours(&tx, &here).map_err(damaged)?;
+    plain_payloads(&tx).map_err(damaged)?;
+    keep_paths(&tx, &manifest.data_dir, data_dir).map_err(damaged)?;
+    quiet_queue(&tx, staged).map_err(damaged)?;
 
     for key in KEYS.iter().chain(&["update_relaunch", "update_installed"]) {
         tx.execute("DELETE FROM settings WHERE key = ?1", [key])?;
@@ -376,6 +390,7 @@ fn settle(
     // Where this computer backs up to, if it does. On a new one, where the
     // backup was found.
     let new = here.accounts.is_empty();
+    let same = root.file_name() == folder_in(Path::new("")).file_name();
     let to = here.settings.get(DIR_KEY).cloned().or_else(|| {
         let picked = root.parent().filter(|_| new)?;
         begin(picked).ok()?;
@@ -384,7 +399,7 @@ fn settle(
     if let Some(dir) = to {
         queries::set_setting(&tx, DIR_KEY, &dir)?;
         queries::set_setting(&tx, SINCE_KEY, &now().to_string())?;
-        if !new {
+        if !new || same {
             // Today's last one is the way back from this, and the next of the
             // same day would take its place.
             queries::set_setting(&tx, STOPPED_KEY, &now().to_string())?;
@@ -392,11 +407,14 @@ fn settle(
     }
     let told = serde_json::json!({
         "at": manifest.at,
-        "same": root.file_name() == folder_in(Path::new("")).file_name(),
+        "same": same,
         "missing": missing,
+        "servers": unknown_servers(&tx, &strangers)?,
     });
     queries::set_setting(&tx, RESTORED_KEY, &told.to_string())?;
     crate::db::fts::index_anew(&tx)?;
+    // It reads as it has to for the app to start with it.
+    check(&tx, &here).map_err(damaged)?;
     tx.commit()?;
     Ok(strangers)
 }
@@ -404,43 +422,64 @@ fn settle(
 /// Servers and switches as they are on this computer. The password goes to
 /// the server an account names, without a question.
 fn keep_ours(tx: &Connection, here: &Here) -> rusqlite::Result<Vec<String>> {
-    let theirs: Vec<String> = tx
-        .prepare("SELECT id FROM accounts")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
     let mut strangers = Vec::new();
-    for id in theirs {
-        let Some(a) = here.accounts.iter().find(|a| a.id == id) else {
-            strangers.push(id);
+    for theirs in accounts::list(tx)? {
+        let id = &theirs.id;
+        let Some(ours) = here.accounts.iter().find(|a| a.id == *id) else {
+            // A company address has the company's servers, whatever it says.
+            if let Some(known) = crate::company::mail_preset(&theirs.email) {
+                if !crate::company::is_mail_server(&theirs.email, &theirs.imap_host)
+                    || !crate::company::is_mail_server(&theirs.email, &theirs.smtp_host)
+                {
+                    tx.execute(
+                        "UPDATE accounts SET imap_host = ?2, imap_port = ?3, smtp_host = ?4,
+                                smtp_port = ?5, smtp_security = ?6 WHERE id = ?1",
+                        params![
+                            id,
+                            known.imap_host,
+                            known.imap_port,
+                            known.smtp_host,
+                            known.smtp_port,
+                            known.smtp_security
+                        ],
+                    )?;
+                }
+            }
+            strangers.push(id.clone());
             continue;
         };
         tx.execute(
-            "UPDATE accounts SET provider = ?2, auth_kind = ?3, imap_host = ?4, imap_port = ?5,
-                    imap_user = ?6, smtp_host = ?7, smtp_port = ?8, smtp_security = ?9
-             WHERE id = ?1",
-            params![
-                a.id,
-                a.provider,
-                a.auth_kind,
-                a.imap_host,
-                a.imap_port,
-                a.imap_user,
-                a.smtp_host,
-                a.smtp_port,
-                a.smtp_security
-            ],
+            "UPDATE accounts SET email = ?2, provider = ?3, auth_kind = ?4 WHERE id = ?1",
+            params![id, ours.email, ours.provider, ours.auth_kind],
         )?;
-        tx.execute(
-            "DELETE FROM directory_settings WHERE account_id = ?1",
-            [&id],
-        )?;
-        for d in here.directories.iter().filter(|d| d.0 == id) {
+        // With what goes along with a move to another server.
+        accounts::update_servers(tx, ours)?;
+        tx.execute("DELETE FROM directory_settings WHERE account_id = ?1", [id])?;
+        for d in here.directories.iter().filter(|d| d.0 == *id) {
             tx.execute(
                 "INSERT INTO directory_settings (account_id, host, port, bind_user, off)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![d.0, d.1, d.2, d.3, d.4],
             )?;
         }
+        // How long mail stays on the server is what was chosen last.
+        tx.execute("DELETE FROM pop3_options WHERE account_id = ?1", [id])?;
+        for (_, days) in here.keep_days.iter().filter(|d| d.0 == *id) {
+            tx.execute(
+                "INSERT INTO pop3_options (account_id, keep_days) VALUES (?1, ?2)",
+                params![id, days],
+            )?;
+        }
+    }
+    // And is counted from now: nothing goes from the server because of an old
+    // date in the backup.
+    tx.execute("UPDATE pop3_seen SET seen_at = unixepoch()", [])?;
+    tx.execute("DELETE FROM remote_image_senders", [])?;
+    for (addr, at) in &here.image_senders {
+        tx.execute(
+            "INSERT OR REPLACE INTO remote_image_senders (addr, allowed_at) VALUES (?1, ?2)",
+            params![addr, at],
+        )?;
     }
     for key in OURS {
         match here.settings.get(key) {
@@ -462,6 +501,95 @@ fn keep_ours(tx: &Connection, here: &Here) -> rusqlite::Result<Vec<String>> {
         }
     }
     Ok(strangers)
+}
+
+/// The servers of accounts this computer does not know, and nobody can tell
+/// for right: to be shown before a password is typed.
+fn unknown_servers(tx: &Connection, strangers: &[String]) -> rusqlite::Result<Vec<String>> {
+    let mut servers: Vec<String> = accounts::list(tx)?
+        .into_iter()
+        .filter(|a| strangers.contains(&a.id) && a.provider != crate::mail::local_store::ARCHIVE)
+        .filter(|a| crate::company::mail_preset(&a.email).is_none())
+        .flat_map(|a| [a.imap_host, a.smtp_host])
+        .filter(|host| !host.is_empty())
+        .collect();
+    servers.sort();
+    servers.dedup();
+    Ok(servers)
+}
+
+/// That what was written is there, and that the app can read what it reads
+/// first at every start.
+fn check(tx: &Connection, here: &Here) -> Result<()> {
+    let wrong = || SkimError::other("backup_damaged", "a change to it did not take");
+    let now = accounts::list(tx)?;
+    for ours in &here.accounts {
+        let same = |a: &&Account| {
+            (
+                &a.email,
+                &a.provider,
+                &a.auth_kind,
+                &a.imap_host,
+                a.imap_port,
+            ) == (
+                &ours.email,
+                &ours.provider,
+                &ours.auth_kind,
+                &ours.imap_host,
+                ours.imap_port,
+            ) && (&a.imap_user, &a.smtp_host, a.smtp_port, &a.smtp_security)
+                == (
+                    &ours.imap_user,
+                    &ours.smtp_host,
+                    ours.smtp_port,
+                    &ours.smtp_security,
+                )
+        };
+        if now.iter().filter(|a| a.id == ours.id).any(|a| !same(&a)) {
+            return Err(wrong());
+        }
+    }
+    for account in &now {
+        queries::list_folders(tx, &account.id)?;
+    }
+    for key in OURS {
+        if queries::get_setting(tx, key)?.as_ref() != here.settings.get(key) {
+            return Err(wrong());
+        }
+    }
+    let waiting: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM pending_ops WHERE state = 'pending' AND kind NOT IN ('send', ?1, ?2)",
+        [FILE_SENT, BRING_BACK],
+        |r| r.get(0),
+    )?;
+    if waiting > 0 {
+        return Err(wrong());
+    }
+    crate::db::drafts::unsent(tx)?;
+    Ok(())
+}
+
+/// Every payload written anew as this app reads it. Of a name that is there
+/// twice, the database takes the first and the app the last: what is looked
+/// at here must be what is done later.
+fn plain_payloads(tx: &Connection) -> rusqlite::Result<()> {
+    let ops: Vec<(i64, String)> = tx
+        .prepare("SELECT id, payload FROM pending_ops")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, payload) in ops {
+        let plain = serde_json::from_str::<serde_json::Value>(&payload)
+            .ok()
+            .filter(serde_json::Value::is_object);
+        match plain {
+            Some(plain) => tx.execute(
+                "UPDATE pending_ops SET payload = ?2 WHERE id = ?1",
+                params![id, plain.to_string()],
+            )?,
+            None => tx.execute("DELETE FROM pending_ops WHERE id = ?1", [id])?,
+        };
+    }
+    Ok(())
 }
 
 /// The place on this computer of a file the database of a backup speaks of.
@@ -488,10 +616,7 @@ fn keep_paths(tx: &Connection, old: &str, data_dir: &Path) -> rusqlite::Result<(
         update.execute(params![id, place(&path, old, data_dir)])?;
     }
     let copies: Vec<(i64, Option<String>)> = tx
-        .prepare(
-            "SELECT id, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.path') END
-             FROM pending_ops WHERE kind = ?1",
-        )?
+        .prepare("SELECT id, json_extract(payload, '$.path') FROM pending_ops WHERE kind = ?1")?
         .query_map([FILE_SENT], |r| Ok((r.get(0)?, r.get(1).ok())))?
         .collect::<rusqlite::Result<_>>()?;
     for (id, path) in copies {
@@ -515,23 +640,23 @@ fn keep_paths(tx: &Connection, old: &str, data_dir: &Path) -> rusqlite::Result<(
 fn quiet_queue(tx: &Connection, staged: &Path) -> rusqlite::Result<()> {
     // A letter that waited to go out may have gone out. Only the user can
     // tell, and sends it — but for one whose copy says that it has: that is
-    // filed, and not sent.
+    // filed, and not sent. A draft that waited to be saved may have been
+    // written on since: saved now, it would take the place of the later one.
     let letters: Vec<(i64, Option<String>)> = tx
         .prepare(
-            "SELECT id, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.messageId') END
-             FROM pending_ops WHERE kind = 'send' AND state = 'pending'",
+            "SELECT id, CASE kind WHEN 'send' THEN json_extract(payload, '$.messageId') END
+             FROM pending_ops WHERE kind IN ('send', 'save_draft') AND state = 'pending'",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1).ok())))?
         .collect::<rusqlite::Result<_>>()?;
     for (id, message) in letters {
         if message.is_some_and(|m| crate::mail::sent::is_out(staged, &m)) {
+            tx.execute("UPDATE pending_ops SET not_before = 0 WHERE id = ?1", [id])?;
             continue;
         }
         tx.execute(
             "UPDATE pending_ops SET state = 'failed',
-                 payload = CASE WHEN json_valid(payload)
-                                THEN json_set(payload, '$.error', 'held:restored')
-                                ELSE payload END
+                 payload = json_set(payload, '$.error', 'held:restored')
              WHERE id = ?1",
             [id],
         )?;
@@ -548,15 +673,21 @@ fn quiet_queue(tx: &Connection, staged: &Path) -> rusqlite::Result<()> {
     tx.execute(
         "DELETE FROM invite_rsvps WHERE (account_id, event_uid) IN
            (SELECT account_id, json_extract(payload, '$.eventUid') FROM pending_ops
-            WHERE kind = 'rsvp' AND state = 'pending' AND json_valid(payload))",
+            WHERE kind = 'rsvp' AND state = 'pending')",
         [],
     )?;
     tx.execute(
         "UPDATE receipt_requests SET state = 0 WHERE message_pk IN
            (SELECT m.id FROM messages m JOIN pending_ops o ON o.account_id = m.account_id
-            WHERE o.kind = 'receipt' AND o.state = 'pending' AND json_valid(o.payload)
+            WHERE o.kind = 'receipt' AND o.state = 'pending'
               AND m.message_id = json_extract(o.payload, '$.originalMessageId'))",
         [],
+    )?;
+    // The draft a letter was sent from may stay on the server: nothing is
+    // deleted there on the word of a backup.
+    tx.execute(
+        "UPDATE pending_ops SET payload = json_remove(payload, '$.serverDraft') WHERE kind = ?1",
+        [FILE_SENT],
     )?;
     tx.execute(
         "DELETE FROM pending_ops WHERE kind NOT IN ('send', 'save_draft', ?1, ?2)",
@@ -693,12 +824,12 @@ pub fn forget(data_dir: &Path, then: i64) {
     }
 }
 
-/// The accounts' letters that wait to go out: a restore would leave them
-/// behind in the mailbox that is set aside.
+/// The accounts' letters that wait to go out, or for their place in Sent: a
+/// restore would leave them behind in the mailbox that is set aside.
 pub fn letters_waiting(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(conn
         .query_row(
-            "SELECT 1 FROM pending_ops WHERE kind IN ('send', 'rsvp', 'receipt')
+            "SELECT 1 FROM pending_ops WHERE kind IN ('send', 'rsvp', 'receipt', 'file_sent')
                AND state = 'pending' LIMIT 1",
             [],
             |_| Ok(()),

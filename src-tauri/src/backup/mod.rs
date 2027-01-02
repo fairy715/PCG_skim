@@ -746,7 +746,8 @@ fn blank_free_pages(path: &Path) -> std::io::Result<()> {
         file.seek(place(trunk))?;
         file.read_exact(&mut buf)?;
         let count = (number(&buf[4..]) as usize).min(page / 4 - 2);
-        for leaf in buf[8..8 + count * 4].chunks_exact(4).map(number) {
+        for leaf in buf[8..8 + count * 4].as_chunks::<4>().0 {
+            let leaf = u32::from_be_bytes(*leaf);
             if leaf > 1 && u64::from(leaf) <= pages {
                 file.seek(place(leaf))?;
                 file.write_all(&zeros)?;

@@ -10,6 +10,7 @@ import App from "./App.svelte";
 import ComposeRoot from "./ComposeRoot.svelte";
 import MessageRoot from "./MessageRoot.svelte";
 import { reportError } from "./lib/api";
+import { followSettings } from "./lib/follow-settings";
 
 // A windowed release build has no stderr and no devtools, so a script error or
 // a rejected promise with no handler leaves nothing behind at all — the app
@@ -29,6 +30,8 @@ document.addEventListener("contextmenu", (e) => {
     (el instanceof HTMLElement && el.isContentEditable);
   if (!editable) e.preventDefault();
 });
+
+void followSettings().catch(() => {});
 
 const composeMatch = window.location.hash.match(/^#\/compose\/(\d+)$/);
 const chatMatch = window.location.hash.match(/^#\/chat\/(\d+)$/);

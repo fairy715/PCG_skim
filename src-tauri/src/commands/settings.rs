@@ -3,7 +3,7 @@ use crate::error::{Result, SkimError};
 use crate::state::AppState;
 use serde::Serialize;
 use std::collections::HashMap;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Keys the frontend may read/write. Everything else lives in Rust only.
 const ALLOWED: &[&str] = &[
@@ -67,7 +67,7 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, 
 
 #[tauri::command]
 pub async fn set_setting(
-    app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     key: String,
     value: String,
@@ -78,7 +78,9 @@ pub async fn set_setting(
             format!("unknown setting: {key}"),
         ));
     }
-    let locale = (key == "locale").then(|| value.clone());
+    // How everything looks: the other windows follow (`follow-settings.ts`).
+    let shown =
+        matches!(key.as_str(), "locale" | "theme" | "zoom").then(|| (key.clone(), value.clone()));
     state
         .db
         .call(move |conn| {
@@ -94,8 +96,14 @@ pub async fn set_setting(
             queries::set_setting(conn, &key, &value).map(Ok)
         })
         .await??;
-    if let Some(locale) = locale {
-        crate::relabel_tray(&app, &locale);
+    if let Some((key, value)) = shown {
+        if key == "locale" {
+            crate::relabel_tray(window.app_handle(), &value);
+        }
+        let _ = window.app_handle().emit(
+            "setting:changed",
+            serde_json::json!({ "from": window.label(), "key": key, "value": value }),
+        );
     }
     Ok(())
 }

@@ -26,6 +26,8 @@ struct Refused {
 pub enum Way {
     In,
     Out,
+    /// To look up colleagues: mostly the password of the Windows account.
+    Directory,
 }
 
 fn refused() -> &'static Mutex<HashMap<(String, Way), Refused>> {
@@ -40,10 +42,10 @@ pub fn may_try(account_id: &str, way: Way) -> Result<()> {
     };
     match all.get(&(account_id.to_string(), way)) {
         Some(r) if r.times >= REFUSALS && r.last.elapsed() < PATIENCE => {
-            let code = if way == Way::In {
-                "auth"
-            } else {
-                "send_sign_in"
+            let code = match way {
+                Way::In => "auth",
+                Way::Out => "send_sign_in",
+                Way::Directory => "directory_auth",
             };
             Err(SkimError::other(code, r.message.clone()))
         }
@@ -62,7 +64,12 @@ pub fn noted<T>(account_id: &str, way: Way, result: Result<T>) -> Result<T> {
         Ok(_) => {
             all.remove(&key);
         }
-        Err(e) if matches!(e.code(), "auth" | "send_sign_in" | "oauth_expired") => {
+        Err(e)
+            if matches!(
+                e.code(),
+                "auth" | "send_sign_in" | "oauth_expired" | "directory_auth"
+            ) =>
+        {
             let entry = all.entry(key).or_insert(Refused {
                 times: 0,
                 last: Instant::now(),
@@ -147,6 +154,14 @@ mod tests {
             let _ = noted(a, Way::Out, no("send_sign_in"));
         }
         assert_eq!(may_try(a, Way::Out).unwrap_err().code(), "send_sign_in");
+        for _ in 0..2 {
+            assert!(may_try(a, Way::Directory).is_ok());
+            let _ = noted(a, Way::Directory, no("directory_auth"));
+        }
+        assert_eq!(
+            may_try(a, Way::Directory).unwrap_err().code(),
+            "directory_auth"
+        );
         // After a while it is tried once, and again left alone.
         let key = (a.to_string(), Way::In);
         refused().lock().unwrap().get_mut(&key).unwrap().last -= PATIENCE;

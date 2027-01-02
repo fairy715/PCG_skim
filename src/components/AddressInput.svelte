@@ -154,7 +154,7 @@
   ></textarea>
   {#if open}
     <div class="suggest">
-      {#each items as s, i (s.addr)}
+      {#each items as s, i (`${i} ${s.addr}`)}
         <button
           class="item"
           class:active={i === active}

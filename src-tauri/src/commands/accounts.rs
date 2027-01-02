@@ -178,6 +178,8 @@ pub async fn add_account(
     mut input: AddAccountInput,
     password: String,
 ) -> Result<Account> {
+    // Instead of a sign-in in the browser, if one is still waited for.
+    oauth::take_over();
     let creds = imap_client::Credentials::Password(password.clone());
     let imap_user = input
         .imap_user
@@ -193,6 +195,8 @@ pub async fn add_account(
             Ok(mut session) => {
                 session.quit().await;
             }
+            // (Out of reach is not refused.)
+            Err(refused) if refused.code() != "auth" => return Err(refused),
             Err(refused) => {
                 // A company can have a second server for the colleagues the
                 // first one does not take (PCI: `zext`, then `zint`). The
@@ -657,15 +661,17 @@ pub async fn set_signature_image(
 }
 
 #[tauri::command]
-pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> Result<()> {
+pub async fn remove_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<()> {
     if let Some(handle) = state.engines.lock().await.remove(&account_id) {
         handle.stop();
     }
-    secrets::delete(&secrets::mail_key(&account_id))?;
-    secrets::delete(&crate::directory::password_key(&account_id))?;
     let id = account_id.clone();
     let data_dir = state.data_dir.clone();
-    state
+    let removed = state
         .db
         .call(move |conn| {
             let copies = crate::mail::sent::copies_of(conn, &id)?;
@@ -675,7 +681,22 @@ pub async fn remove_account(state: State<'_, AppState>, account_id: String) -> R
                 .for_each(|copy| crate::mail::sent::remove(copy));
             Ok(())
         })
-        .await?;
+        .await;
+    if let Err(e) = removed {
+        // It is still there, and goes on.
+        crate::mail::spawn_all(&app).await?;
+        return Err(e);
+    }
+    // Last: Windows may refuse, and an account without its password would be
+    // neither here nor there.
+    for key in [
+        secrets::mail_key(&account_id),
+        crate::directory::password_key(&account_id),
+    ] {
+        if let Err(e) = secrets::delete(&key) {
+            crate::append_log("skim-ops.log", &format!("cannot remove a password: {e}"));
+        }
+    }
     let data_dir = state.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         local_store::sweep_leftovers(&data_dir);

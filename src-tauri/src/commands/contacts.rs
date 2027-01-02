@@ -22,14 +22,14 @@ pub fn with_address_book(
     like: &str,
     from_mailbox: Vec<AddressSuggestion>,
 ) -> rusqlite::Result<Vec<AddressSuggestion>> {
-    let mut out: Vec<AddressSuggestion> = contacts::suggest(conn, like, MAX_SUGGESTIONS)?
-        .into_iter()
-        .map(|s| AddressSuggestion {
-            name: s.name,
-            addr: s.addr,
-        })
-        .collect();
-    for s in from_mailbox {
+    let mut out: Vec<AddressSuggestion> = Vec::new();
+    let of_book = contacts::suggest(conn, like, MAX_SUGGESTIONS)?;
+    let of_book = of_book.into_iter().map(|s| AddressSuggestion {
+        name: s.name,
+        addr: s.addr,
+    });
+    // A group of one is the same as the one in it.
+    for s in of_book.chain(from_mailbox) {
         if !out
             .iter()
             .any(|known| known.addr.eq_ignore_ascii_case(&s.addr))
@@ -274,6 +274,85 @@ mod tests {
                 .map(|i| mailbox(&format!("p{i}@example.com")))
                 .collect();
             assert_eq!(with_address_book(conn, "%p%", many)?.len(), MAX_SUGGESTIONS);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Audit: the recipient field lists suggestions keyed by address.
+    #[test]
+    fn a_group_of_one_is_not_the_same_line_twice() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            contacts::ensure_schema(conn)?;
+            let one = Contact {
+                name: "Budi".into(),
+                email: "budi@pci.co.id".into(),
+                ..Default::default()
+            };
+            let id = contacts::save(conn, &one)?.0.id;
+            contacts::save_group(conn, 0, "Budi team", &[id])?;
+            contacts::save_group(conn, 0, "Budi night shift", &[id])?;
+            let found = with_address_book(conn, "%budi%", Vec::new())?;
+            let mut addrs: Vec<&str> = found.iter().map(|s| s.addr.as_str()).collect();
+            let all = addrs.len();
+            addrs.dedup();
+            assert_eq!(all, addrs.len(), "{found:?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Audit: what goes out as a vCard comes back the same.
+    #[test]
+    fn an_exported_book_comes_back_the_same() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|conn| {
+            contacts::ensure_schema(conn)?;
+            let people = [
+                (
+                    "王小明; IT, \\ 部",
+                    "ming@pci.co.id",
+                    Some("寶成, 國際"),
+                    Some("+62 21"),
+                    Some("一\n二;三,四\\"),
+                ),
+                ("Siti Nurhaliza", "siti@pci.co.id", None, None, Some("=3D")),
+                ("", "room@pci.co.id", None, None, None),
+                ("江 Andy Chiang", "andy@pouchen.com", None, None, None),
+            ];
+            let mut ids = Vec::new();
+            for (n, e, c, p, t) in people {
+                let c = Contact {
+                    id: 0,
+                    name: n.into(),
+                    email: e.into(),
+                    company: c.map(Into::into),
+                    phone: p.map(Into::into),
+                    note: t.map(Into::into),
+                };
+                ids.push(contacts::save(conn, &c)?.0.id);
+            }
+            contacts::save_group(conn, 0, "財務, A;B", &ids[..2])?;
+            let strip = |v: Vec<Contact>| {
+                v.into_iter()
+                    .map(|c| Contact { id: 0, ..c })
+                    .collect::<Vec<_>>()
+            };
+            let before = strip(contacts::list(conn)?);
+            let text =
+                contacts::export_vcards(&contacts::list(conn)?, &contacts::list_groups(conn)?);
+            contacts::delete(conn, &ids)?;
+            let g = contacts::list_groups(conn)?[0].id;
+            contacts::delete_group(conn, g)?;
+            let (entries, skipped) = contacts::parse_file(&text);
+            contacts::import(conn, &entries, skipped)?;
+            assert_eq!(strip(contacts::list(conn)?), before);
+            let groups = contacts::list_groups(conn)?;
+            assert_eq!(
+                (groups[0].name.as_str(), groups[0].member_ids.len()),
+                ("財務, A;B", 2)
+            );
             Ok(())
         })
         .unwrap();

@@ -73,6 +73,25 @@ fn install_panic_hook() {
     }));
 }
 
+/// Whether the user has switched the app off among the startup apps of
+/// Windows, in Task Manager or Settings: that is the last word.
+fn autostart_taken_away(name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey(key)
+            .and_then(|run| run.get_raw_value(name))
+            // Even is on, odd is off; what follows is when.
+            .is_ok_and(|value| value.bytes.first().is_some_and(|b| b & 1 == 1))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        false
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Started by Claude as its mail connector: speak MCP on stdin/stdout and
@@ -315,7 +334,7 @@ pub fn run() {
                     .is_none_or(|v| v == "1");
                 let autolaunch = app.autolaunch();
                 match (wanted, autolaunch.is_enabled().unwrap_or(false)) {
-                    (true, false) => {
+                    (true, false) if !autostart_taken_away(&app.package_info().name) => {
                         let _ = autolaunch.enable();
                     }
                     (false, true) => {

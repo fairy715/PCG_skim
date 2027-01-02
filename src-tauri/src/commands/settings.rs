@@ -272,7 +272,12 @@ pub struct UpdateMoment {
 pub async fn update_moment(app: AppHandle, state: State<'_, AppState>) -> Result<UpdateMoment> {
     let hidden = app
         .get_webview_window("main")
-        .is_none_or(|w| !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false));
+        .is_none_or(|w| !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false))
+        // A letter may be read in a window of its own.
+        && app
+            .webview_windows()
+            .iter()
+            .all(|(label, w)| label == "main" || !w.is_visible().unwrap_or(true));
     let composing = app
         .webview_windows()
         .keys()

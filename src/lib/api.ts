@@ -504,6 +504,8 @@ export interface DirectoryView {
   ownPassword: boolean;
   /** The last lookup got no encrypted connection, so it never signed in. */
   insecure: boolean;
+  /** The directory did not take the password. */
+  refused: boolean;
 }
 
 export function errorMessage(e: unknown): string {

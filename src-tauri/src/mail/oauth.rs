@@ -251,6 +251,13 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+static TAKEN_OVER: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// No longer wait for a browser that was sent somewhere before.
+pub fn take_over() {
+    TAKEN_OVER.notify_waiters();
+}
+
 /// Run the full authorization flow: open the system browser, wait for the
 /// loopback redirect, exchange the code, and resolve the account email.
 pub async fn authorize(
@@ -274,13 +281,18 @@ pub async fn authorize(
 
     open_url(auth_url.as_str())?;
 
-    // Wait for the browser redirect (10 minutes budget).
-    let code = tokio::time::timeout(
-        std::time::Duration::from_secs(600),
-        wait_for_code(listener, &state),
-    )
-    .await
-    .map_err(|_| SkimError::other("oauth", "authorization timed out"))??;
+    // Wait for the browser redirect (10 minutes budget), or for the user to
+    // begin again: whoever closed the browser does not come back to this one.
+    take_over();
+    let code = tokio::select! {
+        code = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            wait_for_code(listener, &state),
+        ) => code.map_err(|_| SkimError::other("oauth", "authorization timed out"))??,
+        () = TAKEN_OVER.notified() => {
+            return Err(SkimError::other("oauth_cancelled", "another sign-in has begun"));
+        }
+    };
 
     // Exchange the code.
     let client = http();
@@ -400,7 +412,8 @@ async fn resolve_email(
                 ))
                 .send()
                 .await
-                .map_err(|e| SkimError::other("network", e.to_string()))?
+                // The address has the token in it, and this is shown.
+                .map_err(|e| SkimError::other("network", e.without_url().to_string()))?
                 .json()
                 .await
                 .unwrap_or_default();
@@ -531,9 +544,20 @@ async fn wait_for_code(listener: TcpListener, expected_state: &str) -> Result<St
             .accept()
             .await
             .map_err(|e| SkimError::other("oauth", e.to_string()))?;
-        let mut buf = vec![0u8; 8192];
-        let n = stream.read(&mut buf).await.unwrap_or(0);
-        let request = String::from_utf8_lossy(&buf[..n]);
+        // A browser opens connections ahead of need: one that says nothing is
+        // not to keep the one that matters waiting.
+        let mut request = Vec::new();
+        let reading = async {
+            let mut buf = vec![0u8; 8192];
+            while !request.contains(&b'\n') && request.len() < 64 * 1024 {
+                match stream.read(&mut buf).await {
+                    Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), reading).await;
+        let request = String::from_utf8_lossy(&request);
 
         // First line: GET /?code=...&state=... HTTP/1.1
         let path = request
@@ -549,8 +573,11 @@ async fn wait_for_code(listener: TcpListener, expected_state: &str) -> Result<St
                 .map(|(_, v)| v.to_string())
         };
 
-        let ok = get("state").as_deref() == Some(expected_state) && get("code").is_some();
-        let error = get("error");
+        // Anything on this computer can ask here. What does not know our state
+        // is not the answer, whatever it says.
+        let ours = get("state").as_deref() == Some(expected_state);
+        let ok = ours && get("code").is_some();
+        let error = get("error").filter(|_| ours);
         // The provider spells out what went wrong here — surface it instead of a
         // generic "cancelled", which sent us on a wild goose chase once already.
         let detail = get("error_description").unwrap_or_else(|| error.clone().unwrap_or_default());
@@ -741,5 +768,55 @@ mod tests {
     #[test]
     fn other_redirect_errors_stay_generic() {
         assert_eq!(redirect_error_code("invalid_request", "bad state"), "oauth");
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    async fn get(port: u16, path: &str) {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut b = Vec::new();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut b)).await;
+    }
+
+    /// Browsers open a second connection ahead of need and leave it idle.
+    #[tokio::test]
+    async fn an_idle_connection_does_not_hold_up_the_sign_in() {
+        let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let idle = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::spawn(get(port, "/?code=abc&state=s1"));
+        let r =
+            tokio::time::timeout(std::time::Duration::from_secs(5), wait_for_code(l, "s1")).await;
+        drop(idle);
+        assert!(r.is_ok(), "the sign-in never came through");
+        assert_eq!(r.unwrap().unwrap(), "abc");
+    }
+
+    /// Anything on this computer can ask the port; only the provider's answer
+    /// carries the state.
+    #[tokio::test]
+    async fn an_answer_without_our_state_does_not_end_the_sign_in() {
+        for stray in ["/?error=access_denied", "/?code=x&state=wrong"] {
+            let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                get(port, stray).await;
+                get(port, "/?code=abc&state=s1").await;
+            });
+            let r = tokio::time::timeout(std::time::Duration::from_secs(5), wait_for_code(l, "s1"))
+                .await;
+            assert!(matches!(&r, Ok(Ok(c)) if c == "abc"), "{stray}: {r:?}");
+        }
     }
 }

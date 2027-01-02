@@ -501,9 +501,19 @@
     if (v) void api.setSetting("custom_model", v);
   }
 
+  let removeError = $state("");
+  let removeErrorOf = $state("");
+
   async function removeAccount(id: string) {
     confirmingRemoveId = null;
-    await api.removeAccount(id);
+    removeError = "";
+    try {
+      await api.removeAccount(id);
+    } catch (e) {
+      removeError = errorMessage(e);
+      removeErrorOf = id;
+      return;
+    }
     // Reloads to onboarding when the last mailbox is gone; otherwise the view
     // switches (or stays) in place.
     await mail.accountRemoved(id);
@@ -815,7 +825,7 @@
         settings,
         preset: false,
         ownPassword: directories[d.id]?.ownPassword || d.password !== "",
-        insecure: false,
+        insecure: false, refused: false,
       };
       dirDone[d.id] = t("settings.directory_ok");
       dirEdit = null;
@@ -828,7 +838,7 @@
   async function turnOffDirectory(accountId: string) {
     try {
       await api.turnOffDirectory(accountId);
-      directories[accountId] = { settings: null, preset: false, ownPassword: false, insecure: false };
+      directories[accountId] = { settings: null, preset: false, ownPassword: false, insecure: false, refused: false };
       delete dirDone[accountId];
       dirEdit = null;
     } catch (e) {
@@ -1316,6 +1326,8 @@
                           <span class="dim">{t("settings.directory_none")}</span>
                           <span class="dim mono"> · {dir.settings.host}</span>
                           <div class="dim">{t("settings.directory_err_insecure")}</div>
+                        {:else if dir?.refused}
+                          <div class="dim">{t("settings.directory_err_auth")}</div>
                         {:else if dir.settings}
                           <span class="ok-text">● {t("settings.directory_on")}</span>
                           <span class="dim mono"> · {dir.settings.host}</span>
@@ -1446,6 +1458,9 @@
                      out right where it is needed. -->
                 {@const pop3 = isLocalMailbox(account) && !archive}
                 {@const exporting = exportsState[account.id]}
+                {#if removeError && removeErrorOf === account.id}
+                  <div class="warn" role="alert">{removeError}</div>
+                {/if}
                 {#if confirmingRemoveId === account.id}
                   <div class="confirm">
                     <div class="warn">

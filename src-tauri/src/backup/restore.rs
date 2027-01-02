@@ -44,8 +44,8 @@ pub struct Found {
 /// one up to two levels above it.
 pub fn find(picked: &Place) -> Result<Vec<Found>> {
     fn here(dir: &Place) -> Option<Found> {
-        let name = dir.name()?;
         let m = read_marker(dir).or_else(|| {
+            let name = dir.name()?;
             // Without it the backups are as good. The name says whose.
             let (computer, user) = name.strip_prefix(FOLDER)?.split_once('_')?;
             Some(Marker {

@@ -1341,3 +1341,42 @@ fn a_full_disk_is_tidied_though_nothing_can_be_noted() {
     let _ = tidy(&root, None, &all);
     assert!(snapshots_in(&root).unwrap().len() < 14);
 }
+
+#[test]
+fn a_marker_that_is_broken_does_not_keep_a_full_disk_full() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    drop(mailbox(&pc));
+    let now = back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    let list = std::fs::read(snapshot(&root, now)).unwrap();
+    for n in 1..40 {
+        std::fs::write(snapshot(&root, now - n * 86_400), &list).unwrap();
+    }
+    std::fs::write(root.join(MARKER), b"").unwrap();
+    tidy(&root, None, &expected_in(&root)).unwrap();
+    assert!(snapshots_in(&root).unwrap().len() < 14);
+}
+
+#[test]
+#[cfg(windows)]
+fn a_backup_at_the_root_of_a_drive_is_found() {
+    let dir = Dir::new();
+    let (pc, nas) = (dir.join("pc"), dir.join("nas"));
+    drop(mailbox(&pc));
+    back_up(&pc, &nas);
+    let root = folder_in(&nas);
+    let subst = |args: &[&str]| std::process::Command::new("subst").args(args).status();
+    let Some(drive) = ('G'..='W').find_map(|letter| {
+        let drive = format!("{letter}:");
+        let free = !Path::new(&format!("{drive}\\")).exists();
+        let made = free && subst(&[&drive, &root.to_string_lossy()]).is_ok_and(|s| s.success());
+        (made && Path::new(&format!("{drive}\\{MARKER}")).exists()).then_some(drive)
+    }) else {
+        // Wine has no such command.
+        return;
+    };
+    let found = find(Path::new(&format!("{drive}\\")));
+    let _ = subst(&[&drive, "/D"]);
+    assert_eq!(found.unwrap().len(), 1);
+}

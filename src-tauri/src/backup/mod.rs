@@ -439,9 +439,7 @@ fn latest_time() -> i64 {
 /// stays, whatever the clock says of it.
 fn tidy(root: &Place, made: Option<i64>, expected: &[i64]) -> Result<()> {
     // It says what should be there.
-    if read_marker(root).is_none() && root.has(MARKER).is_ok() {
-        return Err(SkimError::other("backup_io", "the marker cannot be read"));
-    }
+    marker_is_known(root)?;
     let times = snapshots_in(root).map_err(outside)?;
     // A listing that came back empty is a line that broke, not a folder
     // without backups.
@@ -535,19 +533,47 @@ fn tidy(root: &Place, made: Option<i64>, expected: &[i64]) -> Result<()> {
     Ok(())
 }
 
+/// That what the marker says is known. One that is broken says nothing, and is
+/// written anew; but one that did not come, or something in its place, does not
+/// mean that nothing is missing.
+fn marker_is_known(root: &Place) -> Result<()> {
+    let mut text = Vec::new();
+    match root.open(MARKER) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        file => file.and_then(|mut file| file.read_to_end(&mut text)),
+    }
+    .map_err(outside)?;
+    if serde_json::from_slice::<Marker>(&text).is_ok() {
+        return Ok(());
+    }
+    let all = root.list("").map_err(outside)?;
+    let size = all
+        .iter()
+        .find(|item| item.name == MARKER)
+        .and_then(|m| m.size);
+    if matches!(root, Place::Folder(_)) || size == Some(text.len() as u64) {
+        return Ok(());
+    }
+    Err(SkimError::other("backup_io", "the marker cannot be read"))
+}
+
 /// Whether a list that did not read is what lies there, and not what
 /// something on the way said in its place: as long as it is said to be, and
 /// the same again.
 fn is_damaged(root: &Place, at: i64) -> bool {
+    let read_wrong = || read_manifest(root, at).is_err_and(|e| e.code() == "backup_damaged");
+    // A disk gives what lies there, or an error. (What its listing says of a
+    // length may be from before.)
+    if matches!(root, Place::Folder(_)) {
+        return read_wrong();
+    }
     let name = format!("{at}{ENDING}");
     let size = root
         .list(SNAPSHOTS)
         .ok()
         .and_then(|all| all.into_iter().find(|item| item.name == name)?.size);
     let read = || hash_of(root.open(&snapshot(at))?);
-    size.is_some()
-        && read().ok().is_some_and(|(_, long)| Some(long) == size)
-        && read_manifest(root, at).is_err_and(|e| e.code() == "backup_damaged")
+    size.is_some() && read().ok().is_some_and(|(_, long)| Some(long) == size) && read_wrong()
 }
 
 /// Whether a piece is what its name says. An error when that cannot be told:
@@ -572,7 +598,8 @@ fn is_good(root: &Place, name: &str, size: u64) -> std::io::Result<bool> {
         return Ok(true);
     }
     let (again, same, _) = read()?;
-    if again || same != what || long != size {
+    let cut = matches!(root, Place::Dav(_)) && long != size;
+    if again || same != what || cut {
         return Err(std::io::Error::other("it does not read the same way"));
     }
     Ok(false)
@@ -921,9 +948,7 @@ pub fn run(data_dir: &Path, picked: &Place, watch: &dyn Watch) -> Result<Done> {
         );
     }
     let result = fill(data_dir, &root, watch);
-    // (Not every server says so when it is that.)
-    let full = |e: &SkimError| matches!(e.code(), "backup_full" | "backup_io");
-    if result.as_ref().is_err_and(full) {
+    if result.as_ref().is_err_and(|e| e.code() == "backup_full") {
         // What today's would have been is of no use, and there may be older
         // ones to go.
         let expected = expected_in(&root);

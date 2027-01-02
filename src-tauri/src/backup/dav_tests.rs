@@ -736,6 +736,54 @@ fn what_two_makers_answer_is_read_alike() {
     );
 }
 
+#[test]
+fn a_download_that_stands_still_can_be_stopped() {
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            // Not before it has been asked.
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhalf");
+            open.push(stream);
+        }
+    });
+    let url = address(&format!("http://127.0.0.1:{port}/home")).unwrap();
+    let stop = || STOP.load(Ordering::SeqCst);
+    let nas = Place::Dav(Dav::new(url, "ann", "secret", runtime(), stop).unwrap());
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        STOP.store(true, Ordering::SeqCst);
+    });
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let read = nas
+            .open("x")
+            .and_then(|mut file| file.read_to_end(&mut text));
+        let _ = tell.send(read.map_err(outside).map_err(|e| e.code()));
+    });
+    let read = told.recv_timeout(std::time::Duration::from_secs(10));
+    assert_eq!(read.unwrap(), Err("backup_stopped"));
+}
+
+#[test]
+fn what_was_sent_before_one_file_failed_stays_for_the_next_time() {
+    let (server, pc) = (Server::start(), Computer::with_mail());
+    two_backups(&server, &pc);
+    let db = crate::db::Db::open(&pc.0.join("skim.db")).unwrap();
+    for n in 100..130 {
+        super::tests::arrive(&db, &pc.0, n);
+    }
+    let before = blobs_in(&folder_in(&server.home())).unwrap().len();
+    server.refuse(20, 500, "PUT");
+    assert_eq!(code(run(&pc.0, &server.home(), &Quiet)), "backup_io");
+    server.be_good();
+    assert!(blobs_in(&folder_in(&server.home())).unwrap().len() >= before + 20);
+}
+
 /// Against real servers: `DAV_URL`, `DAV_USER`, `DAV_PASSWORD`.
 #[test]
 #[ignore = "needs a server"]

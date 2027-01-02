@@ -388,6 +388,10 @@ fn segments(url: &Url) -> Vec<String> {
         .collect()
 }
 
+/// The user stopped it. Not `Interrupted`: whoever reads a file to its end
+/// takes that for "again".
+const STOPPED: ErrorKind = ErrorKind::ConnectionAborted;
+
 /// How often a request is made before its failure counts. A NAS wakes its
 /// disks, a wireless network has a gap.
 const TRIES: u32 = 3;
@@ -453,7 +457,7 @@ impl Dav {
             loop {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 if (self.stop)() {
-                    return refused(ErrorKind::Interrupted, "backup_stopped", "stopped");
+                    return refused(STOPPED, "backup_stopped", "stopped");
                 }
                 if moved.ago() > PATIENCE {
                     return refused(ErrorKind::TimedOut, "backup_gone", "no answer in time");
@@ -527,7 +531,7 @@ impl Dav {
         let begun = Instant::now();
         while begun.elapsed() < long {
             if (self.stop)() {
-                return Err(refused(ErrorKind::Interrupted, "backup_stopped", "stopped"));
+                return Err(refused(STOPPED, "backup_stopped", "stopped"));
             }
             std::thread::sleep(long.min(Duration::from_millis(200)));
         }
@@ -815,7 +819,7 @@ impl Read for Download {
                     self.used = 0;
                     self.at += self.chunk.len() as u64;
                 }
-                Err(e) if self.broken == TRIES || e.kind() == ErrorKind::Interrupted => {
+                Err(e) if self.broken == TRIES || e.kind() == STOPPED => {
                     return Err(e);
                 }
                 Err(_) => {

@@ -308,6 +308,8 @@ pub struct ParsedAttachment {
 }
 
 pub fn parse_body(raw: &[u8]) -> ParsedBody {
+    let mended = with_footer_packed(raw).or_else(|| with_parts_found(raw));
+    let raw = mended.as_deref().unwrap_or(raw);
     let Some(parsed) = MessageParser::default().parse(raw) else {
         return ParsedBody {
             text: None,
@@ -353,6 +355,119 @@ pub fn parse_body(raw: &[u8]) -> ParsedBody {
         }
         None => body,
     }
+}
+
+/// A message with its header block up to the empty line, and what follows.
+fn head_and_body(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = [&b"\r\n\r\n"[..], b"\n\n"]
+        .iter()
+        .filter_map(|gap| {
+            let at = raw.windows(gap.len()).position(|w| w == *gap)?;
+            Some(at + gap.len())
+        })
+        .min()?;
+    Some(raw.split_at(end))
+}
+
+/// Gateways put "this message is confidential" under a letter without a look
+/// at how it is packed. Below base64 it makes the whole unreadable: unpack
+/// what is, and pack it again with the addition. `None` for any other message.
+fn with_footer_packed(raw: &[u8]) -> Option<Vec<u8>> {
+    let (head, body) = head_and_body(raw)?;
+    let headers = MessageParser::default().parse_headers(head)?;
+    let packed = headers
+        .content_transfer_encoding()
+        .is_some_and(|how| how.eq_ignore_ascii_case("base64"));
+    let html = headers.is_content_type("text", "html");
+    if !packed || !(html || headers.is_content_type("text", "plain")) {
+        return None;
+    }
+    let is_packed = |line: &[u8]| {
+        line.iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    };
+    let mut at = 0;
+    let mut code = Vec::new();
+    for line in body.split_inclusive(|b| *b == b'\n') {
+        let text = line.trim_ascii();
+        // A footer may be a word, too; the packed text ends where it says so.
+        if !is_packed(text) || (code.ends_with(b"=") && !text.is_empty()) {
+            break;
+        }
+        code.extend_from_slice(text);
+        at += line.len();
+    }
+    let footer = body[at..].trim_ascii();
+    if footer.is_empty() {
+        return None;
+    }
+    use base64::Engine as _;
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut whole = engine.decode(&code).ok().filter(|text| !text.is_empty())?;
+    if html {
+        whole.extend_from_slice(b"\r\n<br>\r\n");
+        for b in footer {
+            match b {
+                b'<' => whole.extend_from_slice(b"&lt;"),
+                b'&' => whole.extend_from_slice(b"&amp;"),
+                b'\n' => whole.extend_from_slice(b"<br>\n"),
+                b => whole.push(*b),
+            }
+        }
+    } else {
+        whole.extend_from_slice(b"\r\n\r\n");
+        whole.extend_from_slice(footer);
+    }
+    let mut mended = head.to_vec();
+    mended.extend_from_slice(engine.encode(whole).as_bytes());
+    Some(mended)
+}
+
+/// A message that is said to have parts, and not (or wrongly) what is between
+/// them: see for ourselves, or else show what is there as it is.
+fn with_parts_found(raw: &[u8]) -> Option<Vec<u8>> {
+    let (head, body) = head_and_body(raw)?;
+    let headers = MessageParser::default().parse_headers(head)?;
+    let kind = headers.content_type()?;
+    if !kind.ctype().eq_ignore_ascii_case("multipart") {
+        return None;
+    }
+    let lines = || body.split(|b| *b == b'\n').map(<[u8]>::trim_ascii_end);
+    let said = kind.attribute("boundary").map(|b| format!("--{b}"));
+    if said.is_some_and(|between| lines().any(|line| line.starts_with(between.as_bytes()))) {
+        return None;
+    }
+    // A line that is there again, with `--` after it or not.
+    let found = lines()
+        .filter(|line| line.len() > 2 && line.starts_with(b"--") && *line != b"--")
+        .filter(|line| line.iter().all(|b| b.is_ascii_graphic() && *b != b'"'))
+        .find(|line| {
+            lines()
+                .filter(|other| other.strip_suffix(b"--").unwrap_or(other) == *line)
+                .count()
+                > 1
+        })
+        .map(|line| String::from_utf8_lossy(&line[2..]).into_owned());
+    let sub = kind.subtype().unwrap_or("mixed");
+    let now = match found {
+        Some(between) => format!("Content-Type: multipart/{sub}; boundary=\"{between}\"\r\n"),
+        None => "Content-Type: text/plain; charset=utf-8\r\n".to_string(),
+    };
+    let mut mended = now.into_bytes();
+    let mut dropping = false;
+    for line in head.split_inclusive(|b| *b == b'\n') {
+        if !line.starts_with(b" ") && !line.starts_with(b"\t") {
+            let name = b"content-type:";
+            dropping = line
+                .get(..name.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(name));
+        }
+        if !dropping {
+            mended.extend_from_slice(line);
+        }
+    }
+    mended.extend_from_slice(body);
+    Some(mended)
 }
 
 /// The pieces with `between` in between; `None` when there are none.
@@ -1698,5 +1813,58 @@ mod tnef_tests {
         let body = parse_body(&raw);
         assert_eq!(body.attachments.len(), 1);
         assert_eq!(body.attachments[0].data, b"not a tnef stream at all");
+    }
+
+    #[test]
+    fn a_footer_under_a_packed_letter_hides_nothing() {
+        use base64::Engine as _;
+        let pack = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
+        let letter = |kind: &str, text: &str, footer: &str| {
+            format!(
+                "From: a@x\r\nContent-Type: text/{kind}; charset=utf-8\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{}\r\n{footer}",
+                pack(text)
+            )
+        };
+        let long = "信件內容 words ".repeat(30);
+        let raw = letter("plain", &long, "-- \r\nConfidential & <private>\r\n");
+        let text = parse_body(raw.as_bytes()).text.unwrap();
+        assert!(text.contains("信件內容 words 信件內容"), "{text}");
+        assert!(text.contains("Confidential & <private>"), "{text}");
+        let raw = letter("html", "<p>報價 quote</p>", "\r\nSent <b> by gateway");
+        let html = parse_body(raw.as_bytes()).html.unwrap();
+        assert!(html.contains("<p>報價 quote</p>") && html.contains("Sent &lt;b> by"));
+        // One without is left as it is, whatever its line ends.
+        for raw in [
+            letter("plain", &long, ""),
+            letter("plain", &long, "\r\n").replace("\r\n", "\n"),
+        ] {
+            assert_eq!(with_footer_packed(raw.as_bytes()), None);
+            assert!(parse_body(raw.as_bytes())
+                .text
+                .unwrap()
+                .contains("信件內容"));
+        }
+    }
+
+    #[test]
+    fn parts_without_their_boundary_are_found() {
+        let text = |kind: &str, body: &str| {
+            let raw = format!("From: a@x\r\nContent-Type: {kind}\r\nSubject: s\r\n\r\n{body}");
+            parse_body(raw.as_bytes())
+        };
+        let parts = "--b1\r\nContent-Type: text/plain\r\n\r\nWORDS\r\n--b1\r\n\
+                     Content-Type: application/pdf; name=a.pdf\r\n\r\nPDF\r\n--b1--\r\n";
+        for kind in [
+            "multipart/mixed",
+            "multipart/mixed;\r\n boundary=other",
+            "multipart/mixed; boundary=b1",
+        ] {
+            let body = text(kind, parts);
+            assert_eq!(body.text.as_deref().map(str::trim), Some("WORDS"), "{kind}");
+            assert_eq!(body.attachments.len(), 1, "{kind}");
+        }
+        let body = text("multipart/mixed; boundary=none", "WORDS in the open\r\n");
+        assert!(body.text.unwrap().contains("WORDS in the open"));
     }
 }

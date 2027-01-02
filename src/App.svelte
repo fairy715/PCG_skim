@@ -306,7 +306,7 @@
   async function replyToSelected(mode: "reply" | "reply_all" | "forward" = "reply") {
     const thread = mail.selectedThread;
     if (!thread) return;
-    const detail = await api.getThread(thread.id);
+    const detail = await api.getThread(thread.id, mail.selectedMessageId, mail.selectedFolderId);
     const latest = detail.messages[detail.messages.length - 1];
     const draft = await api.getReplyTemplate(mail.selectedMessageId ?? latest.id, mode);
     await api.openComposeWindow(draft.id);

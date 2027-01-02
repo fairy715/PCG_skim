@@ -106,6 +106,13 @@ pub fn ensure_schema(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             "ALTER TABLE pop3_seen ADD COLUMN notice_due INTEGER NOT NULL DEFAULT 0",
         )?;
     }
+    // Since when the server has not listed it.
+    let has_missing = conn
+        .prepare("SELECT 1 FROM pragma_table_info('pop3_seen') WHERE name = 'missing_since'")?
+        .exists([])?;
+    if !has_missing {
+        conn.execute_batch("ALTER TABLE pop3_seen ADD COLUMN missing_since INTEGER")?;
+    }
     Ok(())
 }
 
@@ -336,6 +343,55 @@ fn stale_ids(listing: &[pop3_client::Listing], seen: &HashSet<String>) -> Vec<St
         .collect()
 }
 
+/// An id of a server that just counts, and may count again from where it was:
+/// the next message can have that of one that is gone.
+fn may_be_used_again(uidl: &str) -> bool {
+    uidl.len() < 12
+}
+
+/// How long an id is remembered that is no longer listed: a server that is
+/// being repaired lists nothing for a while, and then everything again.
+const MISSING_FOR: i64 = 86_400;
+
+/// Forget the ids that are gone for good: `stale` ones, not in this `listing`.
+fn forget_stale(
+    tx: &rusqlite::Connection,
+    account_id: &str,
+    listing: &[pop3_client::Listing],
+    stale: &[String],
+) -> rusqlite::Result<()> {
+    let now = now_unix();
+    let back: Vec<String> = tx
+        .prepare("SELECT uidl FROM pop3_seen WHERE account_id = ?1 AND missing_since IS NOT NULL")?
+        .query_map([account_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for id in back.iter().filter(|id| !stale.contains(id)) {
+        tx.execute(
+            "UPDATE pop3_seen SET missing_since = NULL WHERE account_id = ?1 AND uidl = ?2",
+            [account_id, id],
+        )?;
+    }
+    for id in stale {
+        if may_be_used_again(id) && !listing.is_empty() {
+            tx.execute(
+                "DELETE FROM pop3_seen WHERE account_id = ?1 AND uidl = ?2",
+                [account_id, id],
+            )?;
+            continue;
+        }
+        tx.execute(
+            "UPDATE pop3_seen SET missing_since = ?3
+             WHERE account_id = ?1 AND uidl = ?2 AND missing_since IS NULL",
+            rusqlite::params![account_id, id, now],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM pop3_seen WHERE account_id = ?1 AND missing_since <= ?2",
+        rusqlite::params![account_id, now - MISSING_FOR],
+    )?;
+    Ok(())
+}
+
 /// How a file that was written here fares.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kept {
@@ -480,17 +536,13 @@ async fn give_up_later(db: &Db, account_id: &str, uidl: &str, weight: i64) {
 
 /// A failure to store that says nothing about the message.
 fn is_about_the_computer(e: &SkimError) -> bool {
-    use rusqlite::ErrorCode::{
-        CannotOpen, DatabaseBusy, DatabaseLocked, DiskFull, ReadOnly, SystemIoFailure,
-    };
+    use rusqlite::ErrorCode::{ConstraintViolation, TooBig};
     match e {
         SkimError::Io(_) => true,
-        SkimError::Db(e) => matches!(
-            e.sqlite_error_code(),
-            Some(
-                DiskFull | DatabaseBusy | DatabaseLocked | ReadOnly | CannotOpen | SystemIoFailure
-            )
-        ),
+        // A full disk, a file that is held, one that is damaged.
+        SkimError::Db(e) => e
+            .sqlite_error_code()
+            .is_some_and(|code| !matches!(code, ConstraintViolation | TooBig)),
         _ => false,
     }
 }
@@ -916,7 +968,7 @@ async fn signed_in_pass<S: pop3_client::Stream>(
     // Mail kept on the server for the days the user chose goes now. Only
     // after a clean pass: after a failure the connection may be out of step.
     // The server removes it at QUIT, and the next pass forgets its id as stale.
-    let mut removed = 0;
+    let mut removed = Vec::new();
     if in_step {
         if !keep_none {
             fetched.clear();
@@ -927,23 +979,33 @@ async fn signed_in_pass<S: pop3_client::Stream>(
                 tracing::warn!(error = %e, "POP3 server refused to delete a message");
                 break;
             }
-            removed += 1;
+            removed.push(number);
         }
     }
-    session.quit().await;
+    let done = session.quit().await;
     if let Some(e) = failure {
         return Err(partial(stored, e));
     }
 
+    // The next message may come under one of these, before the server is seen
+    // without it. (A longer one is not used twice, and some servers keep what
+    // they said they removed.)
+    let free: Vec<String> = listing
+        .iter()
+        .filter(|l| done && removed.contains(&l.number) && may_be_used_again(&l.uidl))
+        .map(|l| l.uidl.clone())
+        .collect();
+    let removed = removed.len();
     let account_id = account.id.clone();
     let finished = !more;
     let cleanup = db
         .call(move |conn| {
             let tx = conn.transaction()?;
-            for id in &stale {
+            forget_stale(&tx, &account_id, &listing, &stale)?;
+            for id in &free {
                 tx.execute(
                     "DELETE FROM pop3_seen WHERE account_id = ?1 AND uidl = ?2",
-                    rusqlite::params![account_id, id],
+                    [&account_id, id],
                 )?;
             }
             if finished {
@@ -2319,5 +2381,114 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// RFC 1939 lets a server use an id again once its message is gone, and
+    /// some just count (see `same_maildrop`).
+    #[tokio::test]
+    async fn an_id_used_again_is_new_mail() {
+        let (db, account) = mailbox();
+        let dir = std::env::temp_dir().join(format!("skim-reuse-{}", uuid::Uuid::new_v4()));
+        let deleted = Default::default();
+        db.with(|conn| set_keep_days(conn, "acc", Some(14)))
+            .unwrap();
+        let run = |drop: &[(&'static str, Drop)]| {
+            let (db, dir, account) = (db.clone(), dir.clone(), account.clone());
+            let session = session(drop, &deleted);
+            async move {
+                let state = local_state(&db, "acc").await.unwrap();
+                signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| true)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(run(&[("1", Drop::Fine)]).await.stored.len(), 1);
+        db.with(|c| c.execute("UPDATE pop3_seen SET seen_at = seen_at - 15 * 86400", []))
+            .unwrap();
+        assert_eq!(run(&[("1", Drop::Fine)]).await.removed, 1);
+        // Gone from the server. Another message comes within three minutes, and
+        // is given the same id.
+        deleted.lock().unwrap().clear();
+        let pass = run(&[("1", Drop::Fine)]).await;
+        println!(
+            "second message with id 1: stored {}, removed from the server {}",
+            pass.stored.len(),
+            pass.removed
+        );
+        assert_eq!(
+            pass.removed, 0,
+            "deleted on the server without ever being downloaded"
+        );
+    }
+
+    /// A damaged search index fails every message alike.
+    #[tokio::test]
+    async fn a_damaged_database_is_not_the_messages_fault() {
+        let (db, account) = mailbox();
+        let dir = std::env::temp_dir().join(format!("skim-corrupt-{}", uuid::Uuid::new_v4()));
+        let deleted = Default::default();
+        db.with(|conn| {
+            set_keep_days(conn, "acc", Some(0))?;
+            conn.execute("DELETE FROM messages_fts_data", [])
+                .map(|_| ())
+        })
+        .unwrap();
+        let drop = [("one", Drop::Fine), ("two", Drop::Fine)];
+        for n in 0..3 {
+            let state = local_state(&db, "acc").await.unwrap();
+            let pass = signed_in_pass(
+                &db,
+                &dir,
+                &account,
+                session(&drop, &deleted),
+                state,
+                50,
+                |_, _, _| true,
+            )
+            .await;
+            if let Err(p) = &pass {
+                println!("pass {n}: {} ({})", p.error, p.error.code());
+            }
+        }
+        let given_up: i64 = db
+            .with(|c| {
+                c.query_row("SELECT count(*) FROM pop3_seen WHERE given_up", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        println!(
+            "given up on: {given_up}; deleted on server: {:?}",
+            deleted.lock().unwrap()
+        );
+        assert_eq!(given_up, 0);
+    }
+
+    /// The listing of a server whose store is away for a moment.
+    #[tokio::test]
+    async fn an_empty_listing_does_not_bring_deleted_mail_back() {
+        let (db, account) = mailbox();
+        let dir = std::env::temp_dir().join(format!("skim-empty-{}", uuid::Uuid::new_v4()));
+        let deleted = Default::default();
+        let run = |drop: &[(&'static str, Drop)]| {
+            let (db, dir, account) = (db.clone(), dir.clone(), account.clone());
+            let session = session(drop, &deleted);
+            async move {
+                let state = local_state(&db, "acc").await.unwrap();
+                signed_in_pass(&db, &dir, &account, session, state, 50, |_, _, _| true)
+                    .await
+                    .unwrap()
+            }
+        };
+        let all = [
+            ("0000000165a1f2c3", Drop::Fine),
+            ("0000000265a1f2c3", Drop::Fine),
+        ];
+        assert_eq!(run(&all).await.stored.len(), 2);
+        db.with(|c| c.execute("DELETE FROM messages", [])).unwrap(); // thrown away here for good
+        run(&[]).await;
+        let back = run(&all).await.stored.len();
+        println!("came back: {back}");
+        assert_eq!(back, 0);
     }
 }
